@@ -1,0 +1,18 @@
+"""Stable engine-level exceptions for callers and API layers."""
+
+
+class InferenceEngineError(Exception):
+    """Base class for errors callers may handle from the engine."""
+
+
+class UnknownModelError(InferenceEngineError):
+    """Raised when a request names a model absent from the registry."""
+
+
+class ProviderError(InferenceEngineError):
+    """Raised when a provider fails to complete a request."""
+
+
+class InferenceTimeoutError(ProviderError):
+    """Raised when a provider call exceeds the configured timeout."""
+
