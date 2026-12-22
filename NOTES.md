@@ -110,5 +110,95 @@ one shared runtime. Use a shared quota or partition capacity before scaling
 workers. All models on one engine share its permits. Separate engines can
 isolate slow providers if their budgets are coordinated. For a public service,
 add authentication, input byte limits, per-user quotas and sanitized telemetry
-at the HTTP boundary. Streaming would also require holding the permit until
-the stream closes, including when a client disconnects.
+at the HTTP boundary.
+
+## 6. Streaming inference
+
+**Why build it now?** A buffered call hides when the first useful output
+appears. For agent workflows, a client can render a partial answer, inspect
+a prefix, or stop an unwanted generation. Only treat a complete validated
+result as ready for downstream actions.
+
+### Follow a single generation
+
+1. [provider.py](src/inference_engine/provider.py) adds an optional
+   StreamingProvider protocol. Existing generate-only adapters keep working
+   with infer. A streaming adapter yields strings followed by a ProviderResult
+   containing any last text and the finish reason. An adapter that silently
+   ends early would make a network failure look like a complete answer, so
+   the engine rejects missing terminal records.
+2. [ollama.py](src/inference_engine/providers/ollama.py) uses HTTPX streaming.
+   HTTP boundaries can split one JSON record or even a UTF-8 character.
+   Read complete lines, parse each record, and preserve whitespace inside
+   text. The last record can itself contain text. An error can also arrive
+   after HTTP success. See [Ollama streaming](https://docs.ollama.com/api/streaming)
+   and [generation fields](https://docs.ollama.com/api/generate).
+3. [engine.py](src/inference_engine/engine.py) shares model resolution and
+   admission between infer and stream. A producer task reads the adapter.
+   Its deadline covers the semaphore wait, generation and blocked writes.
+   Putting the timeout directly around a yield in the caller's task could
+   cancel unrelated application work while the client renders a chunk.
+4. The producer hands events to the reader via an asyncio queue of size one.
+   At most one event waits in the queue and one more can be blocked on a write.
+   This bounds the engine's read-ahead by event count. Transport buffers,
+   individual record sizes and remote generation are independent. A stalled
+   reader eventually hits the deadline and the engine frees its permit.
+5. [models.py](src/inference_engine/models.py) defines StreamEvent. Append
+   each delta exactly once, including the final one. Sending the full prefix
+   each time would repeatedly copy earlier text. For N equal-sized chunks
+   the cumulative representation transmits N(N+1)/2 units instead of N.
+   The [vLLM output processor](https://docs.vllm.ai/en/v0.10.2/api/vllm/v1/engine/output_processor.html)
+   can merge pending deltas. Our simpler queue pauses the producer instead.
+6. [examples/stream.py](examples/stream.py) uses async with for ownership.
+   Leaving the block cancels and awaits the producer, closes the adapter and
+   releases the HTTP body. The client stays reusable. A completed provider
+   releases the permit before terminal delivery. Early exit cannot guarantee
+   that a remote GPU immediately stops. Always exit the context after a break.
+
+### How to read the measurements
+
+The [SGLang serving benchmark guide](https://github.com/sgl-project/sglang/blob/main/docs/docs/developer_guide/benchmark_and_profiling.mdx)
+distinguishes first-token latency, time per output token and inter-token
+latency. Our HTTP interface exposes decoded text and aggregate token counts,
+so we can measure some quantities only approximately.
+
+| Field | How to interpret it |
+| --- | --- |
+| queue_ms | Time from admission to obtaining a permit |
+| elapsed_ms | Time from admission to the producer observing this record |
+| first_text_ms | First nonempty text, including queueing. A proxy for TTFT |
+| chunk_gap_ms | Gap between successive nonempty text records. Includes reader backpressure |
+| tpot_ms | On completion, (elapsed_ms − first_text_ms) / (completion_tokens − 1) for at least two tokens |
+| decode_tokens_per_second | Ollama eval_count × 1e9 / eval_duration when duration is positive |
+
+Timing begins inside the producer after resolution. Application rendering and
+the delay before the producer starts are outside this clock. Empty generations
+have no first-text measurement. TPOT can include protocol overhead, terminal
+metadata and buffering. The inverse of that estimate can differ from the
+runtime decode rate. Exact inter-token timing needs per-token timestamps.
+
+### Local experiment
+
+Run twice with the same Ollama server and model.
+
+```sh
+python examples/stream.py --model llama3 "Explain KV caching in exactly two sentences."
+```
+
+| Run | First text | Total | Estimated TPOT | Runtime decode |
+| --- | ---: | ---: | ---: | ---: |
+| First | 2291 ms | 5705 ms | 48.09 ms | 22.01 tokens/s |
+| Repeat | 124 ms | 3373 ms | 45.76 ms | 22.27 tokens/s |
+
+Both reported 72 completion tokens in 71 visible chunks. Most of the change
+occurred before first text. These two observations cannot separate model
+loading from prompt reuse or establish steady-state performance. They test
+delivery, not answer quality. For a controlled benchmark, separate warmup
+from measurement and vary prompt reuse independently of input length.
+
+**Exercise.** Run `python -m unittest discover -s tests -k stalled -v`.
+Read [the test](tests/test_stream.py) and predict why the reader gets a
+buffered delta followed by a timeout. The first write fits, the second
+blocks, and the deadline closes the source while the first event is still
+available. [HTTP tests](tests/test_ollama.py) also exercise partial Unicode
+records, premature EOF, cancellation and connection cleanup.
