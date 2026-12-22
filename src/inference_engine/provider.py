@@ -32,5 +32,9 @@ class Provider(Protocol):
     """Implement this interface to connect a model vendor or local runtime."""
 
     async def generate(self, request: InferenceRequest, model: ModelSpec) -> ProviderResult:
-        """Generate output using the supplied logical request and model mapping."""
+        """Generate one complete response within the engine's output budget.
 
+        Use model.upstream_model for routing. The engine resolves an omitted
+        request.max_tokens before calling this method. Propagate cancellation
+        so the engine can release its concurrency permit promptly.
+        """
