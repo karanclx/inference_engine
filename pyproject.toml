@@ -12,3 +12,6 @@ dependencies = []
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[project.optional-dependencies]
+ollama = ["httpx>=0.27,<1"]
