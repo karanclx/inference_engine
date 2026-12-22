@@ -47,6 +47,7 @@ class InferenceResponse:
     latency_ms: float
     finish_reason: str = "stop"
     usage: Mapping[str, int] = field(default_factory=dict)
+    queue_ms: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
