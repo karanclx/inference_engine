@@ -147,3 +147,22 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             await anext(stream)
             with self.assertRaisesRegex(ProviderError, "^provider request failed$"):
                 await anext(stream)
+
+    async def test_stalled_reader_releases_capacity_before_next_read(self):
+        closed = asyncio.Event()
+
+        class Fast(EchoProvider):
+            async def stream(self, request, model):
+                try:
+                    yield "buffered"
+                    yield "blocked"
+                finally:
+                    closed.set()
+
+        engine = self.engine(Fast(), timeout=0.04)
+        async with engine.stream(self.request) as stream:
+            await asyncio.wait_for(closed.wait(), 1)
+            await engine.infer(self.request)
+            self.assertEqual((await anext(stream)).delta, "buffered")
+            with self.assertRaises(InferenceTimeoutError):
+                await anext(stream)
