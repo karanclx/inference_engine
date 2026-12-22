@@ -32,6 +32,19 @@ The example prints text, finish reason, available token counts and elapsed
 milliseconds. It disables environment proxies and uses a 120-second deadline
 to allow for cold starts. Only use a trusted runtime for private prompts.
 
+## Stream a response
+
+Run the first command offline, or the second with a local Ollama model.
+
+```sh
+python examples/stream.py "Hello"
+python examples/stream.py --model llama3 "Explain attention KV caching in a transformer."
+```
+
+Text arrives on stdout as it becomes available. Timing and usage go to
+stderr. Missing backend metrics display as `n/a`. A text chunk can contain
+multiple tokens. See [stream timing and cleanup](NOTES.md#6-streaming-inference).
+
 ## Use the library
 
 ```python
@@ -52,6 +65,21 @@ async def complete(prompt: str) -> str:
 Share one engine per event loop. The defaults allow 100 active and 100
 waiting requests per engine with a 60-second shared deadline. Tune them for
 your runtime. A zero queue rejects additional work immediately when busy.
+
+Both built-in providers also support incremental generation. Keep the
+context manager around the loop so a break closes the underlying stream.
+
+```python
+async def display(prompt: str) -> None:
+    async with engine.stream(InferenceRequest("demo", prompt)) as events:
+        async for event in events:
+            print(event.delta, end="", flush=True)
+            if event.done:
+                print(f"\nFirst text in {event.first_text_ms} ms")
+```
+
+Only a terminal event confirms success. An error after some text was
+delivered leaves partial output. Catch engine errors around the whole block.
 
 ## Verify
 
