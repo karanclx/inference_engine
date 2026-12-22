@@ -105,3 +105,30 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.provider.generate.side_effect = blocked
         with self.assertRaises(InferenceTimeoutError):
             await self.engine(timeout_seconds=0.02).infer(self.request)
+
+    async def test_burst_drains_in_bounded_waves(self):
+        active = peak = 0
+
+        async def generate(request, model):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(0)
+                return ProviderResult(request.prompt)
+            finally:
+                active -= 1
+
+        self.provider.generate.side_effect = generate
+        engine = self.engine(max_concurrency=4, max_queue_size=12)
+        for _ in range(3):
+            results = await asyncio.gather(
+                *(engine.infer(InferenceRequest("chat", str(i))) for i in range(100)),
+                return_exceptions=True,
+            )
+            self.assertEqual(sum(isinstance(r, EngineBusyError) for r in results), 84)
+            for i, response in enumerate(results[:16]):
+                self.assertEqual(response.output, str(i))
+                self.assertLessEqual(0, response.queue_ms)
+                self.assertLessEqual(response.queue_ms, response.latency_ms)
+            self.assertEqual((active, peak), (0, 4))
