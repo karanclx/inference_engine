@@ -16,3 +16,7 @@ class ProviderError(InferenceEngineError):
 class InferenceTimeoutError(ProviderError):
     """Raised when a provider call exceeds the configured timeout."""
 
+
+
+class EngineBusyError(InferenceEngineError):
+    """All active and waiting slots are occupied. No provider call was made."""
