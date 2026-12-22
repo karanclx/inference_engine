@@ -1,40 +1,64 @@
 # Inference Engine
 
-A small, provider-agnostic foundation for serving model inference. The core is
-an async Python library with no runtime dependencies. HTTP serving, persistence,
-vendor SDKs, and deployment are intentionally outside the core so they can be
-added behind stable interfaces as the product grows.
+An async Python 3.11+ library for routing text generation to a model runtime.
+The core has no runtime dependencies. Echo runs offline, and the optional
+Ollama adapter runs a model you already have installed locally.
 
-## Run the local example
-
-Requires Python 3.11 or newer.
+## Start offline
 
 ```sh
+python3 -m venv .venv
+source .venv/bin/activate
 python -m pip install -e .
 python examples/basic.py
+python examples/load.py
 ```
 
-The example uses `EchoProvider`, which is deterministic and makes no network
-calls. A production provider implements the `Provider` protocol and returns a
-normalized `ProviderResult`.
+The first example prints `Echo: Hello, world!`. The second simulates 1,000
+simultaneous submissions with eight active slots and 24 waiting slots.
+It should complete 32 and reject 968. It uses no model or network.
 
-## Core flow
+## Generate text locally
 
-`InferenceRequest` → `InferenceEngine` → `ModelRegistry` → provider adapter →
-`InferenceResponse`
+With Ollama running on 127.0.0.1:11434, choose an installed model from
+`ollama list`. If needed, run `ollama serve` in another terminal first.
 
-The engine centralizes model lookup, token-limit checks, concurrency bounds,
-timeouts, provider error normalization, request IDs, and latency measurement.
-It does not retry automatically: retry safety and policy depend on provider
-semantics and should be added deliberately.
+```sh
+python -m pip install -e '.[ollama]'
+python examples/local.py --model llama3 "Explain a semaphore in one sentence."
+```
 
-## Design boundaries
+The example prints text, finish reason, available token counts and elapsed
+milliseconds. It disables environment proxies and uses a 120-second deadline
+to allow for cold starts. Only use a trusted runtime for private prompts.
 
-- Callers use logical model names; the registry maps them to provider IDs.
-- Provider SDKs belong in adapter modules, not in the engine core.
-- The engine is async so adapters can use non-blocking network clients.
-- Errors are stable engine types; provider exception details stay chained for
-  internal diagnosis but are not exposed in the public message.
-- The in-memory registry and process-local concurrency limit are suitable for a
-  single process. Multi-process quotas, durable config, auth, streaming, and
-  HTTP serving can be added as separate layers.
+## Use the library
+
+```python
+from inference_engine import InferenceEngine, InferenceRequest, ModelRegistry, ModelSpec
+from inference_engine.providers.echo import EchoProvider
+
+registry = ModelRegistry([ModelSpec("demo", "local", "echo", max_tokens=128)])
+engine = InferenceEngine(
+    registry, {"local": EchoProvider()},
+    max_concurrency=4, max_queue_size=8, timeout_seconds=10,
+)
+
+async def complete(prompt: str) -> str:
+    result = await engine.infer(InferenceRequest("demo", prompt, max_tokens=32))
+    return result.output
+```
+
+Share one engine per event loop. The defaults allow 100 active and 100
+waiting requests per engine with a 60-second shared deadline. Tune them for
+your runtime. A zero queue rejects additional work immediately when busy.
+
+## Verify
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+Install the Ollama extra for the adapter tests. They use mock HTTP responses
+and require no running server. See the [technical walkthrough](NOTES.md) for
+design decisions, failure handling, tuning exercises and deployment limits.
