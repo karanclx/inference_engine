@@ -202,3 +202,78 @@ buffered delta followed by a timeout. The first write fits, the second
 blocks, and the deadline closes the source while the first event is still
 available. [HTTP tests](tests/test_ollama.py) also exercise partial Unicode
 records, premature EOF, cancellation and connection cleanup.
+
+## 7. Serving benchmarks
+
+**Why this exists.** A single stream answers how soon you saw text once.
+The burst demo checks overload behavior. Neither tells you how many requests
+per second finish within a latency budget under sustained demand. Use the
+[benchmark CLI](examples/benchmark.py) to compare scheduling changes under
+the same workload before deciding which optimization to build.
+
+### Method
+
+The [runner](src/inference_engine/benchmark.py) uses a closed loop. At each
+level it first runs serial warmups outside the timer. It then starts C workers
+for N total requests. A worker consumes the full stream before submitting its
+next request with a fresh ID. This bounds outstanding work and reuses the
+engine and HTTP pool. Sample storage grows with N. There is no fixed arrival
+rate. Slower service reduces offered load, so this experiment can understate
+the latency of independently arriving traffic. Rejections also free workers
+quickly. Always inspect the status counts.
+
+The design draws on [SGLang serving workloads](https://github.com/sgl-project/sglang/blob/main/docs/docs/developer_guide/benchmark_and_profiling.mdx)
+and [vLLM's goodput objectives](https://docs.vllm.ai/en/stable/cli/bench/serve/#goodput).
+Both are references. Neither is required to run this experiment.
+
+- Request throughput equals terminal successes divided by elapsed wall time.
+  Summing individual latencies would double-count overlapping work.
+- Goodput uses the same denominator. Count a success only when it delivers
+  nonempty text by the first deadline and a terminal event by the total
+  deadline. A length stop can qualify. This measures timeliness, not accuracy.
+- Output tokens/s uses backend counts over the whole run, including queueing.
+  Missing token counts make the aggregate unavailable. Echo has no tokenizer.
+- Latency and first text are observed by the client, starting just before
+  stream entry. Queue and estimated TPOT come from engine events. Only
+  completed streams contribute to latency distributions. Failed attempts
+  still consume wall time and are recorded separately in the JSON samples.
+- Nearest-rank percentiles select sorted observation ceil(p × n) with ranks
+  starting at one. For 12 successes P95 and P99 both equal the maximum.
+  Treat these short runs as diagnostics. Gather many more samples and repeat
+  in different orders before making tail-latency or capacity claims.
+
+### Experiment on local Llama 3
+
+Use the two Ollama commands in the [README](README.md#benchmark-streaming).
+Each row used the same prime-number prompt, temperature zero, a 16-token
+cap, one warmup and 12 measured attempts. The two-slot run used a separate
+server session. Repeated prompts may benefit from caching. Targets were
+500 ms to first text and 3000 ms total, chosen for illustration.
+
+| Clients | Slots | Median queue | Median first text | Median total | Requests/s | Good/s | Met both |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 0.01 ms | 111 ms | 783 ms | 1.28 | 1.28 | 12/12 |
+| 2 | 1 | 810 ms | 925 ms | 1636 ms | 1.22 | 0.10 | 1/12 |
+| 2 | 2 | 0.01 ms | 770 ms | 1447 ms | 1.37 | 0.11 | 1/12 |
+
+All 36 streams ended at the token cap. The second slot removed local
+queueing while 11 of 12 still missed the first-text target. A permit only
+authorizes another provider call. Runtime scheduling and GPU execution remain
+outside the engine's control. Instrument the backend before attributing the
+remaining wait to a specific cause.
+
+**Exercise.** Recompute goodput from a saved JSON run with a 1000 ms
+first-text target. Count samples with status ok, a defined first_text_ms
+at most 1000 and latency_ms at most 3000, then divide by seconds. This
+changes your definition of service quality without changing execution speed.
+
+### What remains for an independent runtime
+
+The existing library routes, bounds, streams and measures inference. Ollama
+still owns tokenization, model weights, forward passes, sampling and cache
+allocation. The next milestone is a small native backend with a reference
+test comparing next-token logits and greedy token IDs. Then add incremental
+KV caching and verify parity against full-prefix decoding. Finally schedule
+multiple sequences per decode iteration, with explicit memory budgets and
+cancellation tests. Production HTTP serving, authentication, multi-worker
+limits and operations are a separate deployment track.
