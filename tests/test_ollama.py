@@ -1,3 +1,4 @@
+import asyncio
 import json
 import unittest
 from importlib.util import find_spec
@@ -144,3 +145,23 @@ class OllamaStreamTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ProviderError, "^provider request failed$"):
             await self.collect(records, 503)
         self.assertTrue(records.closed)
+
+    async def test_early_exit_closes_live_http_body(self):
+        class OpenBody(Records):
+            async def __aiter__(self):
+                yield b'{"response":"first","done":false}\n'
+                await asyncio.Event().wait()
+
+        body = OpenBody()
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=body))
+        async with httpx.AsyncClient(base_url="http://local.test", transport=transport) as client:
+            engine = InferenceEngine(
+                ModelRegistry([ModelSpec("chat", "local", "llama3")]),
+                {"local": OllamaProvider(client)},
+            )
+            async with engine.stream(InferenceRequest("chat", "hi")) as stream:
+                first = await asyncio.wait_for(anext(stream), 1)
+                self.assertEqual(first.delta, "first")
+                self.assertFalse(body.closed)
+            self.assertTrue(body.closed)
+            self.assertFalse(client.is_closed)
