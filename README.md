@@ -90,3 +90,22 @@ python -m unittest discover -s tests -v
 Install the Ollama extra for the adapter tests. They use mock HTTP responses
 and require no running server. See the [technical walkthrough](NOTES.md) for
 design decisions, failure handling, tuning exercises and deployment limits.
+
+## Benchmark streaming
+
+```sh
+python examples/benchmark.py --requests 100 --concurrency 1 2 4
+python examples/benchmark.py --model llama3 --max-tokens 16 --requests 12 --concurrency 1 2
+python examples/benchmark.py --model llama3 --max-tokens 16 --requests 12 --concurrency 2 --slots 2 --json > run.json
+```
+
+The first command uses offline Echo. The others require Ollama. Each client
+sends another request as soon as its last one finishes. Change client count
+with `--concurrency`, engine capacity with `--slots` and waiting capacity
+with `--queue`. One serial warmup per level is excluded by default.
+
+Goodput counts successful streams per second that meet both latency targets.
+Set them with `--first-ms` and `--total-ms` (defaults 500 and 3000).
+Inspect finish reasons for truncation. JSON exports include settings and
+samples without prompt or response text. Save your prompt separately to
+repeat a custom workload. See [benchmark design and results](NOTES.md#7-serving-benchmarks).
