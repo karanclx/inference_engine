@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Mapping, Protocol
 
 from inference_engine.models import InferenceRequest, ModelSpec
@@ -13,6 +14,18 @@ class ProviderResult:
     output: str
     finish_reason: str = "stop"
     usage: Mapping[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.output, str):
+            raise ValueError("output must be text")
+        if not isinstance(self.finish_reason, str) or not self.finish_reason.strip():
+            raise ValueError("finish_reason must be nonempty text")
+        if not isinstance(self.usage, Mapping) or any(
+            not isinstance(k, str) or type(v) is not int or v < 0
+            for k, v in self.usage.items()
+        ):
+            raise ValueError("usage must map strings to nonnegative counts")
+        object.__setattr__(self, "usage", MappingProxyType(dict(self.usage)))
 
 
 class Provider(Protocol):
