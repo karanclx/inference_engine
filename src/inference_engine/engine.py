@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
+from math import isfinite
 from time import perf_counter
 from typing import Mapping
 
-from inference_engine.errors import InferenceTimeoutError, ProviderError
+from inference_engine.errors import EngineBusyError, InferenceTimeoutError, ProviderError
 from inference_engine.models import InferenceRequest, InferenceResponse
-from inference_engine.provider import Provider
+from inference_engine.provider import Provider, ProviderResult
 from inference_engine.registry import ModelRegistry
 
 
@@ -22,11 +24,20 @@ class InferenceEngine:
         *,
         timeout_seconds: float = 60.0,
         max_concurrency: int = 100,
+        max_queue_size: int = 100,
     ) -> None:
-        if timeout_seconds <= 0:
+        if (
+            type(timeout_seconds) not in (float, int)
+            or timeout_seconds <= 0
+            or not isfinite(timeout_seconds)
+        ):
             raise ValueError("timeout_seconds must be greater than zero")
-        if max_concurrency <= 0:
+        if type(max_concurrency) is not int or max_concurrency <= 0:
             raise ValueError("max_concurrency must be greater than zero")
+        if type(max_queue_size) is not int or max_queue_size < 0:
+            raise ValueError("max_queue_size must be a nonnegative integer")
+        self._admission_limit = max_concurrency + max_queue_size
+        self._pending = 0
         self._registry = registry
         self._providers = dict(providers)
         self._timeout_seconds = timeout_seconds
@@ -42,18 +53,27 @@ class InferenceEngine:
                 f"max_tokens exceeds the model limit of {model.max_tokens}"
             )
 
+        if request.max_tokens is None:
+            request = replace(request, max_tokens=model.max_tokens)
+
+        # On a single event loop no other task can run between check and increment.
+        if self._pending >= self._admission_limit:
+            raise EngineBusyError("inference capacity exhausted")
         started = perf_counter()
+        self._pending += 1
         try:
-            async with self._capacity:
-                async with asyncio.timeout(self._timeout_seconds):
+            async with asyncio.timeout(self._timeout_seconds):
+                async with self._capacity:
                     result = await provider.generate(request, model)
-        except TimeoutError as exc:
-            raise InferenceTimeoutError("provider request timed out") from exc
-        except ProviderError:
-            raise
+                    if not isinstance(result, ProviderResult):
+                        raise TypeError("expected ProviderResult")
+        except (TimeoutError, InferenceTimeoutError) as exc:
+            raise InferenceTimeoutError("inference request timed out") from exc
         except Exception as exc:
-            # Keep provider internals out of the public exception message.
+            # Even adapter-defined ProviderError messages may contain secrets.
             raise ProviderError("provider request failed") from exc
+        finally:
+            self._pending -= 1
 
         return InferenceResponse(
             request_id=request.request_id,
