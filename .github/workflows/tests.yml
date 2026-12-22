@@ -20,6 +20,7 @@ jobs:
           python examples/basic.py
           python examples/stream.py "offline check"
           python examples/load.py
+          python examples/benchmark.py --requests 8 --concurrency 1 2 --json > benchmark.json
       - name: Test the core and mock Ollama transport
         run: |
           python -m pip install '.[ollama]'
