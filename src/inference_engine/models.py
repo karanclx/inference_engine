@@ -73,3 +73,32 @@ def _require_text(key: str, value: str) -> None:
 def _check_limit(value: int) -> None:
     if type(value) is not int or value <= 0:
         raise ValueError("max_tokens must be a positive integer")
+
+
+@dataclass(frozen=True, slots=True)
+class StreamEvent:
+    """Append delta once. A finish reason marks the single terminal event."""
+
+    request_id: str
+    model: str
+    provider: str
+    delta: str
+    elapsed_ms: float
+    queue_ms: float
+    first_text_ms: float | None
+    chunk_gap_ms: float | None = None
+    finish_reason: str | None = None
+    usage: Mapping[str, int] = field(default_factory=dict)
+    decode_tokens_per_second: float | None = None
+
+    @property
+    def done(self) -> bool:
+        return self.finish_reason is not None
+
+    @property
+    def tpot_ms(self) -> float | None:
+        """End-to-end estimate using the backend's final completion count."""
+        count = self.usage.get("completion_tokens", 0)
+        if not self.done or self.first_text_ms is None or count < 2:
+            return None
+        return (self.elapsed_ms - self.first_text_ms) / (count - 1)
