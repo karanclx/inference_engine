@@ -64,6 +64,7 @@ class InferenceEngine:
         try:
             async with asyncio.timeout(self._timeout_seconds):
                 async with self._capacity:
+                    admitted = perf_counter()
                     result = await provider.generate(request, model)
                     if not isinstance(result, ProviderResult):
                         raise TypeError("expected ProviderResult")
@@ -83,4 +84,5 @@ class InferenceEngine:
             latency_ms=(perf_counter() - started) * 1000,
             finish_reason=result.finish_reason,
             usage=result.usage,
+            queue_ms=(admitted - started) * 1000,
         )
