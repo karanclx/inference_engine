@@ -172,3 +172,36 @@ For the streaming workload, add `--scratch --preallocate` to a
 use the original growing cache. Preallocation reserves the full request
 budget upfront and can cost more for short generations. See the
 [design and timings](NOTES.md#10-preallocated-kv-storage).
+
+## Batch concurrent requests
+
+With the PyTorch extra installed and SmolLM2-135M cached, compare four
+different prompts, run a load test, or reproduce the paired benchmark.
+
+```sh
+python examples/batch.py --offline --device mps
+python examples/benchmark.py --torch-model HuggingFaceTB/SmolLM2-135M --scratch --preallocate --offline --device mps --slots 4 --concurrency 1 4 --batch-size 4 --batch-wait-ms 2 --batch-tokens 8192
+python examples/benchmark_batch.py --offline --device mps
+```
+
+Use `--device cpu` for CPU. Omit `--offline` to download missing weights.
+Omit `--batch-size` from the load test to run the original provider.
+Set the engine's concurrency limit to at least the desired batch size.
+The paired benchmark loads one model and compares both providers automatically.
+
+```python
+from inference_engine import InferenceEngine, ModelRegistry, ModelSpec
+from inference_engine.providers.batched import DynamicBatchProvider
+from inference_engine.torch_runner import TorchRunner
+
+model = "HuggingFaceTB/SmolLM2-135M"
+runner = TorchRunner.load(model, scratch=True, preallocate=True)
+provider = DynamicBatchProvider(runner, max_batch_size=4, wait_ms=2)
+engine = InferenceEngine(
+    ModelRegistry([ModelSpec("chat", "local", model, 128)]),
+    {"local": provider}, max_concurrency=4,
+)
+```
+
+Use the same `infer` and `stream` interfaces. Share one provider per runner
+and event loop. See [scheduling and performance](NOTES.md#11-dynamic-batching).
