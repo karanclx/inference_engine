@@ -617,3 +617,91 @@ lengths waste padding, and one long generation can delay the next group.
 The [mixed-prompt example](examples/batch.py) checks correctness separately.
 It matched text, usage, IDs and finish reasons on both devices. Do not infer
 mixed-traffic speedups or production tail latency from the short uniform run.
+
+## 12. Continuous batching
+
+**What problem does this solve?** Consider a four-row batch with completion
+limits [40, 8, 8, 8]. After eight steps only one request needs more tokens.
+The original provider keeps computing the three finished rows until step 40.
+Their callers have already received results, but queued prompts cannot use
+those rows. The [continuous scheduler](src/inference_engine/providers/continuous.py)
+checks for available rows at each step boundary.
+
+### How one refill works
+
+1. Collect an initial batch using the existing FIFO window. Apply prompt and
+   output limits before dispatch. Run one forward and route results to the
+   corresponding streams. Retire requests that reached EOS, their token
+   budget or cancellation.
+2. Examine the pending FIFO. Admit only what fits the row count, model
+   context and padded KV budget. A large request at the front can delay
+   smaller requests. During decoding there is no additional collection wait.
+3. Prefill the admitted prompts together, apart from the running rows. Their
+   first predictions go directly to their streams. Limit this to one prefill
+   group between decode steps so existing generations keep progressing.
+   A long prefill can still delay the next token of an ongoing response.
+4. Recheck cancellation after the prefill. [BatchDecoder](src/inference_engine/batch_decoder.py)
+   retains each survivor's text decoder, generated count and most recently
+   predicted token. For P prompt tokens and G generated tokens, exactly
+   P + G − 1 positions are cached. The most recent prediction becomes the
+   next model input. Copying it into the cache too early would advance RoPE
+   and corrupt the continuation.
+5. [KV repacking](src/inference_engine/kv_cache.py) copies only valid cached
+   suffixes into a new right-aligned batch. Shorter rows get zero padding
+   and updated masks. The logical positions stay unchanged. Inactive rows
+   disappear and previously computed prompts never run again. With unchanged
+   membership the existing in-place cache remains in use.
+
+For surviving prefix lengths L and remaining decode budgets R, reserve
+rows × (max(L) + max(R)) positions. This bounds the resulting batch. During
+a merge the old, incoming and replacement tensors can briefly coexist, so
+the token budget does not bound peak device memory. Copying live KV tensors
+on membership changes makes long contexts more expensive. A paged KV pool
+could replace these copies with block-table updates.
+
+The [vLLM scheduler](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/sched/scheduler.py)
+informed the distinction between running and waiting requests.
+[SGLang's scheduler](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/scheduler.py)
+and [ScheduleBatch](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/schedule_batch.py)
+informed filtering completed rows and merging new prefills. Our implementation
+uses dense tensors and a single model worker. These engines are references.
+
+### Controlled comparison against dynamic batching
+
+[Benchmark](examples/benchmark_continuous.py) · [Raw timings](benchmarks/continuous_smollm2_m4.json)
+
+Each trial submits 12 streaming requests to four model slots with a 10 ms
+initial window. All use the same prompt, FP32 SmolLM2-135M scratch model,
+preallocated KV storage and greedy decoding on Apple M4. Both providers
+share one resident model and run sequentially in alternating order. One
+warmup per mode and workload is excluded. Table entries are medians of
+four measured trials. First-text times are medians of per-trial medians.
+
+In exploratory trials, concurrent tokenization changed which requests entered
+the same group. For this comparison a single executor worker keeps tokenization
+in submission order. All workloads generate 192 tokens. Uniform requests
+each generate 16. Interleaved requests repeat [40, 8, 8, 8] three times.
+Clustered requests put the same three 40-token requests first, followed by
+nine 8-token requests. The harness checks text equality and output counts.
+
+| Device | Workload | Dynamic → continuous tokens/s | First text ms | Refilled rows |
+| --- | --- | ---: | ---: | ---: |
+| CPU | Uniform | 200.6 → 204.1 | 342 → 337 | 0 |
+| CPU | Interleaved | 81.2 → 172.1 | 818 → 178 | 8 |
+| CPU | Clustered | 172.3 → 179.3 | 820 → 423 | 8 |
+| MPS | Uniform | 335.0 → 313.8 | 210 → 218 | 0 |
+| MPS | Interleaved | 129.2 → 270.9 | 521 → 107 | 8 |
+| MPS | Clustered | 285.3 → 288.3 | 491 → 275 | 8 |
+
+The interleaved baseline needs 120 forwards across three groups. The recorded
+continuous runs used 59 forwards including refills. In the clustered case
+the baseline already needs only 56 and continuous used 53. Uniform groups
+finish together, leaving no holes. The measured 6.3% uniform MPS regression
+is a reason to keep continuous scheduling opt-in. Four trials per workload
+cannot establish a universal speedup or bound tail latency.
+
+The [late-arrival example](examples/continuous.py) separately checks mixed
+prompts, IDs, usage, finish reasons and text. Two later requests finished
+before the original 40-token generation on CPU and MPS. The offline tests
+cover cancellation, repeated replacement, over-budget deferral, recovery
+from a failed merge, and logits after reordering rows from multiple caches.
