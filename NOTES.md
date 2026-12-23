@@ -541,3 +541,79 @@ or evaluate it at your own context lengths and concurrency.
 failed steps, overflow, reset, isolation, generator cleanup and multi-token
 batched appends. The pretrained verifier also matched 48 greedy IDs and text
 across three prompts per device against Hugging Face with preallocation enabled.
+
+## 11. Dynamic batching
+
+**Why build it?** With the original PyTorch provider, four concurrent requests
+could each acquire an engine permit, but the model still executed one row at
+a time. Four equal 16-token completions needed 64 forwards. A full batch of
+four needs 16. Larger matrix operations offer more work per weight read and
+amortize Python dispatch. The number of output tokens stays the same.
+
+### From incoming requests to a shared forward
+
+1. The [provider](src/inference_engine/providers/batched.py) tokenizes off
+   the event loop and queues jobs in the order tokenization finishes. The
+   oldest queued job starts a collection window. The scheduler dispatches
+   when the batch fills, its window expires, or the next row cannot fit.
+   A previous batch may keep the device busy beyond that window. The engine's
+   overall deadline still applies. The existing queue_ms reports only the
+   wait for an engine permit. Client first-text latency includes batch waits.
+2. For B jobs with longest prompt P and largest output budget N, the
+   rectangular cache needs B × (P + N − 1) positions. The scheduler checks
+   both per-row context and total padded capacity. The default total limit
+   equals one model context, or 8192 positions for SmolLM2. At FP32 that
+   covers 360 MiB of KV data, excluding model weights and workspaces.
+   A single oversized job fails before entering a batch.
+3. The [batch decoder](src/inference_engine/batch_decoder.py) left-pads prompts
+   so every row's last column contains a real token. For lengths two and four,
+   the first row is [pad, pad, A, B]. Physical column 2 holds A, whose logical
+   RoPE position is zero. The next generated input occupies column 4 with
+   logical position two. A key mask excludes padding during prefill and every
+   decode step. The [mask test](tests/test_batching.py) also crosses a
+   128-position attention tile with an entirely padded first tile.
+4. Each step projects all rows in one model invocation. Greedy IDs travel
+   back together. Temperature sampling, incremental text decoding, EOS,
+   token accounting and maximum output lengths remain independent per row.
+   Each request has its own output queue bounded by its token limit. A slow
+   reader can accumulate its completion in memory while peers keep reading.
+5. Cancelled waiting requests leave the queue. Completed and cancelled rows
+   stop receiving output. Physical rows stay in the cache until the last active
+   request ends. The provider closes that cache and schedules the next group.
+   A failed forward fails the active rows together. A subsequent batch can run.
+
+The [vLLM scheduler](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/sched/scheduler.py)
+informed the separate limits on sequence count and token work. Our token
+limit measures reserved KV positions. [SGLang's ScheduleBatch](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/schedule_batch.py)
+informed the separation of queued request state from the tensors used in a
+forward. This implementation forms batches dynamically and fixes membership
+until completion. Continuous batching would retire and replace rows between
+decode steps. That requires independent cache positions and slot management.
+
+### Paired experiment
+
+[Benchmark code](examples/benchmark_batch.py) and [raw timings](benchmarks/dynamic_smollm2_m4.json).
+Both paths used the same resident FP32 SmolLM2-135M scratch model with
+preallocated KV storage on an Apple M4. The baseline is the existing
+PyTorchProvider. Each path got one excluded warmup run per client count.
+Four measured pairs alternated order. Each trial streamed eight requests,
+each generating 16 tokens from the same prompt at temperature zero. The
+batch cap was four and the collection window was 2 ms. Engine permits
+equalled client count. The harness includes tokenization, scheduling and
+stream delivery. It excludes model loading. Values below are medians across
+the four trials, including medians of within-trial p50s.
+
+| Device | Clients | Output tokens/s, original → batched | Median total ms | Median first text ms |
+| --- | ---: | ---: | ---: | ---: |
+| CPU | 1 | 88.0 → 87.3 | 181.9 → 183.4 | 19.0 → 21.6 |
+| CPU | 4 | 88.2 → 202.2 | 722.7 → 312.0 | 57.0 → 26.0 |
+| MPS | 1 | 93.7 → 94.0 | 165.6 → 168.4 | 13.7 → 16.7 |
+| MPS | 4 | 113.1 → 360.9 | 554.8 → 174.6 | 39.9 → 14.4 |
+
+Every four-client batched trial formed two full groups of four. This favorable
+workload improved throughput 2.29× on CPU and 3.19× on MPS. Single-client
+first text arrived later, which is why the feature is opt-in. Mixed prompt
+lengths waste padding, and one long generation can delay the next group.
+The [mixed-prompt example](examples/batch.py) checks correctness separately.
+It matched text, usage, IDs and finish reasons on both devices. Do not infer
+mixed-traffic speedups or production tail latency from the short uniform run.
