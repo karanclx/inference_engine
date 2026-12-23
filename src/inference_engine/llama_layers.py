@@ -4,6 +4,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from inference_engine.kv_cache import LayerBuffer
+
 
 class RMSNorm(nn.Module):
     def __init__(self, width: int, eps: float):
@@ -41,7 +43,7 @@ class GroupedAttention(nn.Module):
         self.v_proj = nn.Linear(cfg.hidden_size, kv_width, bias=False)
         self.o_proj = nn.Linear(q_width, cfg.hidden_size, bias=False)
 
-    def forward(self, x, tables, past):
+    def forward(self, x, tables, past, offset=0):
         batch, length, _ = x.shape
 
         def heads(projection):
@@ -50,7 +52,9 @@ class GroupedAttention(nn.Module):
         q = rotate(heads(self.q_proj), tables)
         k = rotate(heads(self.k_proj), tables)
         v = heads(self.v_proj)
-        if past is not None:
+        if isinstance(past, LayerBuffer):
+            k, v = past.append(offset, k, v)
+        elif past is not None:
             k = torch.cat((past[0], k), dim=2)
             v = torch.cat((past[1], v), dim=2)
 
@@ -96,7 +100,7 @@ class DecoderBlock(nn.Module):
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.mlp = SwiGLU(cfg)
 
-    def forward(self, x, tables, past):
-        update, kv = self.self_attn(self.input_layernorm(x), tables, past)
+    def forward(self, x, tables, past, offset=0):
+        update, kv = self.self_attn(self.input_layernorm(x), tables, past, offset)
         x = x + update
         return x + self.mlp(self.post_attention_layernorm(x)), kv
