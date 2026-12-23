@@ -73,6 +73,32 @@ class StaticKVCache:
             raise ValueError("invalid KV commit")
         self._length = end
 
+    @classmethod
+    @torch.inference_mode()
+    def repack(cls, model, rows, remaining: int):
+        """Right-align live prefixes from (cache, row index, logical length) triples."""
+        if not rows or remaining < 1:
+            raise ValueError("need live rows and positive decode space")
+        for source, index, length in rows:
+            if source._owner is not model or not 0 <= index < source.batch_size:
+                raise ValueError("invalid source cache or row")
+            if not 1 <= length <= source.length:
+                raise ValueError("invalid live prefix length")
+        width = max(length for _, _, length in rows)
+        target = cls(model, width + remaining, len(rows))
+        for row, (source, index, length) in enumerate(rows):
+            start = width - length
+            for dst, src in zip(target._layers, source._layers, strict=True):
+                for out, old in ((dst.key, src.key), (dst.value, src.value)):
+                    # Masking scores alone cannot suppress NaNs in uninitialized V.
+                    if start:
+                        out[row, :, :start].zero_()
+                    out[row, :, start:width].copy_(
+                        old[index, :, source.length - length:source.length]
+                    )
+        target.commit(width)
+        return target
+
     def reset(self):
         if not self._layers:
             raise ValueError("KV cache is closed")
