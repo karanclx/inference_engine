@@ -109,3 +109,27 @@ Set them with `--first-ms` and `--total-ms` (defaults 500 and 3000).
 Inspect finish reasons for truncation. JSON exports include settings and
 samples without prompt or response text. Save your prompt separately to
 repeat a custom workload. See [benchmark design and results](NOTES.md#7-serving-benchmarks).
+
+## Run the native PyTorch backend
+
+This optional backend runs a decoder-only model in the Python process.
+It uses a raw completion prompt. No Ollama server is required.
+
+```sh
+python -m pip install -e '.[pytorch]'
+python examples/pytorch.py "The planets of the solar system are" --max-tokens 32
+python examples/pytorch.py "The planets of the solar system are" --device mps --offline
+python examples/verify_pytorch.py --offline --device mps
+python -m unittest discover -s tests -p test_pytorch.py -v
+```
+
+The first run downloads the [SmolLM2-135M base checkpoint](https://huggingface.co/HuggingFaceTB/SmolLM2-135M).
+Use `--offline` with cached files or `--model /path/to/checkpoint` for local
+weights. The loader requires safetensors, a fast tokenizer and a supported
+decoder-only architecture. CPU is the default. Use MPS on supported Macs.
+CUDA is selectable with a compatible PyTorch installation.
+
+Temperature defaults to greedy decoding. Use `--temperature 0.7` to sample
+or `--no-cache` to recompute the prefix at each step. The existing benchmark
+accepts `--torch-model HuggingFaceTB/SmolLM2-135M`. See the [implementation
+notes and controlled comparison](NOTES.md#8-native-pytorch-decoding).
