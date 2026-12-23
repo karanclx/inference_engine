@@ -20,6 +20,7 @@ def arguments():
     backend.add_argument("--torch-model", help="Transformers model ID or local directory")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--scratch", action="store_true", help="use the in-repo Llama decoder")
+    parser.add_argument("--preallocate", action="store_true", help="reserve scratch KV storage once")
     parser.add_argument("--no-cache", action="store_true", help="disable PyTorch KV reuse")
     parser.add_argument("--offline", action="store_true", help="only use cached PyTorch files")
     parser.add_argument("--prompt", default="List the first twenty prime numbers in order.")
@@ -33,6 +34,8 @@ def arguments():
     parser.add_argument("--total-ms", type=float, default=3000)
     parser.add_argument("--json", action="store_true", help="emit summary and raw samples")
     args = parser.parse_args()
+    if args.preallocate and (not args.scratch or args.no_cache):
+        parser.error("--preallocate requires --scratch and caching")
     if not all(1 <= c <= args.requests for c in args.concurrency):
         parser.error("each concurrency must be between 1 and --requests")
     if min(args.slots, args.max_tokens) < 1 or min(args.warmup, args.queue) < 0:
@@ -71,7 +74,8 @@ async def main(args):
 
             runner = await asyncio.to_thread(
                 TorchRunner.load, checkpoint, device=args.device,
-                use_cache=not args.no_cache, local_files_only=args.offline, scratch=args.scratch,
+                use_cache=not args.no_cache, preallocate=args.preallocate,
+                local_files_only=args.offline, scratch=args.scratch,
             )
             provider = PyTorchProvider(runner)
         elif args.model:
