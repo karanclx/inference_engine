@@ -6,7 +6,7 @@ from inspect import signature
 
 import torch
 from tokenizers.decoders import DecodeStream
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoTokenizer
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +38,7 @@ class TorchRunner:
         self.device = torch.device(device)
         self.use_cache = use_cache
         self.context = model.config.max_position_embeddings
-        eos = model.generation_config.eos_token_id
+        eos = getattr(model, "generation_config", model.config).eos_token_id
         if eos is None:
             eos = tokenizer.eos_token_id
         self.eos = set(eos if isinstance(eos, (list, tuple)) else [eos])
@@ -46,13 +46,22 @@ class TorchRunner:
         self._last_only = "logits_to_keep" in signature(model.forward).parameters
 
     @classmethod
-    def load(cls, name: str, *, device="cpu", use_cache=True, local_files_only=False):
+    def load(
+        cls, name: str, *, device="cpu", use_cache=True, local_files_only=False, scratch=False
+    ):
         """Load once at startup. Never execute custom repository code."""
         options = dict(local_files_only=local_files_only, trust_remote_code=False)
         tokenizer = AutoTokenizer.from_pretrained(name, use_fast=True, **options)
-        model = AutoModelForCausalLM.from_pretrained(
-            name, use_safetensors=True, dtype=torch.float32, **options
-        )
+        if scratch:
+            from inference_engine.llama_weights import load_llama
+
+            model = load_llama(name, local_files_only=local_files_only)
+        else:
+            from transformers import AutoModelForCausalLM
+
+            model = AutoModelForCausalLM.from_pretrained(
+                name, use_safetensors=True, dtype=torch.float32, **options
+            )
         return cls(name, model, tokenizer, device=device, use_cache=use_cache)
 
     @torch.inference_mode()
