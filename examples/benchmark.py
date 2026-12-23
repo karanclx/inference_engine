@@ -23,6 +23,7 @@ def arguments():
     parser.add_argument("--preallocate", action="store_true", help="reserve scratch KV storage once")
     parser.add_argument("--no-cache", action="store_true", help="disable PyTorch KV reuse")
     parser.add_argument("--batch-size", type=int, help="enable dynamic batching up to this many rows")
+    parser.add_argument("--continuous", action="store_true", help="refill rows during decoding")
     parser.add_argument("--batch-wait-ms", type=float, default=2.0)
     parser.add_argument("--batch-tokens", type=int, help="maximum padded KV positions per batch")
     parser.add_argument("--offline", action="store_true", help="only use cached PyTorch files")
@@ -37,6 +38,8 @@ def arguments():
     parser.add_argument("--total-ms", type=float, default=3000)
     parser.add_argument("--json", action="store_true", help="emit summary and raw samples")
     args = parser.parse_args()
+    if args.continuous and args.batch_size is None:
+        parser.error("--continuous requires --batch-size")
     if args.batch_size is not None:
         if not args.preallocate or args.batch_size < 1:
             parser.error("dynamic batching requires --preallocate and a positive --batch-size")
@@ -94,7 +97,10 @@ async def main(args):
             else:
                 from inference_engine.providers.batched import DynamicBatchProvider
 
-                provider = DynamicBatchProvider(
+                from inference_engine.providers.continuous import ContinuousBatchProvider
+
+                provider_class = ContinuousBatchProvider if args.continuous else DynamicBatchProvider
+                provider = provider_class(
                     runner, max_batch_size=args.batch_size, wait_ms=args.batch_wait_ms,
                     max_batch_tokens=args.batch_tokens,
                 )
@@ -125,6 +131,8 @@ async def main(args):
         for level in args.concurrency:
             if args.batch_size is not None:
                 provider.batch_sizes.clear()
+                if args.continuous:
+                    provider.refilled_rows = 0
             run = await benchmark(
                 engine, request, concurrency=level, requests=args.requests, warmup=args.warmup
             )
@@ -133,6 +141,10 @@ async def main(args):
                 # The benchmark helper runs warmups serially before the timed trials.
                 provider.batch_sizes[1] -= args.warmup
                 row["batch_sizes"] = dict(+provider.batch_sizes)
+                if args.continuous:
+                    row["refilled_rows"] = provider.refilled_rows
+                    if not args.json:
+                        print(f"  refilled rows: {provider.refilled_rows}")
                 if not args.json:
                     print(f"  batch size counts: {row['batch_sizes']}")
             failed |= row["completed"] == 0
