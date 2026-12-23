@@ -5,6 +5,8 @@ from torch import nn
 from torch.nn import functional as F
 
 from inference_engine.kv_cache import LayerBuffer
+from inference_engine.paged_attention import paged_attention
+from inference_engine.paged_cache import PagedLayer
 
 
 class RMSNorm(nn.Module):
@@ -52,7 +54,13 @@ class GroupedAttention(nn.Module):
         q = rotate(heads(self.q_proj), tables)
         k = rotate(heads(self.k_proj), tables)
         v = heads(self.v_proj)
-        if isinstance(past, LayerBuffer):
+        if isinstance(past, PagedLayer):
+            past.write(k, v)
+            if past.tiles:
+                context = paged_attention(q, past.storage, past.tiles)
+                return self.o_proj(context.reshape(batch, 1, -1)), None
+            # Prefill already has all prompt keys and values in dense tensors.
+        elif isinstance(past, LayerBuffer):
             k, v = past.append(offset, k, v)
         elif past is not None:
             k = torch.cat((past[0], k), dim=2)
