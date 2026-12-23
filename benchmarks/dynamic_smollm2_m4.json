@@ -1,0 +1,434 @@
+{
+  "hardware": "Apple M4",
+  "checkpoint_revision": "93efa2f097d58c2a74874c7e644dbc9b0cee75a2",
+  "dtype": "float32",
+  "baseline_commit": "d0bb94f",
+  "runs": [
+    {
+      "config": {
+        "model": "HuggingFaceTB/SmolLM2-135M",
+        "device": "cpu",
+        "offline": true,
+        "clients": [
+          1,
+          4
+        ],
+        "batch_size": 4,
+        "wait_ms": 2,
+        "requests": 8,
+        "max_tokens": 16,
+        "repeats": 4
+      },
+      "torch": "2.16.0",
+      "results": [
+        {
+          "clients": 1,
+          "medians": {
+            "serial": {
+              "seconds": 1.4538273329817457,
+              "output_tokens_per_second": 88.04353297542434,
+              "p50_ms": 181.91279099846724,
+              "p95_ms": 183.09325049631298,
+              "first_text_p50_ms": 18.999021005583927
+            },
+            "dynamic": {
+              "seconds": 1.4658987500006333,
+              "output_tokens_per_second": 87.31844655002004,
+              "p50_ms": 183.37635450006928,
+              "p95_ms": 185.6705415120814,
+              "first_text_p50_ms": 21.558416498010047
+            }
+          },
+          "trials": {
+            "serial": [
+              {
+                "seconds": 1.4482178750040475,
+                "output_tokens_per_second": 88.38449117999062,
+                "p50_ms": 180.56370798149146,
+                "p95_ms": 182.640207989607,
+                "first_text_p50_ms": 18.456833000527695,
+                "batch_sizes": null
+              },
+              {
+                "seconds": 1.45257662498625,
+                "output_tokens_per_second": 88.1192756362933,
+                "p50_ms": 181.88016599742696,
+                "p95_ms": 182.8109170019161,
+                "first_text_p50_ms": 18.872875021770597,
+                "batch_sizes": null
+              },
+              {
+                "seconds": 1.4665971249924041,
+                "output_tokens_per_second": 87.27686548592064,
+                "p50_ms": 182.71612501121126,
+                "p95_ms": 194.29295798181556,
+                "first_text_p50_ms": 19.125166989397258,
+                "batch_sizes": null
+              },
+              {
+                "seconds": 1.4550780409772415,
+                "output_tokens_per_second": 87.96779031455539,
+                "p50_ms": 181.94541599950753,
+                "p95_ms": 183.37558399070986,
+                "first_text_p50_ms": 19.27162500214763,
+                "batch_sizes": null
+              }
+            ],
+            "dynamic": [
+              {
+                "seconds": 1.4660651670128573,
+                "output_tokens_per_second": 87.308533672349,
+                "p50_ms": 184.09733299631625,
+                "p95_ms": 185.81979200826026,
+                "first_text_p50_ms": 21.685583982616663,
+                "batch_sizes": {
+                  "1": 8
+                }
+              },
+              {
+                "seconds": 1.4593339170096442,
+                "output_tokens_per_second": 87.711248610111,
+                "p50_ms": 182.65225001960061,
+                "p95_ms": 185.52129101590253,
+                "first_text_p50_ms": 20.857541006989777,
+                "batch_sizes": {
+                  "1": 8
+                }
+              },
+              {
+                "seconds": 1.4682688750035595,
+                "output_tokens_per_second": 87.17749329099529,
+                "p50_ms": 183.40208398876712,
+                "p95_ms": 185.844374995213,
+                "first_text_p50_ms": 21.626166009809822,
+                "batch_sizes": {
+                  "1": 8
+                }
+              },
+              {
+                "seconds": 1.4657323329884093,
+                "output_tokens_per_second": 87.32835942769108,
+                "p50_ms": 183.35062501137145,
+                "p95_ms": 184.24012497416697,
+                "first_text_p50_ms": 21.49066698621027,
+                "batch_sizes": {
+                  "1": 8
+                }
+              }
+            ]
+          }
+        },
+        {
+          "clients": 4,
+          "medians": {
+            "serial": {
+              "seconds": 1.4518023960117716,
+              "output_tokens_per_second": 88.16644377258066,
+              "p50_ms": 722.6563125004759,
+              "p95_ms": 729.0909375005867,
+              "first_text_p50_ms": 56.98333351756446
+            },
+            "dynamic": {
+              "seconds": 0.6330070414987858,
+              "output_tokens_per_second": 202.21927455192701,
+              "p50_ms": 311.97018799139187,
+              "p95_ms": 317.5557500071591,
+              "first_text_p50_ms": 26.0109789960552
+            }
+          },
+          "trials": {
+            "serial": [
+              {
+                "seconds": 1.4478918749955483,
+                "output_tokens_per_second": 88.40439138481494,
+                "p50_ms": 720.8935839880724,
+                "p95_ms": 726.592958002584,
+                "first_text_p50_ms": 57.338250015163794,
+                "batch_sizes": null
+              },
+              {
+                "seconds": 1.453848792007193,
+                "output_tokens_per_second": 88.04216828029439,
+                "p50_ms": 721.7368329875171,
+                "p95_ms": 731.6908329958096,
+                "first_text_p50_ms": 57.71962500875816,
+                "batch_sizes": null
+              },
+              {
+                "seconds": 1.462810041004559,
+                "output_tokens_per_second": 87.50281746227162,
+                "p50_ms": 731.0032910027076,
+                "p95_ms": 731.5889169985894,
+                "first_text_p50_ms": 56.62841701996513,
+                "batch_sizes": null
+              },
+              {
+                "seconds": 1.4497560000163503,
+                "output_tokens_per_second": 88.29071926486694,
+                "p50_ms": 723.5757920134347,
+                "p95_ms": 726.3141250004992,
+                "first_text_p50_ms": 55.45362501288764,
+                "batch_sizes": null
+              }
+            ],
+            "dynamic": [
+              {
+                "seconds": 0.6250697920040693,
+                "output_tokens_per_second": 204.77713310958833,
+                "p50_ms": 311.34508398827165,
+                "p95_ms": 313.63287501153536,
+                "first_text_p50_ms": 26.077666989294812,
+                "batch_sizes": {
+                  "4": 2
+                }
+              },
+              {
+                "seconds": 0.6285928330034949,
+                "output_tokens_per_second": 203.6294295440819,
+                "p50_ms": 312.5952919945121,
+                "p95_ms": 315.89762499788776,
+                "first_text_p50_ms": 25.94429100281559,
+                "batch_sizes": {
+                  "4": 2
+                }
+              },
+              {
+                "seconds": 0.6393420420063194,
+                "output_tokens_per_second": 200.2058234717729,
+                "p50_ms": 310.8204579912126,
+                "p95_ms": 328.47550002043135,
+                "first_text_p50_ms": 26.230250019580126,
+                "batch_sizes": {
+                  "4": 2
+                }
+              },
+              {
+                "seconds": 0.6374212499940768,
+                "output_tokens_per_second": 200.80911955977217,
+                "p50_ms": 318.1102920207195,
+                "p95_ms": 319.2138750164304,
+                "first_text_p50_ms": 25.843917013844475,
+                "batch_sizes": {
+                  "4": 2
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "config": {
+        "model": "HuggingFaceTB/SmolLM2-135M",
+        "device": "mps",
+        "offline": true,
+        "clients": [
+          1,
+          4
+        ],
+        "batch_size": 4,
+        "wait_ms": 2,
+        "requests": 8,
+        "max_tokens": 16,
+        "repeats": 4
+      },
+      "torch": "2.16.0",
+      "results": [
+        {
+          "clients": 1,
+          "medians": {
+            "serial": {
+              "seconds": 1.366714083502302,
+              "output_tokens_per_second": 93.66165938223946,
+              "p50_ms": 165.62322950630914,
+              "p95_ms": 187.01416700787377,
+              "first_text_p50_ms": 13.66787450388074
+            },
+            "dynamic": {
+              "seconds": 1.36253106300137,
+              "output_tokens_per_second": 93.96227460939605,
+              "p50_ms": 168.42824999184813,
+              "p95_ms": 180.87279150495306,
+              "first_text_p50_ms": 16.728687507566065
+            }
+          },
+          "trials": {
+            "serial": [
+              {
+                "seconds": 1.3038135829847306,
+                "output_tokens_per_second": 98.17354387962305,
+                "p50_ms": 160.23529198719189,
+                "p95_ms": 177.19008299172856,
+                "first_text_p50_ms": 13.182958005927503,
+                "batch_sizes": null
+              },
+              {
+                "seconds": 1.355441041989252,
+                "output_tokens_per_second": 94.43420704757956,
+                "p50_ms": 169.64462501346134,
+                "p95_ms": 180.59366699890234,
+                "first_text_p50_ms": 13.593458017567173,
+                "batch_sizes": null
+              },
+              {
+                "seconds": 1.3899105419986881,
+                "output_tokens_per_second": 92.0922578340447,
+                "p50_ms": 161.60183399915695,
+                "p95_ms": 231.26787500223145,
+                "first_text_p50_ms": 16.701332991942763,
+                "batch_sizes": null
+              },
+              {
+                "seconds": 1.377987125015352,
+                "output_tokens_per_second": 92.88911171689936,
+                "p50_ms": 171.87541601015255,
+                "p95_ms": 193.4346670168452,
+                "first_text_p50_ms": 13.742290990194306,
+                "batch_sizes": null
+              }
+            ],
+            "dynamic": [
+              {
+                "seconds": 1.382140542002162,
+                "output_tokens_per_second": 92.60997424659857,
+                "p50_ms": 171.50649998802692,
+                "p95_ms": 181.21004200656898,
+                "first_text_p50_ms": 16.829750005854294,
+                "batch_sizes": {
+                  "1": 8
+                }
+              },
+              {
+                "seconds": 1.3175344170012977,
+                "output_tokens_per_second": 97.1511623137158,
+                "p50_ms": 162.17691599740647,
+                "p95_ms": 178.01479098852724,
+                "first_text_p50_ms": 16.627625009277835,
+                "batch_sizes": {
+                  "1": 8
+                }
+              },
+              {
+                "seconds": 1.386593624978559,
+                "output_tokens_per_second": 92.31255480637253,
+                "p50_ms": 173.16391598433256,
+                "p95_ms": 182.03045800328255,
+                "first_text_p50_ms": 17.033000010997057,
+                "batch_sizes": {
+                  "1": 8
+                }
+              },
+              {
+                "seconds": 1.3429215840005782,
+                "output_tokens_per_second": 95.31457497219353,
+                "p50_ms": 165.34999999566935,
+                "p95_ms": 180.53554100333713,
+                "first_text_p50_ms": 16.537874995265156,
+                "batch_sizes": {
+                  "1": 8
+                }
+              }
+            ]
+          }
+        },
+        {
+          "clients": 4,
+          "medians": {
+            "serial": {
+              "seconds": 1.1319054584892,
+              "output_tokens_per_second": 113.0867777505214,
+              "p50_ms": 554.7860204969766,
+              "p95_ms": 578.1361874978757,
+              "first_text_p50_ms": 39.85154149995651
+            },
+            "dynamic": {
+              "seconds": 0.3546253329986939,
+              "output_tokens_per_second": 360.9445813877815,
+              "p50_ms": 174.59564600721933,
+              "p95_ms": 180.5787499906728,
+              "first_text_p50_ms": 14.379582993569784
+            }
+          },
+          "trials": {
+            "serial": [
+              {
+                "seconds": 1.1118167079985142,
+                "output_tokens_per_second": 115.12689014219335,
+                "p50_ms": 552.0185829955153,
+                "p95_ms": 558.2444999890868,
+                "first_text_p50_ms": 40.00145799363963,
+                "batch_sizes": null
+              },
+              {
+                "seconds": 1.1487957080244087,
+                "output_tokens_per_second": 111.42102908803726,
+                "p50_ms": 570.5028749944177,
+                "p95_ms": 578.3218749857042,
+                "first_text_p50_ms": 40.87537500890903,
+                "batch_sizes": null
+              },
+              {
+                "seconds": 1.1259520829771645,
+                "output_tokens_per_second": 113.68156952252467,
+                "p50_ms": 549.880167003721,
+                "p95_ms": 577.9505000100471,
+                "first_text_p50_ms": 39.70162500627339,
+                "batch_sizes": null
+              },
+              {
+                "seconds": 1.1378588340012357,
+                "output_tokens_per_second": 112.49198597851814,
+                "p50_ms": 557.5534579984378,
+                "p95_ms": 580.2743330132216,
+                "first_text_p50_ms": 39.594082976691425,
+                "batch_sizes": null
+              }
+            ],
+            "dynamic": [
+              {
+                "seconds": 0.3543240829894785,
+                "output_tokens_per_second": 361.25119952346256,
+                "p50_ms": 175.63325000810437,
+                "p95_ms": 178.60883299726993,
+                "first_text_p50_ms": 13.781832996755838,
+                "batch_sizes": {
+                  "4": 2
+                }
+              },
+              {
+                "seconds": 0.35492658300790936,
+                "output_tokens_per_second": 360.63796325210046,
+                "p50_ms": 173.5580420063343,
+                "p95_ms": 181.28966700169258,
+                "first_text_p50_ms": 14.512374997138977,
+                "batch_sizes": {
+                  "4": 2
+                }
+              },
+              {
+                "seconds": 0.3466152909968514,
+                "output_tokens_per_second": 369.28549698969493,
+                "p50_ms": 166.63504199823365,
+                "p95_ms": 179.86783297965303,
+                "first_text_p50_ms": 14.67262499500066,
+                "batch_sizes": {
+                  "4": 2
+                }
+              },
+              {
+                "seconds": 0.362364583008457,
+                "output_tokens_per_second": 353.2354043469328,
+                "p50_ms": 180.23575001279823,
+                "p95_ms": 182.01670798589475,
+                "first_text_p50_ms": 14.24679099000059,
+                "batch_sizes": {
+                  "4": 2
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
