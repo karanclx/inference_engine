@@ -462,3 +462,82 @@ The [offline tests](tests/test_llama.py) also exercise future-token isolation,
 multi-token cache appends, tied and untied heads, batched long prompts and
 broken checkpoints. Scaled RoPE, quantized or sharded weights, padding masks
 and distributed execution are outside the current path.
+
+## 10. Preallocated KV storage
+
+**Why change it?** In the original scratch decoder, appending one token
+calls torch.cat twice in each of 30 layers. Each concatenation creates a
+new tensor containing the old prefix and the new row. Attention still needs
+to read old keys and values, but the cache need not copy them to grow.
+
+### Ownership and updates
+
+The [cache](src/inference_engine/kv_cache.py) reserves one key and one value
+tensor per layer, each shaped [batch, KV heads, capacity, head dimension].
+A request with P prompt tokens and a maximum of N generated tokens reserves
+P + N − 1 positions. Prefill produces the first prediction and the last
+prediction never needs to be fed back. Each request owns its mutable cache.
+Do not share it across simultaneous requests or branches of a decoding tree.
+
+For a three-token prefix and two new tokens, the decoder uses RoPE positions
+3 and 4. [Attention](src/inference_engine/llama_layers.py) copies rotated keys
+and raw values into positions [3, 5) and reads only [0, 5). The existing
+causal mask still prevents query 3 from seeing key 4. No unused tail enters
+the softmax. [The decoder](src/inference_engine/llama.py) commits length 5 only
+after the vocabulary projection succeeds. A failed layer may leave bytes in
+the uncommitted suffix. Retrying overwrites them from the old position.
+
+The cache exposes length, reserved_bytes and used_bytes. Reset invalidates
+the prefix without clearing or reallocating the buffers. Close drops owned
+references. PyTorch may retain freed memory in its device allocator. The
+[runner](src/inference_engine/torch_runner.py) closes the cache in a finally
+block when token iteration ends. An outstanding worker can finish its current
+step after cancellation before its storage becomes reclaimable.
+
+The [vLLM cache manager](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/kv_cache_manager.py)
+informed capacity checks and request ownership. [SGLang's memory pool](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/memory_pool.py)
+illustrates writing KV entries into assigned locations. Here each request
+gets contiguous tensors. There is no shared page allocator, prefix sharing
+or global memory quota. Parallel requests reserve independent budgets.
+
+### How much copying does this avoid?
+
+For SmolLM2-135M in FP32, one position costs 2 × 30 × 3 × 64 × 4 = 46,080
+bytes per sequence. Over D decode steps after prefill the old path recopies
+46,080 × (D × P + D × (D − 1) / 2) bytes of existing KV entries. At P = 2048
+and D = 64 that is 5.71 GiB cumulatively. The new buffers reserve 92.81 MiB
+for 2112 positions and receive new rows in place. These are calculated tensor
+sizes. They exclude backend workspace, attention reads and any layout copies
+inside PyTorch. The 5.71 GiB figure is not a peak memory saving.
+
+### Paired benchmark on Apple M4
+
+[Run the benchmark](examples/benchmark_kv.py) with the commands in the README.
+[Raw samples](benchmarks/kv_smollm2_m4.json) include configuration and timings.
+Each trial uses the same resident FP32 scratch model, deterministic input IDs
+and greedy argmax. Prefill yields one ID, followed by 64 decode forwards,
+ignoring EOS to hold work fixed. All 65 IDs must match across modes and trials.
+Each mode gets one excluded warmup, then four timed trials with alternating
+order. Token extraction synchronizes each step. Total includes allocation,
+prefill and decode, excluding model loading, tokenization, text rendering and
+teardown. These medians describe the decoder, not HTTP service throughput.
+
+| Device | Prompt tokens | Cat ms/step | In-place ms/step | Cat total ms | In-place total ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPU | 32 | 11.19 | 11.59 | 736.6 | 762.3 |
+| CPU | 512 | 13.35 | 11.62 | 1006.0 | 887.6 |
+| CPU | 2048 | 16.22 | 13.41 | 1867.7 | 1677.1 |
+| MPS | 32 | 10.96 | 11.04 | 714.1 | 719.8 |
+| MPS | 512 | 10.11 | 9.97 | 723.4 | 717.4 |
+| MPS | 2048 | 12.74 | 10.96 | 1467.2 | 1370.1 |
+
+At 2048 tokens the median decode step took 17.3% less time on CPU and 14.0%
+less on MPS. Total time fell 10.2% and 6.6%. Short prompts showed a small
+regression. Four pairs cannot establish a universal crossover point. The
+original path remains the default. Use preallocation for predictable capacity
+or evaluate it at your own context lengths and concurrency.
+
+[Tests](tests/test_kv_cache.py) check stable storage pointers, prefix contents,
+failed steps, overflow, reset, isolation, generator cleanup and multi-token
+batched appends. The pretrained verifier also matched 48 greedy IDs and text
+across three prompts per device against Hugging Face with preallocation enabled.
