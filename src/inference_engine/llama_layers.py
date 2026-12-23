@@ -1,0 +1,102 @@
+"""FP32 Llama operations for unpadded sequences, expressed in PyTorch."""
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, width: int, eps: float):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(width))
+        self.eps = eps
+
+    def forward(self, x):
+        mean_square = x.square().mean(dim=-1, keepdim=True)
+        return (x * torch.rsqrt(mean_square + self.eps)) * self.weight
+
+
+def rotary_tables(positions, inv_freq):
+    """Share a single set of angles across all heads and layers."""
+    angles = positions.float()[:, None] * inv_freq[None, :]
+    return angles.cos(), angles.sin()
+
+
+def rotate(x, tables):
+    # The checkpoint pairs channel i with i + head_dim/2.
+    real, imag = x.chunk(2, dim=-1)
+    cos, sin = tables
+    return torch.cat((real * cos - imag * sin, imag * cos + real * sin), dim=-1)
+
+
+class GroupedAttention(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.dim = cfg.head_dim
+        self.groups = cfg.num_attention_heads // cfg.num_key_value_heads
+        q_width = cfg.num_attention_heads * self.dim
+        kv_width = cfg.num_key_value_heads * self.dim
+        self.q_proj = nn.Linear(cfg.hidden_size, q_width, bias=False)
+        self.k_proj = nn.Linear(cfg.hidden_size, kv_width, bias=False)
+        self.v_proj = nn.Linear(cfg.hidden_size, kv_width, bias=False)
+        self.o_proj = nn.Linear(q_width, cfg.hidden_size, bias=False)
+
+    def forward(self, x, tables, past):
+        batch, length, _ = x.shape
+
+        def heads(projection):
+            return projection(x).view(batch, length, -1, self.dim).transpose(1, 2)
+
+        q = rotate(heads(self.q_proj), tables)
+        k = rotate(heads(self.k_proj), tables)
+        v = heads(self.v_proj)
+        if past is not None:
+            k = torch.cat((past[0], k), dim=2)
+            v = torch.cat((past[1], v), dim=2)
+
+        # Fold each group of Q heads into rows so no KV heads are duplicated.
+        # Only materialize scores for a bounded number of query positions.
+        offset = k.size(2) - length
+        chunks = []
+        for start in range(0, length, 128):
+            queries = q[:, :, start:start + 128]
+            size = queries.size(2)
+            end = offset + start + size
+            rows = queries.reshape(batch, k.size(1), self.groups * size, self.dim)
+            scores = rows @ k[:, :, :end].transpose(-2, -1)
+            scores = scores * (self.dim ** -0.5)
+            if size > 1:
+                # Query i sees all cached keys plus the current chunk through i.
+                future = torch.ones(size, end, dtype=torch.bool, device=x.device)
+                future = future.triu(diagonal=end - size + 1)
+                scores.view(batch, -1, size, end).masked_fill_(future, -torch.inf)
+            context = torch.softmax(scores, dim=-1) @ v[:, :, :end]
+            chunks.append(context.reshape(batch, -1, size, self.dim))
+        context = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
+        merged = context.transpose(1, 2).reshape(batch, length, -1)
+        return self.o_proj(merged), (k, v)
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.gate_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
+
+    def forward(self, x):
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class DecoderBlock(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.self_attn = GroupedAttention(cfg)
+        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.mlp = SwiGLU(cfg)
+
+    def forward(self, x, tables, past):
+        update, kv = self.self_attn(self.input_layernorm(x), tables, past)
+        x = x + update
+        return x + self.mlp(self.post_attention_layernorm(x)), kv
