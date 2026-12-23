@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from inference_engine.kv_cache import StaticKVCache
+from inference_engine.paged_cache import PagedKVCache
 from inference_engine.llama_layers import DecoderBlock, RMSNorm, rotary_tables
 
 
@@ -88,7 +89,7 @@ class LlamaDecoder(nn.Module):
             raise ValueError("at least one token is required")
         past = past_key_values
         offset = 0
-        storage = past if isinstance(past, StaticKVCache) else None
+        storage = past if isinstance(past, (StaticKVCache, PagedKVCache)) else None
         if storage is not None:
             if not use_cache:
                 raise ValueError("preallocated state requires use_cache=True")
@@ -106,6 +107,15 @@ class LlamaDecoder(nn.Module):
             raise ValueError("context window exceeded")
         positions = torch.arange(offset, end, device=input_ids.device)
         padding_mask = None
+        if isinstance(storage, PagedKVCache):
+            if left_padding is not None:
+                raise ValueError("paged cache derives padding from prompt lengths")
+            if offset:
+                positions = torch.tensor(storage.lengths, device=input_ids.device)[:, None, None]
+            elif min(storage.prompts) != length:
+                left_padding = torch.tensor(
+                    [length - n for n in storage.prompts], device=input_ids.device
+                )
         if left_padding is not None:
             if left_padding.shape != (batch,):
                 raise ValueError("expected one left-padding count per row")
