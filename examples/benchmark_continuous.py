@@ -15,11 +15,11 @@ from inference_engine.providers.continuous import ContinuousBatchProvider
 from inference_engine.torch_runner import TorchRunner
 
 
-async def trial(runner, provider_type, limits, wait_ms):
-    provider = provider_type(runner, max_batch_size=4, wait_ms=wait_ms)
+async def trial(runner, provider_type, limits, wait_ms, prompt_repeats=1, **options):
+    provider = provider_type(runner, max_batch_size=4, wait_ms=wait_ms, **options)
     registry = ModelRegistry([ModelSpec("chat", "local", runner.name, max(limits))])
     engine = InferenceEngine(registry, {"local": provider}, max_concurrency=len(limits))
-    prompt = "List the first twenty prime numbers in order."
+    prompt = " ".join(["List the first twenty prime numbers in order."] * prompt_repeats)
 
     async def consume(limit):
         request = InferenceRequest("chat", prompt, max_tokens=limit, temperature=0)
@@ -53,6 +53,14 @@ async def trial(runner, provider_type, limits, wait_ms):
         "admission_sizes": dict(provider.batch_sizes),
     }
     if isinstance(provider, ContinuousBatchProvider):
+        metrics["repacked_tokens"] = provider.repacked_tokens
+        if provider.pool is not None:
+            await provider._worker
+            pool = provider.pool
+            if len(pool.free) != pool.count:
+                raise AssertionError("leaked KV pages")
+            metrics["peak_assigned_pages"] = pool.peak_pages
+            metrics["pool_bytes"] = pool.reserved_bytes
         metrics["refilled_rows"] = provider.refilled_rows
         metrics["forward_sizes"] = dict(provider.forward_sizes)
     return [r[0] for r in results], metrics
@@ -67,6 +75,8 @@ async def main(args):
         device=args.device,
     )
     modes = {"dynamic": DynamicBatchProvider, "continuous": ContinuousBatchProvider}
+    if args.page_size is not None:
+        modes = dict.fromkeys(("dense", "paged"), ContinuousBatchProvider)
     results = {}
     for workload, limits in {
         "uniform": [16] * 12,
@@ -77,7 +87,10 @@ async def main(args):
         expected = None
         for i in range(args.repeats + 1):
             for name in (list(modes) if i % 2 == 0 else list(reversed(modes))):
-                texts, metrics = await trial(runner, modes[name], limits, args.wait_ms)
+                options = {"max_batch_tokens": args.batch_tokens, "prompt_repeats": args.prompt_repeats}
+                if name == "paged":
+                    options["page_size"] = args.page_size
+                texts, metrics = await trial(runner, modes[name], limits, args.wait_ms, **options)
                 if expected is None:
                     expected = texts
                 if texts != expected:
@@ -103,7 +116,12 @@ if __name__ == "__main__":
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--wait-ms", type=float, default=2)
     parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument("--page-size", type=int, help="compare dense and paged continuous decoding")
+    parser.add_argument("--batch-tokens", type=int)
+    parser.add_argument("--prompt-repeats", type=int, default=1)
     args = parser.parse_args()
+    if args.prompt_repeats < 1:
+        parser.error("positive prompt repeat count required")
     if args.repeats < 1:
         parser.error("positive repeats required")
     asyncio.run(main(args))
