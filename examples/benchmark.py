@@ -1,4 +1,4 @@
-"""Sweep streaming client concurrency against Echo or a local Ollama model."""
+"""Sweep streaming client concurrency against Echo, Ollama or PyTorch."""
 
 import argparse
 import asyncio
@@ -15,7 +15,12 @@ from inference_engine.providers.echo import EchoProvider
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", help="Ollama model name (default uses offline Echo)")
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument("--model", help="Ollama model name (default uses offline Echo)")
+    backend.add_argument("--torch-model", help="Transformers model ID or local directory")
+    parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
+    parser.add_argument("--no-cache", action="store_true", help="disable PyTorch KV reuse")
+    parser.add_argument("--offline", action="store_true", help="only use cached PyTorch files")
     parser.add_argument("--prompt", default="List the first twenty prime numbers in order.")
     parser.add_argument("--max-tokens", type=int, default=32)
     parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 2, 4])
@@ -33,7 +38,9 @@ def arguments():
         parser.error("invalid slots, token limit, warmup or queue")
     if not all(math.isfinite(x) and x > 0 for x in (args.first_ms, args.total_ms)):
         parser.error("targets must be positive and finite")
-    if not args.prompt.strip() or (args.model is not None and not args.model.strip()):
+    if not args.torch_model and (args.no_cache or args.offline or args.device != "cpu"):
+        parser.error("--no-cache, --offline and accelerator devices require --torch-model")
+    if any(x is not None and not x.strip() for x in (args.prompt, args.model, args.torch_model)):
         parser.error("empty prompt or model")
     return args
 
@@ -56,7 +63,17 @@ def show(row):
 
 async def main(args):
     async with AsyncExitStack() as stack:
-        if args.model:
+        checkpoint = args.torch_model or args.model or "echo"
+        if args.torch_model:
+            from inference_engine.providers.pytorch import PyTorchProvider
+            from inference_engine.torch_runner import TorchRunner
+
+            runner = await asyncio.to_thread(
+                TorchRunner.load, checkpoint, device=args.device,
+                use_cache=not args.no_cache, local_files_only=args.offline,
+            )
+            provider = PyTorchProvider(runner)
+        elif args.model:
             import httpx
 
             from inference_engine.providers.ollama import OllamaProvider
@@ -68,7 +85,7 @@ async def main(args):
         else:
             provider = EchoProvider()
         engine = InferenceEngine(
-            ModelRegistry([ModelSpec("bench", "local", args.model or "echo", args.max_tokens)]),
+            ModelRegistry([ModelSpec("bench", "local", checkpoint, args.max_tokens)]),
             {"local": provider}, timeout_seconds=120,
             max_concurrency=args.slots, max_queue_size=args.queue,
         )
@@ -76,7 +93,7 @@ async def main(args):
         config = {k: v for k, v in vars(args).items() if k not in ("json", "prompt")}
         config.update(prompt_chars=len(args.prompt), temperature=0, timeout_seconds=120)
         if not args.json:
-            print(f"{args.model or 'Echo'} | slots={args.slots} queue={args.queue} | "
+            print(f"{checkpoint} | slots={args.slots} queue={args.queue} | "
                   f"targets first <= {args.first_ms:g} ms, total <= {args.total_ms:g} ms")
         rows = []
         failed = False
