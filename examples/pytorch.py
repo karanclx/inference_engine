@@ -1,0 +1,44 @@
+"""Stream raw prompt completions from a resident PyTorch model."""
+
+import argparse
+import asyncio
+import sys
+
+from inference_engine import InferenceEngine, InferenceRequest, ModelRegistry, ModelSpec
+from inference_engine.providers.pytorch import PyTorchProvider
+from inference_engine.torch_runner import TorchRunner
+
+
+async def main(args):
+    runner = await asyncio.to_thread(
+        TorchRunner.load, args.model, device=args.device,
+        use_cache=not args.no_cache, local_files_only=args.offline,
+    )
+    registry = ModelRegistry([ModelSpec("local", "torch", args.model, args.max_tokens)])
+    engine = InferenceEngine(
+        registry, {"torch": PyTorchProvider(runner)}, max_concurrency=1,
+        max_queue_size=4, timeout_seconds=120,
+    )
+    request = InferenceRequest("local", args.prompt, temperature=args.temperature)
+    async with engine.stream(request) as events:
+        async for event in events:
+            print(event.delta, end="", flush=True)
+            if event.done:
+                print(flush=True)
+                print(
+                    f"{args.device} | cache={runner.use_cache} | {event.finish_reason} | "
+                    f"{dict(event.usage)} | total {event.elapsed_ms:.1f} ms",
+                    file=sys.stderr,
+                )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("prompt")
+    parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
+    parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
+    parser.add_argument("--max-tokens", type=int, default=32)
+    parser.add_argument("--temperature", type=float, default=0)
+    parser.add_argument("--offline", action="store_true", help="only use local files")
+    parser.add_argument("--no-cache", action="store_true", help="recompute each prefix")
+    asyncio.run(main(parser.parse_args()))
