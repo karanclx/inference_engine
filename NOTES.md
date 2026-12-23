@@ -277,3 +277,91 @@ KV caching and verify parity against full-prefix decoding. Finally schedule
 multiple sequences per decode iteration, with explicit memory budgets and
 cancellation tests. Production HTTP serving, authentication, multi-worker
 limits and operations are a separate deployment track.
+
+## 8. Native PyTorch decoding
+
+**Why build a runner?** The Ollama adapter sees text after the runtime has
+already chosen tokens. To investigate a sampling bug, change attention state
+or compare decoding strategies, we need direct access to token IDs, logits
+and the cache. The native path keeps the serving API and moves those decisions
+into this repository.
+
+### Trace one request
+
+1. [TorchRunner.load](src/inference_engine/torch_runner.py) loads a fast tokenizer
+   and safetensors weights once. Transformers provides the model layers and
+   cache implementation. We use evaluation mode and FP32 as a numerical baseline.
+   The native examples run raw text completion, without a chat template.
+2. The engine resolves the logical model and caps the requested output.
+   [PyTorchProvider](src/inference_engine/providers/pytorch.py) checks that the
+   loaded checkpoint matches the registry. The runner tokenizes the prompt and
+   rejects a prompt plus output budget beyond max_position_embeddings.
+3. For a prompt of P tokens, prefill evaluates input IDs shaped [1, P].
+   The final vocabulary row scores the first continuation token. On supporting
+   models logits_to_keep=1 avoids projecting every position onto the vocabulary.
+4. select_token uses argmax for zero or omitted temperature. For T > 0 it
+   samples from softmax((logits − max(logits)) / T). Subtracting the maximum
+   preserves probabilities and keeps large positive scores from overflowing.
+   Sampling uses the process RNG. Concurrent stochastic requests share it.
+5. The selected token is absent from the cache that produced it. Feed that
+   token back as [1, 1] alongside past_key_values to predict the next token.
+   Each sequence has its own cache. With --no-cache the runner reevaluates
+   the entire prefix. The cached path still reads prior keys and values.
+6. The incremental decoder can buffer token fragments until text is available.
+   EOS counts toward usage and stays invisible. A length stop includes the
+   final text delta. Buffered generation joins the same deltas used by streaming.
+
+The [SGLang model runner](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/model_executor/model_runner.py)
+informed the execution boundary. [vLLM's logits processing design](https://docs.vllm.ai/en/v0.31.0/design/logits_processors/)
+informed the separate selection step. The small implementation here processes
+one sequence per forward. Neither project is a runtime dependency.
+
+### What cancellation actually guarantees
+
+Each token step runs in a worker thread so the event loop can handle other
+requests and deadlines. A per-provider lock serializes model steps. Another
+sequence may run between steps. When the caller times out, the pending native
+operation can still finish. Its completion callback releases the lock, and the
+abandoned sequence schedules no further steps. This avoids overlapping an
+unfinished forward with its replacement. More admitted sequences still consume
+more cache memory. Start with one engine slot.
+
+### Correctness before speed
+
+[Unit tests](tests/test_pytorch.py) build a two-layer Llama and a small tokenizer
+locally. They compare logits across prefixes, check greedy IDs against
+Transformers generation, round-trip a local checkpoint, and test EOS, budgets,
+sampling, concurrent requests and cancellation. The optional [pretrained
+check](examples/verify_pytorch.py) compares every vocabulary entry at each step.
+Only verification calls the reference model's generate method.
+
+On SmolLM2-135M revision 93efa2f097d58c2a74874c7e644dbc9b0cee75a2,
+PyTorch 2.16.0 and Transformers 4.57.6, the prompt “The capital of France is”
+produced 12 matching greedy IDs on both CPU and Apple MPS. The largest absolute
+logit differences from full-prefix execution were 0.0000639 and 0.0000477,
+respectively. Equal argmax choices alone could have hidden larger differences
+elsewhere in the distribution. The small base model's continuation was
+repetitive. Reference parity measures implementation fidelity.
+
+### Reproduce the cache experiment on Apple Silicon
+
+```sh
+prompt="A transformer processes a sequence of input tokens through attention layers. To speed up autoregressive generation, the inference runtime can store previous keys and values in memory. The reason why this is useful is that"
+python examples/benchmark.py --torch-model HuggingFaceTB/SmolLM2-135M --offline --device mps --concurrency 1 --requests 5 --max-tokens 32 --prompt "$prompt"
+python examples/benchmark.py --torch-model HuggingFaceTB/SmolLM2-135M --offline --device mps --concurrency 1 --requests 5 --max-tokens 32 --prompt "$prompt" --no-cache
+```
+
+| Mode | Output tokens/s | Median total | Median estimated time per output token |
+| --- | ---: | ---: | ---: |
+| Cached | 125.01 | 254.08 ms | 7.82 ms |
+| Full prefix | 59.49 | 550.54 ms | 17.29 ms |
+
+Each mode had one excluded warmup and five 32-token length stops. The observed
+2.1× throughput ratio is specific to these short sequential runs. Model loading
+is outside the timer. Vary prompt length, repeat in alternating order and
+compare memory consumption before generalizing.
+
+The next architectural step is a reference-checked implementation of a Llama
+decoder block. Keep this runner as the correctness baseline while replacing
+attention, normalization and the MLP one component at a time. Custom KV memory
+management, continuous batching and production serving remain separate work.
