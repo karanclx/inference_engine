@@ -133,3 +133,24 @@ Temperature defaults to greedy decoding. Use `--temperature 0.7` to sample
 or `--no-cache` to recompute the prefix at each step. The existing benchmark
 accepts `--torch-model HuggingFaceTB/SmolLM2-135M`. See the [implementation
 notes and controlled comparison](NOTES.md#8-native-pytorch-decoding).
+
+## Run the transformer built from scratch
+
+Install the `pytorch` extra above. The default checkpoint is SmolLM2-135M.
+Omit `--offline` on the first run if you need to download it. Use CPU by
+default or append `--device mps` on Apple Silicon.
+
+```sh
+python examples/pytorch.py --scratch --offline --max-tokens 16 "The sequence of prime numbers begins with 2, 3, 5,"
+python examples/verify_llama.py --offline
+python examples/benchmark.py --torch-model HuggingFaceTB/SmolLM2-135M --scratch --offline --requests 8 --concurrency 1 2 --slots 2
+```
+
+With `--scratch`, our PyTorch modules run every transformer layer and own the
+KV tensors. The tokenizer still comes from Transformers. Omit `--scratch` for
+the existing Hugging Face implementation. Both support `--no-cache`.
+
+The verifier loads both models at once and compares all decoder blocks,
+prefill and cached logits, greedy IDs and decoded text. The scratch path
+targets single-file, dense, bias-free Llama safetensors with standard
+split-half RoPE and unpadded inputs. See [architecture and measured errors](NOTES.md#9-the-llama-decoder).
