@@ -1,0 +1,88 @@
+"""One local causal LM. The caller owns scheduling, this module owns decoding."""
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from inspect import signature
+
+import torch
+from tokenizers.decoders import DecodeStream
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+
+@dataclass(frozen=True, slots=True)
+class TokenStep:
+    token_id: int
+    text: str
+    prompt_tokens: int
+    completion_tokens: int
+    finish_reason: str | None
+
+
+def select_token(logits: torch.Tensor, temperature: float | None) -> int:
+    """Sample from one vocabulary row. Omitted temperature means greedy."""
+    if not temperature:
+        return int(logits.argmax().item())
+    scores = logits.float()
+    # Subtract before scaling to avoid overflow for small temperatures.
+    probs = torch.softmax((scores - scores.max()) / temperature, dim=-1)
+    return int(torch.multinomial(probs, num_samples=1).item())
+
+
+class TorchRunner:
+    def __init__(self, name, model, tokenizer, *, device="cpu", use_cache=True):
+        if model.config.is_encoder_decoder or not tokenizer.is_fast:
+            raise ValueError("expected a decoder-only model and fast tokenizer")
+        self.name = name
+        self.model = model.to(device).eval()
+        self.tokenizer = tokenizer
+        self.device = torch.device(device)
+        self.use_cache = use_cache
+        self.context = model.config.max_position_embeddings
+        eos = model.generation_config.eos_token_id
+        if eos is None:
+            eos = tokenizer.eos_token_id
+        self.eos = set(eos if isinstance(eos, (list, tuple)) else [eos])
+        # Avoid allocating [1, prompt_length, vocabulary] on supporting models.
+        self._last_only = "logits_to_keep" in signature(model.forward).parameters
+
+    @classmethod
+    def load(cls, name: str, *, device="cpu", use_cache=True, local_files_only=False):
+        """Load once at startup. Never execute custom repository code."""
+        options = dict(local_files_only=local_files_only, trust_remote_code=False)
+        tokenizer = AutoTokenizer.from_pretrained(name, use_fast=True, **options)
+        model = AutoModelForCausalLM.from_pretrained(
+            name, use_safetensors=True, dtype=torch.float32, **options
+        )
+        return cls(name, model, tokenizer, device=device, use_cache=use_cache)
+
+    @torch.inference_mode()
+    def forward(self, ids: list[int], cache=None):
+        """Prefill with the full prompt, then evaluate only uncached IDs."""
+        inputs = torch.tensor([ids], dtype=torch.long, device=self.device)
+        result = self.model(
+            input_ids=inputs, use_cache=self.use_cache, past_key_values=cache,
+            **({"logits_to_keep": 1} if self._last_only else {}),
+        )
+        return result.logits[0, -1], result.past_key_values
+
+    def tokens(
+        self, prompt: str, max_tokens: int, temperature: float | None = None
+    ) -> Iterator[TokenStep]:
+        """All mutable state, including the KV cache, belongs to this request."""
+        ids = self.tokenizer.encode(prompt, add_special_tokens=True)
+        prompt_len = len(ids)
+        if not prompt_len or max_tokens < 1 or prompt_len + max_tokens > self.context:
+            raise ValueError("invalid token budget for this model's context window")
+        decoder = DecodeStream(skip_special_tokens=True)
+        cache = None
+        for count in range(1, max_tokens + 1):
+            logits, cache = self.forward(ids if cache is None else ids[-1:], cache)
+            token = select_token(logits, temperature)
+            del logits
+            ids.append(token)
+            if token in self.eos:
+                yield TokenStep(token, "", prompt_len, count, "stop")
+                return
+            text = decoder.step(self.tokenizer.backend_tokenizer, token) or ""
+            reason = "length" if count == max_tokens else None
+            yield TokenStep(token, text, prompt_len, count, reason)
