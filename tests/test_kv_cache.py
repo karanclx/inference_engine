@@ -10,6 +10,7 @@ if find_spec("torch") is None or find_spec("transformers") is None:
 import torch
 
 from inference_engine.kv_cache import StaticKVCache
+from inference_engine.paged_cache import PagePool, PagedKVCache
 from inference_engine.llama import LlamaDecoder, LlamaSpec
 from inference_engine.torch_runner import TorchRunner
 
@@ -164,3 +165,65 @@ class CacheTests(unittest.TestCase):
         cache.close()
         with self.assertRaises(ValueError):
             StaticKVCache.repack(self.model, [(cache, 0, 2)], remaining=1)
+
+
+class PagedCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.model = decoder()
+
+    def advance(self, cache, ids):
+        return self.model(ids, use_cache=True, past_key_values=cache).logits[:, -1]
+
+    def test_noncontiguous_pages_and_masked_tiles(self):
+        pool = PagePool(self.model, 160, 8)
+        for storage in pool.layers:
+            storage.fill_(torch.nan)
+        cache = PagedKVCache(pool, [128, 1])
+        ids = torch.arange(256).reshape(2, 128) % 37
+        for step in range(4):
+            logits = self.advance(cache, ids if not step else ids[:, -1:])
+            for row, start in enumerate([0, 127]):
+                expected = self.model(ids[row:row+1, start:]).logits[0, -1]
+                torch.testing.assert_close(logits[row], expected, rtol=1e-4, atol=1e-5)
+            ids = torch.cat((ids, torch.tensor([[2], [5]])), 1)
+        self.assertEqual(cache.tables[0][-2:], [15, 17])
+        self.assertEqual(cache.tables[1], [16])
+        self.assertEqual(pool.peak_pages, 18)
+        self.assertEqual(pool.reserved_bytes, 160 * 3 * 2 * 2 * 8 * 4)
+
+    def test_transfer_reuse_and_exhaustion(self):
+        pool = PagePool(self.model, 6, 2)
+        cache = PagedKVCache(pool, [2, 2])
+        self.advance(cache, torch.tensor([[1, 2], [3, 4]]))
+        with self.assertRaisesRegex(ValueError, "exhausted"):
+            self.advance(cache, torch.tensor([[5], [6]]))
+        self.assertEqual(pool.free, [2])
+        self.assertEqual(cache.lengths, [2, 2])
+        with self.assertRaises(ValueError):
+            PagedKVCache.move([(cache, 0), (cache, 0)])
+        table = cache.tables[1]
+        moved = PagedKVCache.move([(cache, 1)])
+        cache.close()
+        cache.close()
+        self.assertIs(moved.tables[0], table)
+        result = self.advance(moved, torch.tensor([[5]]))
+        self.assertEqual(moved.tables, [[1, 0]])
+        torch.testing.assert_close(result, self.model(torch.tensor([[3, 4, 5]])).logits[:, -1])
+        moved.close()
+        self.assertEqual(sorted(pool.free), [0, 1, 2])
+
+    def test_failed_forward_retry(self):
+        pool = PagePool(self.model, 4, 2)
+        cache = PagedKVCache(pool, [2])
+        self.advance(cache, torch.tensor([[1, 2]]))
+        with patch.object(self.model.norm, "forward", side_effect=RuntimeError("fail")):
+            with self.assertRaises(RuntimeError):
+                self.advance(cache, torch.tensor([[3]]))
+        self.assertEqual(cache.lengths, [2])
+        logits = self.advance(cache, torch.tensor([[4]]))
+        torch.testing.assert_close(logits, self.model(torch.tensor([[1, 2, 4]])).logits[:, -1])
+        with self.assertRaises(ValueError):
+            self.advance(cache, torch.tensor([[1, 2]]))
+        for size in (0, -1, True, 3):
+            with self.assertRaises(ValueError):
+                PagePool(self.model, 4, size)
