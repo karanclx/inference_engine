@@ -79,7 +79,10 @@ class LlamaDecoder(nn.Module):
         powers = torch.arange(0, cfg.head_dim, 2, dtype=torch.float32, device="cpu") / cfg.head_dim
         self.register_buffer("inv_freq", 1 / (cfg.rope_theta ** powers), persistent=False)
 
-    def forward(self, input_ids, *, past_key_values=None, use_cache=False, logits_to_keep=0):
+    def forward(
+        self, input_ids, *, past_key_values=None, use_cache=False, logits_to_keep=0,
+        left_padding=None,
+    ):
         batch, length = input_ids.shape
         if not length:
             raise ValueError("at least one token is required")
@@ -102,11 +105,19 @@ class LlamaDecoder(nn.Module):
         if end > self.config.max_position_embeddings:
             raise ValueError("context window exceeded")
         positions = torch.arange(offset, end, device=input_ids.device)
+        padding_mask = None
+        if left_padding is not None:
+            if left_padding.shape != (batch,):
+                raise ValueError("expected one left-padding count per row")
+            # Storage positions are shared. RoPE starts at zero for each real prompt.
+            positions = (positions - left_padding[:, None, None]).clamp_min(0)
+            padding_mask = torch.arange(end, device=input_ids.device) < left_padding[:, None]
+            padding_mask = padding_mask[:, None, None, :]
         tables = rotary_tables(positions, self.inv_freq)
         x = self.embed_tokens(input_ids)
         present = []
         for index, layer in enumerate(self.layers):
-            x, kv = layer(x, tables, None if past is None else past[index], offset)
+            x, kv = layer(x, tables, None if past is None else past[index], offset, padding_mask)
             if use_cache and storage is None:
                 present.append(kv)
         hidden = self.norm(x[:, -logits_to_keep:])
