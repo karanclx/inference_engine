@@ -6,6 +6,7 @@ import torch
 from tokenizers.decoders import DecodeStream
 
 from inference_engine.kv_cache import StaticKVCache
+from inference_engine.paged_cache import PagedKVCache
 from inference_engine.torch_runner import TokenStep, TorchRunner, select_token
 
 
@@ -19,7 +20,8 @@ class BatchInput:
 class BatchDecoder:
     """Run one shared forward per step, keeping sampling and text state per row."""
 
-    def __init__(self, runner: TorchRunner, rows: list[BatchInput]):
+    def __init__(self, runner: TorchRunner, rows: list[BatchInput], pool=None):
+        self.pool = pool
         self.runner = runner
         self.rows = rows
         self.decoders = [DecodeStream(skip_special_tokens=True) for _ in rows]
@@ -31,12 +33,15 @@ class BatchDecoder:
     def _prefill(self):
         width = max(len(row.ids) for row in self.rows)
         pads = [width - len(row.ids) for row in self.rows]
-        if any(pads):
+        if self.pool is None and any(pads):
             self.padding = torch.tensor(pads, device=self.runner.device)
         self.inputs = torch.tensor(
             [[0] * n + row.ids for n, row in zip(pads, self.rows, strict=True)],
             device=self.runner.device, dtype=torch.long,
         )
+        if self.pool is not None:
+            self.cache = PagedKVCache(self.pool, [len(row.ids) for row in self.rows])
+            return
         capacity = width + max(row.limit for row in self.rows) - 1
         self.cache = StaticKVCache(self.runner.model, capacity, len(self.rows))
 
@@ -84,6 +89,10 @@ class BatchDecoder:
         merged.decoders = [batch.decoders[i] for batch, i in sources]
         merged.counts = [batch.counts[i] for batch, i in sources]
         merged.inputs = torch.cat([batch.inputs[i:i+1] for batch, i in sources])
+        if sources[0][0].pool is not None:
+            merged.pool = sources[0][0].pool
+            merged.cache = PagedKVCache.move([(batch.cache, i) for batch, i in sources])
+            return merged
         rows = [(batch.cache, i, batch.prefix_length(i)) for batch, i in sources]
         remaining = max(batch.remaining(i) for batch, i in sources)
         merged.cache = StaticKVCache.repack(runner.model, rows, remaining)
