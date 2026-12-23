@@ -71,6 +71,15 @@ class RunnerTests(unittest.TestCase):
             loaded = TorchRunner.load(directory, use_cache=False, local_files_only=True)
             self.assertEqual(list(loaded.tokens("b a", 4)), list(self.runner.tokens("b a", 4)))
 
+    def test_scratch_runner_loads_without_reference_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.runner.model.save_pretrained(directory, safe_serialization=True)
+            self.runner.tokenizer.save_pretrained(directory)
+            with patch("transformers.AutoModelForCausalLM.from_pretrained") as reference:
+                runner = TorchRunner.load(directory, scratch=True, local_files_only=True)
+                reference.assert_not_called()
+            self.assertEqual(list(runner.tokens("a b", 5)), list(self.runner.tokens("a b", 5)))
+
     def test_context_budget(self):
         with self.assertRaises(ValueError):
             list(self.runner.tokens("a b", 15))
