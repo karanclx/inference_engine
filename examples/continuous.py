@@ -15,7 +15,10 @@ async def main(args):
         args.model, device=args.device, scratch=True, preallocate=True, local_files_only=args.offline
     )
     registry = ModelRegistry([ModelSpec("chat", "local", args.model, 48)])
-    provider = ContinuousBatchProvider(runner, max_batch_size=2, wait_ms=10)
+    provider = ContinuousBatchProvider(
+        runner, max_batch_size=2, wait_ms=10, page_size=args.page_size,
+        max_batch_tokens=args.batch_tokens,
+    )
     engine = InferenceEngine(registry, {"local": provider}, max_concurrency=4)
     requests = [
         InferenceRequest("chat", text, max_tokens=limit, request_id=name, temperature=0)
@@ -59,4 +62,6 @@ if __name__ == "__main__":
     parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--page-size", type=int)
+    parser.add_argument("--batch-tokens", type=int)
     asyncio.run(main(parser.parse_args()))
