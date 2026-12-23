@@ -365,3 +365,100 @@ The next architectural step is a reference-checked implementation of a Llama
 decoder block. Keep this runner as the correctness baseline while replacing
 attention, normalization and the MLP one component at a time. Custom KV memory
 management, continuous batching and production serving remain separate work.
+
+## 9. The Llama decoder
+
+**Why build the forward pass?** The previous runner chose tokens, but a
+Transformers model decided how to compute their logits. Owning that operation
+lets us change attention, inspect memory, and test future optimizations one
+layer at a time. The serving interface and sampler stay fixed so a comparison
+can isolate decoder changes.
+
+### Trace a prompt through the weights
+
+The [weight loader](src/inference_engine/llama_weights.py) reads config.json
+and model.safetensors from disk or the Hub. It builds parameter shapes on
+PyTorch's meta device, removes the checkpoint's model prefix and assigns
+the actual FP32 tensors. Strict loading checks names and shapes. For
+SmolLM2-135M there are 272 saved tensors. The embedding table also projects
+the final features to vocabulary logits, so the missing lm_head weight is
+intentional. An explicitly supplied conflicting tied head is an error.
+
+[The decoder](src/inference_engine/llama.py) embeds IDs into a tensor with
+shape [batch, sequence, 576]. Each of 30 [blocks](src/inference_engine/llama_layers.py)
+performs two residual updates.
+
+1. RMSNorm rescales each token by the reciprocal square root of its mean
+   square plus epsilon, then applies learned channel weights. It preserves
+   the residual stream while controlling the scale seen by the projections.
+2. Q has nine heads and K and V each have three. Each head has 64 channels.
+   RoPE rotates corresponding channels in the two halves of Q and K by
+   position-dependent angles. A continuation starts at the cached length.
+   Rotating the cached keys again would corrupt their positions.
+3. Each group of three query heads shares one KV head. We fold the grouped
+   query rows together for matrix multiplication, leaving cached keys and
+   values at three heads. The score is Q times K transpose divided by eight.
+   Mask future keys before softmax. Multiply the resulting weights by V,
+   merge the heads, project to width 576 and add the residual.
+4. Normalize again, project into two 1536-wide branches, multiply SiLU(gate)
+   by the up projection, project down to 576 and add the second residual.
+5. Apply final RMSNorm and vocabulary projection. Generation requests the
+   last row only. Verification also checks all prompt rows across 49,152 logits.
+
+The [vLLM Llama implementation](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/llama.py)
+and [SGLang Llama implementation](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/llama.py)
+were references for the block boundaries, projection layout and mapping of
+pretrained weights. We keep separate Q, K and V matrices and explicit PyTorch
+operations to make the tensors easy to inspect. We use neither runtime.
+
+### Memory and causality
+
+A full FP32 attention score tensor for an 8192-token prompt at batch one
+would take 9 × 8192 × 8192 × 4 bytes, or 2304 MiB. Processing up to 128
+query positions at a time limits each score tensor to 36 MiB in this case.
+These are sizes of individual tensors, not peak process memory. Attention
+still has quadratic prefill compute. For a tile starting after P positions,
+row i sees keys 0 through P+i. During single-token decode every available
+key is legal.
+
+The cache stores rotated keys and values per layer, costing 30 × 2 × 3 ×
+64 × 4 = 46,080 bytes per token per sequence in FP32. The implementation
+concatenates tensors when appending. This copies old data and motivates a
+future preallocated or paged cache. A cache belongs to one request. The
+provider still interleaves individual steps and does not continuously batch.
+
+### Differential verification
+
+[verify_llama.py](examples/verify_llama.py) compares the scratch implementation
+with a separately loaded Hugging Face model using full-prefix generation.
+Forward hooks capture the residual output of every block before final norm.
+Then we check all prompt logits and the entire next-token distribution
+at each cached step. A close logit test and exact ID and text equality must
+all pass. This catches discrepancies that looking only at argmax would miss.
+
+```sh
+python examples/verify_llama.py --offline
+python examples/verify_llama.py --offline --device mps
+long_prompt=$(python -c 'print("Once upon a time in the city of London, " * 15)')
+python examples/verify_llama.py --offline --prompt "$long_prompt" --max-tokens 3
+```
+
+Local results with SmolLM2-135M revision 93efa2f097d58c2a74874c7e644dbc9b0cee75a2,
+FP32, three default prompts of 16 generated tokens each and a fourth
+prompt crossing the tile boundary with three generated tokens. Values are
+maximum absolute differences across the four prompts.
+
+| Device | Post-block states | Prefill logits | Cached logits | Greedy IDs |
+| --- | ---: | ---: | ---: | ---: |
+| CPU | 0.00137329 | 0.00009441 | 0.00008774 | 51/51 |
+| Apple MPS | 0.00106812 | 0.00008249 | 0.00007105 | 51/51 |
+
+Each element must satisfy absolute error ≤ 0.001 + 0.0001 × absolute
+reference value. FP32 reductions can differ slightly across implementations.
+All four decoded continuations matched on each device. This is a numerical
+check on a small sample, with no claim about factual accuracy or other models.
+
+The [offline tests](tests/test_llama.py) also exercise future-token isolation,
+multi-token cache appends, tied and untied heads, batched long prompts and
+broken checkpoints. Scaled RoPE, quantized or sharded weights, padding masks
+and distributed execution are outside the current path.
