@@ -130,17 +130,21 @@ class DynamicBatchProvider(PyTorchProvider):
         try:
             while any(job.active for job in jobs):
                 steps = await asyncio.to_thread(batch.step, [job.active for job in jobs])
-                for job, step in zip(jobs, steps, strict=True):
-                    if not job.active or step is None:
-                        continue
-                    if step.finish_reason:
-                        job.active = False
-                        job.output.put_nowait(ProviderResult(
-                            step.text, step.finish_reason,
-                            {"prompt_tokens": step.prompt_tokens,
-                             "completion_tokens": step.completion_tokens},
-                        ))
-                    elif step.text:
-                        job.output.put_nowait(step.text)
+                self._publish(jobs, steps)
         finally:
             batch.close()
+
+    @staticmethod
+    def _publish(jobs, steps):
+        for job, step in zip(jobs, steps, strict=True):
+            if not job.active or step is None:
+                continue
+            if step.finish_reason:
+                job.active = False
+                job.output.put_nowait(ProviderResult(
+                    step.text, step.finish_reason,
+                    {"prompt_tokens": step.prompt_tokens,
+                     "completion_tokens": step.completion_tokens},
+                ))
+            elif step.text:
+                job.output.put_nowait(step.text)
