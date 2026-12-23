@@ -18,6 +18,7 @@ from inference_engine.errors import InferenceTimeoutError, ProviderError
 from inference_engine.kv_cache import StaticKVCache
 from inference_engine.llama import LlamaDecoder, LlamaSpec
 from inference_engine.providers.batched import DynamicBatchProvider
+from inference_engine.providers.continuous import ContinuousBatchProvider
 from inference_engine.providers.pytorch import PyTorchProvider
 from inference_engine.torch_runner import TorchRunner
 
@@ -177,3 +178,102 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
                         {"max_batch_size": 0}, {"max_batch_tokens": 0}):
             with self.assertRaises(ValueError):
                 DynamicBatchProvider(self.runner, **options)
+
+
+class ContinuousTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.runner = make_runner()
+        self.registry = ModelRegistry([ModelSpec("chat", "local", "tiny", 32)])
+        self.provider = ContinuousBatchProvider(self.runner, max_batch_size=2, wait_ms=50)
+        self.engine = InferenceEngine(self.registry, {"local": self.provider})
+
+    async def test_refill_during_decode_and_exact_delivery(self):
+        # Admit the replacement only after the first stream has produced text.
+        long = InferenceRequest("chat", "a b c", max_tokens=24)
+        short = InferenceRequest("chat", "a", max_tokens=2)
+        late = InferenceRequest("chat", "b c a b c a b", max_tokens=4)
+        order = []
+
+        async def collect(request):
+            async with self.engine.stream(request) as events:
+                parts = []
+                async for event in events:
+                    self.assertEqual(event.request_id, request.request_id)
+                    parts.append(event.delta)
+                    if event.done:
+                        order.append(request.request_id)
+                        return "".join(parts), event.usage, event.finish_reason
+
+        async with self.engine.stream(long) as events:
+            first_task = asyncio.create_task(collect(short))
+            parts = [(await anext(events)).delta]
+            late_task = asyncio.create_task(collect(late))
+            async for event in events:
+                parts.append(event.delta)
+                if event.done:
+                    order.append(long.request_id)
+                    result = ("".join(parts), event.usage, event.finish_reason)
+
+        a, b = await asyncio.gather(first_task, late_task)
+        self.assertGreaterEqual(self.provider.refilled_rows, 1)
+        self.assertLess(order.index(late.request_id), order.index(long.request_id))
+        old = InferenceEngine(self.registry, {"local": PyTorchProvider(self.runner)})
+        for req, actual in [(short, a), (late, b), (long, result)]:
+            baseline = await old.infer(req)
+            self.assertEqual(actual, (baseline.output, baseline.usage, baseline.finish_reason))
+
+    async def test_mixed_lengths_and_many_replacements(self):
+        jobs = [InferenceRequest("chat", prompt, max_tokens=length) for prompt, length in (
+            ("c", 24), ("a b c", 4), ("b a", 1), ("a", 3),
+            ("b c b a", 4), ("c c", 1), ("a b a", 2), ("a", 5),
+        )]
+        results = await asyncio.gather(*(self.engine.infer(req) for req in jobs))
+        self.assertGreater(self.provider.refilled_rows, 0)
+        self.assertLessEqual(max(self.provider.forward_sizes), 2)
+        self.assertEqual(sum(k*v for k, v in self.provider.batch_sizes.items()), len(jobs))
+        for req, response in zip(jobs, results, strict=True):
+            expected = list(self.runner.tokens(req.prompt, req.max_tokens))
+            self.assertEqual(response.output, "".join(s.text for s in expected))
+            self.assertEqual(response.request_id, req.request_id)
+            self.assertEqual(response.usage["completion_tokens"], len(expected))
+
+    async def test_cancellation_reclaims_slot(self):
+        async with self.engine.stream(InferenceRequest("chat", "a", max_tokens=30)) as stream:
+            peer = asyncio.create_task(self.engine.infer(InferenceRequest("chat", "b", max_tokens=24)))
+            await anext(stream)
+        replacement = await self.engine.infer(InferenceRequest("chat", "c", max_tokens=2))
+        self.assertEqual(replacement.usage["completion_tokens"], 2)
+        self.assertFalse(peer.done())
+        self.assertEqual((await peer).usage["completion_tokens"], 24)
+        self.assertEqual(self.provider.refilled_rows, 1)
+
+    async def test_budget_defers_incompatible_replacement(self):
+        provider = ContinuousBatchProvider(
+            self.runner, max_batch_size=2, max_batch_tokens=16, wait_ms=25
+        )
+        engine = InferenceEngine(self.registry, {"local": provider})
+        async with engine.stream(InferenceRequest("chat", "a", max_tokens=8)) as stream:
+            await anext(stream)
+            late = asyncio.create_task(engine.infer(
+                InferenceRequest("chat", "a b c a b c a b c", max_tokens=2)
+            ))
+            async for _ in stream:
+                pass
+        self.assertEqual((await late).usage["completion_tokens"], 2)
+        self.assertEqual(provider.refilled_rows, 0)
+        self.assertEqual(provider.batch_sizes, {1: 2})
+
+    async def test_refill_failure_releases_all_jobs_and_recovers(self):
+        with patch.object(BatchDecoder, "merge", side_effect=RuntimeError("private")):
+            async with self.engine.stream(InferenceRequest("chat", "a", max_tokens=30)) as stream:
+                await anext(stream)
+                peer = asyncio.create_task(self.engine.infer(
+                    InferenceRequest("chat", "b", max_tokens=6)
+                ))
+                with self.assertRaisesRegex(ProviderError, "^provider request failed$"):
+                    async for _ in stream:
+                        pass
+            with self.assertRaises(ProviderError):
+                await peer
+        output = await self.engine.infer(InferenceRequest("chat", "c", max_tokens=2))
+        self.assertEqual(output.usage["completion_tokens"], 2)
