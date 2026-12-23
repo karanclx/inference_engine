@@ -24,8 +24,9 @@ def arguments():
     parser.add_argument("--no-cache", action="store_true", help="disable PyTorch KV reuse")
     parser.add_argument("--batch-size", type=int, help="enable dynamic batching up to this many rows")
     parser.add_argument("--continuous", action="store_true", help="refill rows during decoding")
+    parser.add_argument("--page-size", type=int, help="enable paged KV with this many tokens per page")
     parser.add_argument("--batch-wait-ms", type=float, default=2.0)
-    parser.add_argument("--batch-tokens", type=int, help="maximum padded KV positions per batch")
+    parser.add_argument("--batch-tokens", type=int, help="KV positions per dense batch or page pool")
     parser.add_argument("--offline", action="store_true", help="only use cached PyTorch files")
     parser.add_argument("--prompt", default="List the first twenty prime numbers in order.")
     parser.add_argument("--max-tokens", type=int, default=32)
@@ -38,6 +39,11 @@ def arguments():
     parser.add_argument("--total-ms", type=float, default=3000)
     parser.add_argument("--json", action="store_true", help="emit summary and raw samples")
     args = parser.parse_args()
+    if args.page_size is not None:
+        if not args.continuous or args.page_size < 1:
+            parser.error("--page-size must be positive and requires --continuous")
+        if args.batch_tokens is not None and args.batch_tokens % args.page_size:
+            parser.error("--batch-tokens must be divisible by --page-size")
     if args.continuous and args.batch_size is None:
         parser.error("--continuous requires --batch-size")
     if args.batch_size is not None:
@@ -103,6 +109,7 @@ async def main(args):
                 provider = provider_class(
                     runner, max_batch_size=args.batch_size, wait_ms=args.batch_wait_ms,
                     max_batch_tokens=args.batch_tokens,
+                    **({"page_size": args.page_size} if args.continuous else {}),
                 )
         elif args.model:
             import httpx
