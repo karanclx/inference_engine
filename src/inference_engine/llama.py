@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+from inference_engine.kv_cache import StaticKVCache
 from inference_engine.llama_layers import DecoderBlock, RMSNorm, rotary_tables
 
 
@@ -61,7 +62,7 @@ KV = tuple[torch.Tensor, torch.Tensor]
 @dataclass
 class DecoderOutput:
     logits: torch.Tensor
-    past_key_values: tuple[KV, ...] | None
+    past_key_values: tuple[KV, ...] | StaticKVCache | None
 
 
 class LlamaDecoder(nn.Module):
@@ -84,7 +85,13 @@ class LlamaDecoder(nn.Module):
             raise ValueError("at least one token is required")
         past = past_key_values
         offset = 0
-        if past is not None:
+        storage = past if isinstance(past, StaticKVCache) else None
+        if storage is not None:
+            if not use_cache:
+                raise ValueError("preallocated state requires use_cache=True")
+            offset = storage.length
+            past = storage.prepare(self, batch, length)
+        elif past is not None:
             if len(past) != len(self.layers):
                 raise ValueError("expected one KV pair per decoder block")
             offset = past[0][0].size(2)
@@ -99,10 +106,13 @@ class LlamaDecoder(nn.Module):
         x = self.embed_tokens(input_ids)
         present = []
         for index, layer in enumerate(self.layers):
-            x, kv = layer(x, tables, None if past is None else past[index])
-            if use_cache:
+            x, kv = layer(x, tables, None if past is None else past[index], offset)
+            if use_cache and storage is None:
                 present.append(kv)
         hidden = self.norm(x[:, -logits_to_keep:])
         weight = self.embed_tokens.weight if self.lm_head is None else self.lm_head.weight
         logits = nn.functional.linear(hidden, weight)
+        if storage is not None:
+            storage.commit(end)
+            return DecoderOutput(logits, storage)
         return DecoderOutput(logits, tuple(present) if use_cache else None)
