@@ -5,6 +5,7 @@ from contextlib import ExitStack
 
 import torch
 
+from inference_engine.kv_cache import StaticKVCache
 from inference_engine.torch_runner import TorchRunner
 
 
@@ -52,10 +53,10 @@ def verify(native, reference, prompt, count):
     ):
         raise AssertionError("streamed text differs from reference decoding")
 
-    cache = None
+    cache = StaticKVCache(native.model, len(ids) + count - 1) if native.preallocate else None
     worst = 0.0
-    for token in reference_ids:
-        row, cache = native.forward(ids if cache is None else ids[-1:], cache)
+    for index, token in enumerate(reference_ids):
+        row, cache = native.forward(ids if index == 0 else ids[-1:], cache)
         if cache is None:
             raise AssertionError("no native KV state returned")
         baseline, _ = reference.forward(ids)
@@ -75,9 +76,10 @@ if __name__ == "__main__":
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--max-tokens", type=int, default=16)
     parser.add_argument("--prompt", action="append", help="can be supplied multiple times")
+    parser.add_argument("--preallocate", action="store_true")
     args = parser.parse_args()
     options = dict(device=args.device, local_files_only=args.offline)
-    native = TorchRunner.load(args.model, scratch=True, **options)
+    native = TorchRunner.load(args.model, scratch=True, preallocate=args.preallocate, **options)
     reference = TorchRunner.load(args.model, use_cache=False, **options)
     for prompt in args.prompt or [
         "The capital of France is",
