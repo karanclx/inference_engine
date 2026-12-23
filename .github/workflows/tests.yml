@@ -42,4 +42,4 @@ jobs:
           HF_HUB_OFFLINE: "1"
         run: |
           python -c "from inference_engine.providers.pytorch import PyTorchProvider"
-          python -m unittest discover -s tests -p test_pytorch.py -v
+          python -m unittest discover -s tests -v
