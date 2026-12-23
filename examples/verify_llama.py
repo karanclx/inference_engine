@@ -1,0 +1,87 @@
+"""Verify the in-repo Llama decoder against an independent Transformers model."""
+
+import argparse
+from contextlib import ExitStack
+
+import torch
+
+from inference_engine.torch_runner import TorchRunner
+
+
+def capture(model, layers, inputs):
+    """Collect post-residual states before the final norm in either implementation."""
+    states = []
+
+    def save(module, args, output):
+        states.append(output[0] if isinstance(output, tuple) else output)
+
+    with ExitStack() as stack:
+        for layer in layers:
+            stack.callback(layer.register_forward_hook(save).remove)
+        logits = model(input_ids=inputs, use_cache=False).logits
+    return states, logits
+
+
+@torch.inference_mode()
+def verify(native, reference, prompt, count):
+    ids = native.tokenizer.encode(prompt)
+    inputs = torch.tensor([ids], device=native.device)
+    actual, logits = capture(native.model, native.model.layers, inputs)
+    expected, target = capture(reference.model, reference.model.model.layers, inputs)
+    if len(actual) != len(expected) or len(actual) != native.model.config.num_hidden_layers:
+        raise AssertionError("missing block outputs")
+    errors = []
+    for index, (left, right) in enumerate(zip(actual, expected, strict=True)):
+        torch.testing.assert_close(
+            left, right, atol=1e-3, rtol=1e-4, msg=lambda msg: f"block {index}: {msg}"
+        )
+        errors.append((left - right).abs().max().item())
+    torch.testing.assert_close(logits, target, atol=1e-3, rtol=1e-4)
+    prefill_error = (logits - target).abs().max().item()
+
+    reference_ids = reference.model.generate(
+        inputs, attention_mask=torch.ones_like(inputs), use_cache=False,
+        max_new_tokens=count, do_sample=False, pad_token_id=reference.tokenizer.eos_token_id,
+    )[0, len(ids):].tolist()
+    steps = list(native.tokens(prompt, count, 0))
+    if [s.token_id for s in steps] != reference_ids:
+        raise AssertionError(f"ID mismatch: {[s.token_id for s in steps]} vs {reference_ids}")
+    text = "".join(s.text for s in steps)
+    if text != reference.tokenizer.decode(
+        reference_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
+    ):
+        raise AssertionError("streamed text differs from reference decoding")
+
+    cache = None
+    worst = 0.0
+    for token in reference_ids:
+        row, cache = native.forward(ids if cache is None else ids[-1:], cache)
+        if cache is None:
+            raise AssertionError("no native KV state returned")
+        baseline, _ = reference.forward(ids)
+        torch.testing.assert_close(row, baseline, atol=1e-3, rtol=1e-4)
+        worst = max(worst, (row - baseline).abs().max().item())
+        ids.append(token)
+    print(f"{native.device} | {len(errors)} blocks | {len(steps)} greedy IDs and text matched")
+    print(f"max absolute error: blocks={max(errors):.6g} prefill={prefill_error:.6g} "
+          f"cached={worst:.6g}")
+    print(f"{prompt!r} -> {text!r}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
+    parser.add_argument("--device", default="cpu", choices=("cpu", "mps", "cuda"))
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--max-tokens", type=int, default=16)
+    parser.add_argument("--prompt", action="append", help="can be supplied multiple times")
+    args = parser.parse_args()
+    options = dict(device=args.device, local_files_only=args.offline)
+    native = TorchRunner.load(args.model, scratch=True, **options)
+    reference = TorchRunner.load(args.model, use_cache=False, **options)
+    for prompt in args.prompt or [
+        "The capital of France is",
+        "The sequence of prime numbers begins with 2, 3, 5,",
+        "In a transformer, attention computes",
+    ]:
+        verify(native, reference, prompt, args.max_tokens)
