@@ -1,4 +1,4 @@
-"""Fixed-membership decode steps for dynamically formed scratch-model batches."""
+"""Scratch-model batch steps with independent generation state for each row."""
 
 from dataclasses import dataclass
 
@@ -23,7 +23,7 @@ class BatchDecoder:
         self.runner = runner
         self.rows = rows
         self.decoders = [DecodeStream(skip_special_tokens=True) for _ in rows]
-        self.count = 0
+        self.counts = [0] * len(rows)
         self.cache = None
         self.padding = None
         self.inputs = None
@@ -48,7 +48,6 @@ class BatchDecoder:
             self.inputs, use_cache=True, past_key_values=self.cache,
             logits_to_keep=1, left_padding=self.padding,
         ).logits[:, -1]
-        self.count += 1
         # Greedy rows share one device-to-host synchronization.
         tokens = logits.argmax(dim=-1).tolist()
         results = []
@@ -56,6 +55,7 @@ class BatchDecoder:
             if not active[i]:
                 results.append(None)
                 continue
+            self.counts[i] += 1
             if row.temperature:
                 tokens[i] = select_token(logits[i], row.temperature)
             token = tokens[i]
@@ -63,10 +63,34 @@ class BatchDecoder:
                 text, reason = "", "stop"
             else:
                 text = self.decoders[i].step(self.runner.tokenizer.backend_tokenizer, token) or ""
-                reason = "length" if self.count == row.limit else None
-            results.append(TokenStep(token, text, len(row.ids), self.count, reason))
+                reason = "length" if self.counts[i] == row.limit else None
+            results.append(TokenStep(token, text, len(row.ids), self.counts[i], reason))
         self.inputs = torch.tensor(tokens, device=self.runner.device).unsqueeze(1)
         return results
+
+    def prefix_length(self, index):
+        # The most recent prediction is the next input and has no KV entry yet.
+        return len(self.rows[index].ids) + self.counts[index] - 1
+
+    def remaining(self, index):
+        return self.rows[index].limit - self.counts[index]
+
+    @classmethod
+    @torch.inference_mode()
+    def merge(cls, sources):
+        """Continue selected rows in order, preserving tokenization and KV history."""
+        runner = sources[0][0].runner
+        merged = cls(runner, [batch.rows[i] for batch, i in sources])
+        merged.decoders = [batch.decoders[i] for batch, i in sources]
+        merged.counts = [batch.counts[i] for batch, i in sources]
+        merged.inputs = torch.cat([batch.inputs[i:i+1] for batch, i in sources])
+        rows = [(batch.cache, i, batch.prefix_length(i)) for batch, i in sources]
+        remaining = max(batch.remaining(i) for batch, i in sources)
+        merged.cache = StaticKVCache.repack(runner.model, rows, remaining)
+        pads = [merged.cache.length - length for _, _, length in rows]
+        if any(pads):
+            merged.padding = torch.tensor(pads, device=runner.device)
+        return merged
 
     def close(self):
         if self.cache is not None:
