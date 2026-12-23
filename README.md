@@ -205,3 +205,24 @@ engine = InferenceEngine(
 
 Use the same `infer` and `stream` interfaces. Share one provider per runner
 and event loop. See [scheduling and performance](NOTES.md#11-dynamic-batching).
+
+## Refill rows during generation
+
+Use continuous batching when queued requests have different output lengths.
+Install the PyTorch extra and cache the SmolLM2 checkpoint as above. The
+first example starts two requests, submits two more after the first stream
+starts and verifies every result against independent decoding.
+
+```sh
+python examples/continuous.py --offline --device mps
+python examples/benchmark_continuous.py --offline --device mps --wait-ms 10
+python examples/benchmark.py --torch-model HuggingFaceTB/SmolLM2-135M --offline --scratch --preallocate --continuous --batch-size 4 --slots 8 --concurrency 8 --requests 16 --device mps
+```
+
+Replace `mps` with `cpu` to run on CPU. In the Python example above, use
+`ContinuousBatchProvider` from `inference_engine.providers.continuous` in
+place of `DynamicBatchProvider`. Both support streaming and buffered calls.
+Set engine concurrency above the model batch size so the scheduler can see
+waiting work. Omitting `--continuous` keeps the existing dynamic scheduler.
+
+[Design, memory costs and results](NOTES.md#12-continuous-batching)
