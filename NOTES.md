@@ -705,3 +705,86 @@ prompts, IDs, usage, finish reasons and text. Two later requests finished
 before the original 40-token generation on CPU and MPS. The offline tests
 cover cancellation, repeated replacement, over-budget deferral, recovery
 from a failed merge, and logits after reordering rows from multiple caches.
+
+## 13. Paged KV cache and PagedAttention
+
+### Why change the layout?
+
+Continuous batching made the set of active rows variable. In the dense
+decoder, removing one row or admitting a new one can force a copy of every
+surviving prefix into a new right-aligned rectangle, across all 30 layers.
+We want the cost of a row change to be independent of its context length.
+
+The design draws on [vLLM's block pool](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/block_pool.py)
+for reusable physical IDs, [SGLang's paged allocator](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/allocator/paged.py)
+for incremental allocation at page boundaries and [vLLM's attention design](https://docs.vllm.ai/en/stable/design/paged_attention/)
+for reading logical blocks in order. This implementation uses ordinary FP32
+PyTorch operations and a single scheduler worker. Each page has one owner.
+Prefix sharing, preemption and fused device kernels are outside this version.
+
+### Follow one request through the code
+
+1. [ContinuousBatchProvider](src/inference_engine/providers/continuous.py)
+   owns a fixed pool. For prompt length P, generation limit G and page size S,
+   the scheduler budgets ceil((P + G − 1) / S) pages per request. The last
+   prediction is returned without another forward. This conservative FIFO
+   policy guarantees room for growth but can leave free pages idle until EOS.
+2. [PagePool and PagedKVCache](src/inference_engine/paged_cache.py) allocate
+   physical IDs as tokens arrive. Each layer has a tensor shaped
+   [pages, S, 2, KV heads, head dimension]. For S = 16 and table [7, 2],
+   logical position 19 lands at slot 3 of page 2, or flattened slot 35.
+   The same addresses work in every layer. The model publishes the new
+   lengths only after the output projection succeeds.
+3. [LlamaDecoder](src/inference_engine/llama.py) derives initial left padding
+   from real prompt lengths. [GroupedAttention](src/inference_engine/llama_layers.py)
+   scatters only valid KV pairs after rotating keys. Prefill still uses the
+   dense causal path because all prompt keys and values are already available.
+   The next single-token forward uses each row's own length for RoPE.
+4. [PagedAttention](src/inference_engine/paged_attention.py) gathers up to
+   128 positions per tile (one page if S exceeds 128). It reuses each KV
+   head across a group of query heads. Short rows have invalid scores set
+   to negative infinity and stale values zeroed because zero times NaN is NaN.
+   One tile uses ordinary softmax. For multiple tiles keep a running maximum
+   m, numerator N and denominator Z per query head. For tile scores s and
+   values V, set m' = max(m, max(s)), a = exp(m − m') and w = exp(s − m').
+   Update N' = aN + wV and Z' = aZ + sum(w). Return N / Z after the last
+   tile. The first tile contains at least one valid key per row, so later
+   fully masked tiles add zero mass without an undefined subtraction.
+5. [BatchDecoder.merge](src/inference_engine/batch_decoder.py) transfers
+   ownership of each selected table alongside its sampling and text state.
+   Retired rows release pages before refill. Closing old batches leaves
+   transferred pages intact. The tests check [fragmentation and logits](tests/test_kv_cache.py)
+   and [scheduler cleanup](tests/test_batching.py).
+
+### Measurements on Apple M4
+
+[Raw trials](benchmarks/paged_smollm2_m4.json) compare the existing continuous
+scheduler with paging enabled and disabled. Both used SmolLM2-135M FP32,
+four slots, 12 concurrent streams, one tokenizer worker, a 10 ms admission
+window and 192 output tokens. Each cell gives median output tokens/s over
+four measured pairs after a warmup pair, alternating order. The benchmark
+checks exact greedy text per stream and completion lengths. Timing includes
+streaming and tokenization, excludes model loading and provider construction,
+and therefore excludes initial pool allocation. Dense batch allocations
+during generation are included.
+
+| Device and prompt | Uniform 16 each | Interleaved (40,8,8,8) × 3 | Clustered 3 long then 9 short |
+| --- | ---: | ---: | ---: |
+| CPU, original | 198.6 → 178.0 | 165.0 → 151.8 | 173.6 → 164.3 |
+| MPS, original | 365.9 → 377.6 | 272.1 → 289.9 | 298.5 → 329.7 |
+| MPS, repeated 16 times | 250.6 → 217.6 | 204.0 → 182.8 | 221.5 → 192.8 |
+
+Each 16-token page costs 720 KiB across all layers. Short trials reserved
+256 positions (11.25 MiB), with 8–10 pages assigned at peak. Longer trials
+reserved 1024 positions (45 MiB), with 40–46 pages assigned at peak.
+These are KV pool sizes only. Prefill, weights, temporary gathered tiles
+and framework allocations also consume memory.
+
+On interleaved streams dense merges copied 607 positions for short prompts
+and 4,117 for longer ones, about 26.7 and 180.9 MiB of KV payload respectively.
+Paging reduced both merge counts to zero. Decode still reads the history
+on every step. The longer workload crosses the tile boundary and pays for
+extra gathers, masks and reductions. Profiling would be needed to attribute
+the slowdown to specific operations. Keep dense decoding as the default.
+A useful next experiment is a fused attention kernel that reads physical
+pages directly and keeps softmax statistics on chip.
