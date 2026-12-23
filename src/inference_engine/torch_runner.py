@@ -8,6 +8,8 @@ import torch
 from tokenizers.decoders import DecodeStream
 from transformers import AutoTokenizer
 
+from inference_engine.kv_cache import StaticKVCache
+
 
 @dataclass(frozen=True, slots=True)
 class TokenStep:
@@ -29,7 +31,15 @@ def select_token(logits: torch.Tensor, temperature: float | None) -> int:
 
 
 class TorchRunner:
-    def __init__(self, name, model, tokenizer, *, device="cpu", use_cache=True):
+    def __init__(
+        self, name, model, tokenizer, *, device="cpu", use_cache=True, preallocate=False
+    ):
+        if preallocate:
+            from inference_engine.llama import LlamaDecoder
+
+            if not use_cache or not isinstance(model, LlamaDecoder):
+                raise ValueError("preallocation requires a cached scratch decoder")
+        self.preallocate = preallocate
         if model.config.is_encoder_decoder or not tokenizer.is_fast:
             raise ValueError("expected a decoder-only model and fast tokenizer")
         self.name = name
@@ -47,7 +57,8 @@ class TorchRunner:
 
     @classmethod
     def load(
-        cls, name: str, *, device="cpu", use_cache=True, local_files_only=False, scratch=False
+        cls, name: str, *, device="cpu", use_cache=True, local_files_only=False, scratch=False,
+        preallocate=False,
     ):
         """Load once at startup. Never execute custom repository code."""
         options = dict(local_files_only=local_files_only, trust_remote_code=False)
@@ -62,7 +73,9 @@ class TorchRunner:
             model = AutoModelForCausalLM.from_pretrained(
                 name, use_safetensors=True, dtype=torch.float32, **options
             )
-        return cls(name, model, tokenizer, device=device, use_cache=use_cache)
+        return cls(
+            name, model, tokenizer, device=device, use_cache=use_cache, preallocate=preallocate
+        )
 
     @torch.inference_mode()
     def forward(self, ids: list[int], cache=None):
@@ -83,15 +96,21 @@ class TorchRunner:
         if not prompt_len or max_tokens < 1 or prompt_len + max_tokens > self.context:
             raise ValueError("invalid token budget for this model's context window")
         decoder = DecodeStream(skip_special_tokens=True)
-        cache = None
-        for count in range(1, max_tokens + 1):
-            logits, cache = self.forward(ids if cache is None else ids[-1:], cache)
-            token = select_token(logits, temperature)
-            del logits
-            ids.append(token)
-            if token in self.eos:
-                yield TokenStep(token, "", prompt_len, count, "stop")
-                return
-            text = decoder.step(self.tokenizer.backend_tokenizer, token) or ""
-            reason = "length" if count == max_tokens else None
-            yield TokenStep(token, text, prompt_len, count, reason)
+        # The final sampled ID is returned without another forward pass.
+        storage = StaticKVCache(self.model, prompt_len + max_tokens - 1) if self.preallocate else None
+        cache = storage
+        try:
+            for count in range(1, max_tokens + 1):
+                logits, cache = self.forward(ids if count == 1 or cache is None else ids[-1:], cache)
+                token = select_token(logits, temperature)
+                del logits
+                ids.append(token)
+                if token in self.eos:
+                    yield TokenStep(token, "", prompt_len, count, "stop")
+                    return
+                text = decoder.step(self.tokenizer.backend_tokenizer, token) or ""
+                reason = "length" if count == max_tokens else None
+                yield TokenStep(token, text, prompt_len, count, reason)
+        finally:
+            if storage is not None:
+                storage.close()
