@@ -12,7 +12,7 @@ from inference_engine.torch_runner import TorchRunner
 async def main(args):
     runner = await asyncio.to_thread(
         TorchRunner.load, args.model, device=args.device,
-        use_cache=not args.no_cache, local_files_only=args.offline,
+        use_cache=not args.no_cache, local_files_only=args.offline, scratch=args.scratch,
     )
     registry = ModelRegistry([ModelSpec("local", "torch", args.model, args.max_tokens)])
     engine = InferenceEngine(
@@ -40,5 +40,6 @@ if __name__ == "__main__":
     parser.add_argument("--max-tokens", type=int, default=32)
     parser.add_argument("--temperature", type=float, default=0)
     parser.add_argument("--offline", action="store_true", help="only use local files")
+    parser.add_argument("--scratch", action="store_true", help="use the in-repo Llama decoder")
     parser.add_argument("--no-cache", action="store_true", help="recompute each prefix")
     asyncio.run(main(parser.parse_args()))
