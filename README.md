@@ -154,3 +154,21 @@ The verifier loads both models at once and compares all decoder blocks,
 prefill and cached logits, greedy IDs and decoded text. The scratch path
 targets single-file, dense, bias-free Llama safetensors with standard
 split-half RoPE and unpadded inputs. See [architecture and measured errors](NOTES.md#9-the-llama-decoder).
+
+## Preallocate the scratch KV cache
+
+With the PyTorch extra installed and SmolLM2-135M cached, run these commands
+on Apple Silicon. Replace `mps` with `cpu` to compare on CPU.
+
+```sh
+python examples/pytorch.py --scratch --preallocate --offline --device mps "The planets are"
+python examples/verify_llama.py --preallocate --offline --device mps
+python examples/benchmark_kv.py --offline --device mps --lengths 32 512 2048 --steps 64 --repeats 4
+```
+
+The paired benchmark runs both cache modes automatically and emits JSON.
+For the streaming workload, add `--scratch --preallocate` to a
+`--torch-model` run of `examples/benchmark.py`. Omit `--preallocate` to
+use the original growing cache. Preallocation reserves the full request
+budget upfront and can cost more for short generations. See the
+[design and timings](NOTES.md#10-preallocated-kv-storage).
