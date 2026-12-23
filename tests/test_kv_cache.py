@@ -131,3 +131,36 @@ class CacheTests(unittest.TestCase):
                         steps.close()
                 alloc.assert_called_once_with(self.model, 4)
             self.assertEqual(cache.reserved_bytes, 0)
+
+    @torch.inference_mode()
+    def test_repack_right_aligns_reordered_rows_for_decode(self):
+        source = StaticKVCache(self.model, 12, batch_size=2)
+        self.model(
+            torch.tensor([[9, 8, 7], [0, 0, 4]]), use_cache=True,
+            past_key_values=source, left_padding=torch.tensor([0, 2]),
+        )
+        incoming = StaticKVCache(self.model, 8)
+        self.advance(incoming, torch.tensor([[5, 6]]))
+        combined = StaticKVCache.repack(
+            self.model, [(source, 1, 1), (incoming, 0, 2), (source, 0, 3)], remaining=2
+        )
+        self.assertEqual((combined.length, combined.capacity), (3, 5))
+        source.close()
+        incoming.close()
+        actual = self.model(
+            torch.tensor([[3], [2], [1]]), use_cache=True, past_key_values=combined,
+            left_padding=torch.tensor([2, 1, 0]),
+        ).logits
+        for row, ids in enumerate(([4, 3], [5, 6, 2], [9, 8, 7, 1])):
+            expected = self.model(torch.tensor([ids])).logits[0, -1]
+            torch.testing.assert_close(actual[row, -1], expected, atol=1e-5, rtol=1e-4)
+
+    def test_repack_rejects_uncommitted_or_closed_rows(self):
+        cache = StaticKVCache(self.model, 8)
+        self.advance(cache, torch.tensor([[1, 2]]))
+        for row, length in [(0, 3), (0, 0), (1, 2)]:
+            with self.assertRaises(ValueError):
+                StaticKVCache.repack(self.model, [(cache, row, length)], remaining=1)
+        cache.close()
+        with self.assertRaises(ValueError):
+            StaticKVCache.repack(self.model, [(cache, 0, 2)], remaining=1)
