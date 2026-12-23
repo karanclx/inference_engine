@@ -15,3 +15,9 @@ where = ["src"]
 
 [project.optional-dependencies]
 ollama = ["httpx>=0.27,<1"]
+pytorch = [
+    "torch>=2.6,<3",
+    "transformers>=4.57,<5",
+    "tokenizers>=0.22.2,<0.23",
+    "safetensors>=0.5",
+]
