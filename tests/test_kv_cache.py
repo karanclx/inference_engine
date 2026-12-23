@@ -1,0 +1,133 @@
+"""Static storage, sequence isolation and incremental decoder parity."""
+
+import unittest
+from importlib.util import find_spec
+from unittest.mock import patch
+
+if find_spec("torch") is None or find_spec("transformers") is None:
+    raise unittest.SkipTest("install the pytorch extra for KV tests")
+
+import torch
+
+from inference_engine.kv_cache import StaticKVCache
+from inference_engine.llama import LlamaDecoder, LlamaSpec
+from inference_engine.torch_runner import TorchRunner
+
+
+def decoder():
+    spec = LlamaSpec(
+        vocab_size=37, hidden_size=32, intermediate_size=64, num_hidden_layers=3,
+        num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=256,
+        head_dim=8, rms_norm_eps=1e-6, rope_theta=10000, tie_word_embeddings=True,
+        eos_token_id=1,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(9)
+        return LlamaDecoder(spec).requires_grad_(False).eval()
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        self.model = decoder()
+
+    def advance(self, cache, ids):
+        result = self.model(ids, use_cache=True, past_key_values=cache)
+        self.assertIs(result.past_key_values, cache)
+        return result.logits
+
+    def test_storage_and_accounting(self):
+        cache = StaticKVCache(self.model, 8, batch_size=2)
+        layers = cache.prepare(self.model, 2, 1)
+        addresses = [(layer.key.data_ptr(), layer.value.data_ptr()) for layer in layers]
+        self.assertEqual(cache.used_bytes, 0)
+        self.assertEqual(cache.reserved_bytes, 3 * 2 * 2 * 2 * 8 * 8 * 4)
+        self.advance(cache, torch.tensor([[4, 5], [6, 7]]))
+        saved = layers[0].key[:, :, :2].clone()
+        self.advance(cache, torch.tensor([[8], [9]]))
+        self.assertEqual(cache.length, 3)
+        self.assertEqual(cache.used_bytes, 3 * cache.bytes_per_token)
+        torch.testing.assert_close(layers[0].key[:, :, :2], saved)
+        self.assertEqual(addresses, [(x.key.data_ptr(), x.value.data_ptr()) for x in layers])
+
+    def test_cached_chunks_match_concat_and_full_prefix(self):
+        ids = torch.arange(2 * 143).view(2, -1) % 37
+        cache = StaticKVCache(self.model, 143, batch_size=2)
+        full = self.model(ids).logits
+        past = None
+        for start, end in [(0, 10), (10, 142), (142, 143)]:
+            chunk = ids[:, start:end]
+            actual = self.advance(cache, chunk)
+            baseline = self.model(chunk, use_cache=True, past_key_values=past)
+            past = baseline.past_key_values
+            torch.testing.assert_close(actual, baseline.logits)
+            torch.testing.assert_close(actual, full[:, start:end], rtol=1e-4, atol=1e-5)
+
+    def test_capacity_and_ownership(self):
+        for size in (0, -1, 257, True, 2.5):
+            with self.assertRaises(ValueError):
+                StaticKVCache(self.model, size)
+        cache = StaticKVCache(self.model, 2)
+        ids = torch.tensor([[2, 3]])
+        with self.assertRaises(ValueError):
+            decoder()(ids, use_cache=True, past_key_values=cache)
+        with self.assertRaises(ValueError):
+            self.model(ids, use_cache=False, past_key_values=cache)
+        with self.assertRaises(ValueError):
+            self.advance(cache, ids.repeat(2, 1))
+        self.advance(cache, ids)
+        with self.assertRaises(ValueError):
+            self.advance(cache, ids[:, :1])
+        self.assertEqual(cache.length, 2)
+
+    def test_failed_step_is_not_committed(self):
+        cache = StaticKVCache(self.model, 8)
+        self.advance(cache, torch.tensor([[3, 4]]))
+        with patch.object(self.model.layers[1], "forward", side_effect=RuntimeError("abort")):
+            with self.assertRaisesRegex(RuntimeError, "abort"):
+                self.advance(cache, torch.tensor([[5, 6]]))
+        self.assertEqual(cache.length, 2)
+        actual = self.advance(cache, torch.tensor([[7]]))
+        expected = self.model(torch.tensor([[3, 4, 7]])).logits[:, -1:]
+        torch.testing.assert_close(actual, expected)
+
+    def test_reset_close_and_isolation(self):
+        first, second = (StaticKVCache(self.model, 6) for _ in range(2))
+        self.advance(first, torch.tensor([[3, 4, 5]]))
+        self.advance(second, torch.tensor([[6]]))
+        first.reset()
+        self.assertEqual(first.used_bytes, 0)
+        self.assertGreater(first.reserved_bytes, 0)
+        ids = torch.tensor([[9]])
+        torch.testing.assert_close(self.advance(first, ids), self.model(ids).logits)
+        first.close()
+        first.close()
+        self.assertEqual(first.reserved_bytes, 0)
+        with self.assertRaises(ValueError):
+            self.advance(first, ids)
+        torch.testing.assert_close(
+            self.advance(second, ids), self.model(torch.tensor([[6, 9]])).logits[:, -1:]
+        )
+
+    def test_runner_releases_on_early_close_and_exhaustion(self):
+        from tokenizers import Tokenizer, models
+        from transformers import PreTrainedTokenizerFast
+
+        vocab = {"<unk>": 0, "a": 1, "hello": 2}
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token="<unk>")),
+            unk_token="<unk>",
+        )
+        runner = TorchRunner("local", self.model, tokenizer, preallocate=True)
+        for consume_all in (False, True):
+            cache = StaticKVCache(self.model, 4)
+            with patch("inference_engine.torch_runner.StaticKVCache", return_value=cache) as alloc:
+                with patch("inference_engine.torch_runner.select_token", return_value=2):
+                    steps = runner.tokens("hello", 4)
+                    if consume_all:
+                        self.assertEqual(len(list(steps)), 4)
+                    else:
+                        next(steps)
+                        self.assertEqual(cache.length, 1)
+                        steps.close()
+                alloc.assert_called_once_with(self.model, 4)
+            self.assertEqual(cache.reserved_bytes, 0)
