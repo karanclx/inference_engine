@@ -4,6 +4,7 @@ import asyncio
 from collections import Counter
 
 from inference_engine.batch_decoder import BatchDecoder
+from inference_engine.paged_cache import PagePool
 from inference_engine.providers.batched import DynamicBatchProvider
 
 
@@ -15,15 +16,38 @@ class ContinuousBatchProvider(DynamicBatchProvider):
     queued arrivals cannot indefinitely starve ongoing generations.
     """
 
-    def __init__(self, runner, **options):
+    def __init__(self, runner, *, page_size=None, **options):
         super().__init__(runner, **options)
+        self.pool = None if page_size is None else PagePool(
+            runner.model, self.max_batch_tokens, page_size
+        )
+        self.repacked_tokens = 0
         self.refilled_rows = 0
         self.forward_sizes = Counter()
+
+    def _page_count(self, rows):
+        # Reserve for worst-case growth, but assign physical pages on demand.
+        def cost(row):
+            return self.pool.pages(len(row.ids) + row.limit - 1)
+
+        available = self.pool.count - sum(cost(row) for row in rows)
+        count = 0
+        for job in self._pending:
+            available -= cost(job.row)
+            if available < 0 or len(rows) + count == self.max_batch_size:
+                break
+            count += 1
+        return count
+
+    def _size(self):
+        return super()._size() if self.pool is None else self._page_count([])
 
     def _refill_count(self, batch, live):
         slots = self.max_batch_size - len(live)
         if not slots or not self._pending:
             return 0
+        if self.pool is not None:
+            return self._page_count([batch.rows[i] for i in live])
         width = max(batch.prefix_length(i) for i in live)
         remaining = max(batch.remaining(i) for i in live)
         count = 0
@@ -47,13 +71,15 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         self._publish(jobs, steps)
 
     async def _run(self, jobs):
-        batch = BatchDecoder(self.runner, [job.row for job in jobs])
+        batch = BatchDecoder(self.runner, [job.row for job in jobs], self.pool)
         try:
             while any(job.active for job in jobs):
                 await self._step(batch, jobs)
                 live = [i for i, job in enumerate(jobs) if job.active]
                 if not live:
                     return
+                if self.pool is not None:
+                    batch.cache.retire(live)
                 count = self._refill_count(batch, live)
                 if not count and len(live) == len(jobs):
                     continue
@@ -67,7 +93,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
                         jobs.extend(new)
                         self.refilled_rows += count
                         self.batch_sizes[count] += 1
-                        incoming = BatchDecoder(self.runner, [job.row for job in new])
+                        incoming = BatchDecoder(self.runner, [job.row for job in new], self.pool)
                         await self._step(incoming, new)
                         sources.extend((incoming, i) for i in range(count))
 
@@ -81,6 +107,8 @@ class ContinuousBatchProvider(DynamicBatchProvider):
                         continue
                     selected = [sources[i] for i in keep]
                     replacement = await asyncio.to_thread(BatchDecoder.merge, selected)
+                    if self.pool is None:
+                        self.repacked_tokens += sum(b.prefix_length(i) for b, i in selected)
                     batch.close()
                     batch = replacement
                     jobs[:] = [jobs[i] for i in keep]
