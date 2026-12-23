@@ -1,0 +1,179 @@
+"""Offline scheduler, padding and streaming tests for the scratch model."""
+
+import asyncio
+import unittest
+from importlib.util import find_spec
+from unittest.mock import patch
+
+if find_spec("torch") is None or find_spec("transformers") is None:
+    raise unittest.SkipTest("install the pytorch extra for batching tests")
+
+import torch
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
+
+from inference_engine import InferenceEngine, InferenceRequest, ModelRegistry, ModelSpec
+from inference_engine.batch_decoder import BatchDecoder
+from inference_engine.errors import InferenceTimeoutError, ProviderError
+from inference_engine.kv_cache import StaticKVCache
+from inference_engine.llama import LlamaDecoder, LlamaSpec
+from inference_engine.providers.batched import DynamicBatchProvider
+from inference_engine.providers.pytorch import PyTorchProvider
+from inference_engine.torch_runner import TorchRunner
+
+
+def make_runner():
+    tokenizer = Tokenizer(models.WordLevel(
+        {"<unk>": 0, "a": 1, "b": 2, "c": 3, "<eos>": 4}, unk_token="<unk>"
+    ))
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    fast = PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer, unk_token="<unk>", eos_token="<eos>"
+    )
+    config = LlamaSpec(
+        vocab_size=5, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=256,
+        head_dim=4, rms_norm_eps=1e-6, rope_theta=10000, tie_word_embeddings=True,
+        eos_token_id=4,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        model = LlamaDecoder(config).requires_grad_(False)
+    return TorchRunner("tiny", model, fast, preallocate=True)
+
+
+class BatchTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.runner = make_runner()
+        self.registry = ModelRegistry([ModelSpec("chat", "local", "tiny", 8)])
+
+    def engine(self, provider, timeout=5):
+        return InferenceEngine(self.registry, {"local": provider}, timeout_seconds=timeout)
+
+    @torch.inference_mode()
+    def test_mask_across_chunks_and_decode(self):
+        model = self.runner.model
+        ids = torch.arange(134).view(1, -1).repeat(2, 1) % 5
+        cache = StaticKVCache(model, 136, batch_size=2)
+        padding = torch.tensor([0, 130])
+        for start, end in [(0, 133), (133, 134)]:
+            output = model(
+                ids[:, start:end], use_cache=True, past_key_values=cache, left_padding=padding
+            )
+            self.assertTrue(torch.isfinite(output.logits).all())
+            for index, n in enumerate(padding.tolist()):
+                expected = model(ids[index:index+1, n:end]).logits
+                torch.testing.assert_close(
+                    output.logits[index, max(n - start, 0):],
+                    expected[0, max(start - n, 0):], rtol=1e-4, atol=1e-5,
+                )
+
+    async def test_one_forward_per_step_and_mixed_delivery(self):
+        provider = DynamicBatchProvider(self.runner, max_batch_size=2, wait_ms=200)
+        batch = self.engine(provider)
+        single = self.engine(PyTorchProvider(self.runner))
+        a = InferenceRequest("chat", "a", max_tokens=2)
+        b = InferenceRequest("chat", "a b c", max_tokens=5)
+        expected_a, expected_b = await single.infer(a), await single.infer(b)
+
+        async def collect():
+            async with batch.stream(b) as events:
+                return [e async for e in events]
+
+        shapes = []
+
+        def record(module, args):
+            shapes.append(tuple(args[0].shape))
+
+        handle = self.runner.model.register_forward_pre_hook(record)
+        try:
+            result, streamed = await asyncio.gather(batch.infer(a), collect())
+        finally:
+            handle.remove()
+        self.assertEqual(shapes, [(2, 3)] + [(2, 1)] * 4)
+        self.assertEqual(provider.batch_sizes, {2: 1})
+        self.assertEqual((result.output, result.usage), (expected_a.output, expected_a.usage))
+        self.assertEqual("".join(e.delta for e in streamed), expected_b.output)
+        self.assertEqual(streamed[-1].usage, expected_b.usage)
+        self.assertEqual(streamed[-1].request_id, b.request_id)
+        self.assertEqual(streamed[-1].finish_reason, "length")
+
+    async def test_eos_and_temperature_are_per_row(self):
+        provider = DynamicBatchProvider(self.runner, max_batch_size=2, wait_ms=200)
+        engine = self.engine(provider)
+        with patch("inference_engine.batch_decoder.select_token", return_value=4) as sample:
+            a, b = await asyncio.gather(
+                engine.infer(InferenceRequest("chat", "a", temperature=0.7)),
+                engine.infer(InferenceRequest("chat", "b", temperature=0, max_tokens=3)),
+            )
+        sample.assert_called_once()
+        self.assertEqual((a.finish_reason, a.usage["completion_tokens"]), ("stop", 1))
+        self.assertEqual((b.finish_reason, b.usage["completion_tokens"]), ("length", 3))
+
+    async def test_padded_budget_splits_and_rejects(self):
+        provider = DynamicBatchProvider(self.runner, max_batch_tokens=8, wait_ms=10)
+        engine = self.engine(provider)
+        await asyncio.gather(
+            engine.infer(InferenceRequest("chat", "a b c d", max_tokens=1)),
+            engine.infer(InferenceRequest("chat", "a", max_tokens=4)),
+        )
+        self.assertEqual(provider.batch_sizes, {1: 2})
+        with self.assertRaises(ProviderError):
+            await engine.infer(InferenceRequest("chat", "a b", max_tokens=8))
+
+    async def test_deadline_removes_waiting_job(self):
+        provider = DynamicBatchProvider(self.runner, wait_ms=500)
+        with self.assertRaises(InferenceTimeoutError):
+            await self.engine(provider, 0.04).infer(InferenceRequest("chat", "a"))
+        self.assertFalse(provider._pending)
+        self.assertFalse(provider.batch_sizes)
+
+    async def test_one_consumer_stops_other_completes(self):
+        provider = DynamicBatchProvider(self.runner, max_batch_size=2, wait_ms=200)
+        engine = self.engine(provider)
+
+        async def stop():
+            async with engine.stream(InferenceRequest("chat", "a")) as stream:
+                await anext(stream)
+
+        _, response = await asyncio.gather(stop(), engine.infer(InferenceRequest("chat", "b")))
+        self.assertEqual(response.usage["completion_tokens"], 8)
+        self.assertEqual(provider.batch_sizes, {2: 1})
+
+    async def test_batch_failure_then_recovery(self):
+        provider = DynamicBatchProvider(self.runner, max_batch_size=2, wait_ms=10)
+        engine = self.engine(provider)
+        with patch.object(BatchDecoder, "step", side_effect=RuntimeError("private")):
+            outputs = await asyncio.gather(
+                *(engine.infer(InferenceRequest("chat", "a")) for _ in range(2)),
+                return_exceptions=True,
+            )
+        self.assertTrue(all(isinstance(e, ProviderError) for e in outputs))
+        self.assertTrue(all("private" not in str(e) for e in outputs))
+        result = await engine.infer(InferenceRequest("chat", "b"))
+        self.assertEqual(result.finish_reason, "length")
+
+    async def test_size_cap_and_partial_last_batch(self):
+        provider = DynamicBatchProvider(self.runner, max_batch_size=2, wait_ms=50)
+        engine = self.engine(provider)
+        requests = [InferenceRequest("chat", "a", max_tokens=2) for _ in range(5)]
+        results = await asyncio.gather(*(engine.infer(r) for r in requests))
+        self.assertEqual(provider.batch_sizes, {2: 2, 1: 1})
+        self.assertEqual([r.request_id for r in results], [r.request_id for r in requests])
+
+    async def test_slow_reader_does_not_hold_other_rows(self):
+        provider = DynamicBatchProvider(self.runner, max_batch_size=2, wait_ms=200)
+        engine = self.engine(provider)
+        async with engine.stream(InferenceRequest("chat", "a")) as events:
+            peer = asyncio.create_task(engine.infer(InferenceRequest("chat", "b")))
+            result = await asyncio.wait_for(peer, 2)
+            self.assertEqual(result.usage["completion_tokens"], 8)
+            streamed = [event async for event in events]
+        self.assertTrue(streamed[-1].done)
+        self.assertEqual(provider.batch_sizes, {2: 1})
+
+    def test_config(self):
+        for options in ({"wait_ms": -1}, {"wait_ms": float("nan")},
+                        {"max_batch_size": 0}, {"max_batch_tokens": 0}):
+            with self.assertRaises(ValueError):
+                DynamicBatchProvider(self.runner, **options)
