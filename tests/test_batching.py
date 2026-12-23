@@ -277,3 +277,52 @@ class ContinuousTests(unittest.IsolatedAsyncioTestCase):
                 await peer
         output = await self.engine.infer(InferenceRequest("chat", "c", max_tokens=2))
         self.assertEqual(output.usage["completion_tokens"], 2)
+
+
+class PagedContinuousTests(ContinuousTests):
+    """Replay refill, failure, cancellation and mixed-length tests using pages."""
+
+    def setUp(self):
+        super().setUp()
+        self.provider = ContinuousBatchProvider(
+            self.runner, max_batch_size=2, wait_ms=50, page_size=4, max_batch_tokens=56
+        )
+        self.engine = InferenceEngine(self.registry, {"local": self.provider})
+
+    async def asyncTearDown(self):
+        if self.provider._worker is not None:
+            await self.provider._worker
+        pool = self.provider.pool
+        self.assertEqual(sorted(pool.free), list(range(pool.count)))
+        self.assertEqual(self.provider.repacked_tokens, 0)
+
+    async def test_budget_defers_incompatible_replacement(self):
+        # Two 5-token rows need four pages despite fitting in 12 unrounded slots.
+        provider = ContinuousBatchProvider(
+            self.runner, max_batch_size=2, max_batch_tokens=12, page_size=4, wait_ms=25
+        )
+        engine = InferenceEngine(self.registry, {"local": provider})
+        await asyncio.gather(*(engine.infer(InferenceRequest("chat", p, max_tokens=5))
+                               for p in ("a", "b")))
+        self.assertEqual(provider.batch_sizes, {1: 2})
+        self.assertEqual(provider.refilled_rows, 0)
+        self.assertEqual(provider.pool.peak_pages, 2)
+        with self.assertRaises(ProviderError):
+            await engine.infer(InferenceRequest("chat", "a", max_tokens=13))
+
+    async def test_full_pool_recycles_before_refill(self):
+        provider = ContinuousBatchProvider(
+            self.runner, max_batch_size=2, max_batch_tokens=12, page_size=4, wait_ms=50
+        )
+        engine = InferenceEngine(self.registry, {"local": provider})
+        async with engine.stream(InferenceRequest("chat", "a b c a b", max_tokens=4)) as events:
+            short = asyncio.create_task(engine.infer(InferenceRequest("chat", "b", max_tokens=2)))
+            await anext(events)
+            late = asyncio.create_task(engine.infer(InferenceRequest("chat", "c", max_tokens=4)))
+            async for _ in events:
+                pass
+        await asyncio.gather(short, late)
+        await provider._worker
+        self.assertEqual(provider.refilled_rows, 1)
+        self.assertEqual(provider.pool.peak_pages, 3)
+        self.assertEqual(sorted(provider.pool.free), [0, 1, 2])
