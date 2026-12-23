@@ -19,6 +19,7 @@ def arguments():
     backend.add_argument("--model", help="Ollama model name (default uses offline Echo)")
     backend.add_argument("--torch-model", help="Transformers model ID or local directory")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
+    parser.add_argument("--scratch", action="store_true", help="use the in-repo Llama decoder")
     parser.add_argument("--no-cache", action="store_true", help="disable PyTorch KV reuse")
     parser.add_argument("--offline", action="store_true", help="only use cached PyTorch files")
     parser.add_argument("--prompt", default="List the first twenty prime numbers in order.")
@@ -38,8 +39,8 @@ def arguments():
         parser.error("invalid slots, token limit, warmup or queue")
     if not all(math.isfinite(x) and x > 0 for x in (args.first_ms, args.total_ms)):
         parser.error("targets must be positive and finite")
-    if not args.torch_model and (args.no_cache or args.offline or args.device != "cpu"):
-        parser.error("--no-cache, --offline and accelerator devices require --torch-model")
+    if not args.torch_model and (args.scratch or args.no_cache or args.offline or args.device != "cpu"):
+        parser.error("--scratch, --no-cache, --offline and accelerator devices require --torch-model")
     if any(x is not None and not x.strip() for x in (args.prompt, args.model, args.torch_model)):
         parser.error("empty prompt or model")
     return args
@@ -70,7 +71,7 @@ async def main(args):
 
             runner = await asyncio.to_thread(
                 TorchRunner.load, checkpoint, device=args.device,
-                use_cache=not args.no_cache, local_files_only=args.offline,
+                use_cache=not args.no_cache, local_files_only=args.offline, scratch=args.scratch,
             )
             provider = PyTorchProvider(runner)
         elif args.model:
