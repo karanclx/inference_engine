@@ -19,5 +19,6 @@ pytorch = [
     "torch>=2.6,<3",
     "transformers>=4.57,<5",
     "tokenizers>=0.22.2,<0.23",
+    "huggingface-hub>=0.34,<1",
     "safetensors>=0.5",
 ]
