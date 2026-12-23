@@ -22,6 +22,9 @@ def arguments():
     parser.add_argument("--scratch", action="store_true", help="use the in-repo Llama decoder")
     parser.add_argument("--preallocate", action="store_true", help="reserve scratch KV storage once")
     parser.add_argument("--no-cache", action="store_true", help="disable PyTorch KV reuse")
+    parser.add_argument("--batch-size", type=int, help="enable dynamic batching up to this many rows")
+    parser.add_argument("--batch-wait-ms", type=float, default=2.0)
+    parser.add_argument("--batch-tokens", type=int, help="maximum padded KV positions per batch")
     parser.add_argument("--offline", action="store_true", help="only use cached PyTorch files")
     parser.add_argument("--prompt", default="List the first twenty prime numbers in order.")
     parser.add_argument("--max-tokens", type=int, default=32)
@@ -34,6 +37,15 @@ def arguments():
     parser.add_argument("--total-ms", type=float, default=3000)
     parser.add_argument("--json", action="store_true", help="emit summary and raw samples")
     args = parser.parse_args()
+    if args.batch_size is not None:
+        if not args.preallocate or args.batch_size < 1:
+            parser.error("dynamic batching requires --preallocate and a positive --batch-size")
+        if args.batch_tokens is not None and args.batch_tokens < 1:
+            parser.error("--batch-tokens must be positive")
+        if not math.isfinite(args.batch_wait_ms) or args.batch_wait_ms < 0:
+            parser.error("--batch-wait-ms must be finite and nonnegative")
+    elif args.batch_tokens is not None or args.batch_wait_ms != 2.0:
+        parser.error("configure --batch-size before setting batch limits")
     if args.preallocate and (not args.scratch or args.no_cache):
         parser.error("--preallocate requires --scratch and caching")
     if not all(1 <= c <= args.requests for c in args.concurrency):
@@ -77,7 +89,15 @@ async def main(args):
                 use_cache=not args.no_cache, preallocate=args.preallocate,
                 local_files_only=args.offline, scratch=args.scratch,
             )
-            provider = PyTorchProvider(runner)
+            if args.batch_size is None:
+                provider = PyTorchProvider(runner)
+            else:
+                from inference_engine.providers.batched import DynamicBatchProvider
+
+                provider = DynamicBatchProvider(
+                    runner, max_batch_size=args.batch_size, wait_ms=args.batch_wait_ms,
+                    max_batch_tokens=args.batch_tokens,
+                )
         elif args.model:
             import httpx
 
@@ -103,10 +123,18 @@ async def main(args):
         rows = []
         failed = False
         for level in args.concurrency:
+            if args.batch_size is not None:
+                provider.batch_sizes.clear()
             run = await benchmark(
                 engine, request, concurrency=level, requests=args.requests, warmup=args.warmup
             )
             row = run.summary(first_text_ms=args.first_ms, latency_ms=args.total_ms)
+            if args.batch_size is not None:
+                # The benchmark helper runs warmups serially before the timed trials.
+                provider.batch_sizes[1] -= args.warmup
+                row["batch_sizes"] = dict(+provider.batch_sizes)
+                if not args.json:
+                    print(f"  batch size counts: {row['batch_sizes']}")
             failed |= row["completed"] == 0
             if args.json:
                 rows.append({**row, "samples": [asdict(s) for s in run.samples]})
