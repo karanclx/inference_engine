@@ -1,0 +1,129 @@
+"""Fixed physical KV pool with exclusive, movable per-request page tables."""
+
+from dataclasses import dataclass
+
+import torch
+
+from inference_engine.paged_attention import read_tiles
+
+
+class PagePool:
+    """One worker owns this pool. Each page ID names the same slots in every layer."""
+
+    def __init__(self, model, capacity, page_size):
+        if (type(page_size) is not int or page_size < 1 or type(capacity) is not int
+                or capacity < page_size or capacity % page_size):
+            raise ValueError("KV budget must be a positive multiple of a positive page size")
+        self.model = model
+        self.size = page_size
+        self.count = capacity // page_size
+        self.free = list(reversed(range(self.count)))
+        self.peak_pages = 0
+        weight = model.embed_tokens.weight
+        cfg = model.config
+        shape = (self.count, self.size, 2, cfg.num_key_value_heads, cfg.head_dim)
+        self.layers = [weight.new_empty(shape) for _ in model.layers]
+        self.reserved_bytes = sum(x.numel() * x.element_size() for x in self.layers)
+
+    def pages(self, length):
+        return (length + self.size - 1) // self.size
+
+    def grow(self, tables, ends):
+        needs = [self.pages(n) - len(t) for t, n in zip(tables, ends, strict=True)]
+        if sum(needs) > len(self.free):
+            raise ValueError("KV page pool exhausted")
+        for table, need in zip(tables, needs, strict=True):
+            table.extend(self.free.pop() for _ in range(need))
+        self.peak_pages = max(self.peak_pages, self.count - len(self.free))
+
+
+@dataclass
+class PagedLayer:
+    storage: torch.Tensor
+    slots: torch.Tensor
+    gather: torch.Tensor | None
+    tiles: tuple
+
+    def write(self, key, value):
+        pairs = torch.stack((key.transpose(1, 2), value.transpose(1, 2)), dim=2).flatten(0, 1)
+        if self.gather is not None:
+            pairs = pairs.index_select(0, self.gather)
+        self.storage.flatten(0, 1).index_copy_(0, self.slots, pairs)
+
+
+class PagedKVCache:
+    """One initial padded prefill followed by single-token decode steps."""
+
+    def __init__(self, pool, prompts):
+        if not prompts or any(type(n) is not int or n < 1 for n in prompts):
+            raise ValueError("expected positive prompt lengths")
+        self.pool = pool
+        self.prompts = list(prompts)
+        self.tables = [[] for _ in prompts]
+        self.lengths = [0] * len(prompts)
+        self._pending = None
+
+    @property
+    def length(self):
+        return max(self.lengths)
+
+    def prepare(self, model, batch, width):
+        if (model is not self.pool.model or batch != len(self.tables)
+                or any(t is None for t in self.tables)):
+            raise ValueError("wrong model, batch or retired paged cache")
+        weight = model.embed_tokens.weight
+        layer = self.pool.layers[0]
+        if weight.device != layer.device or weight.dtype != layer.dtype:
+            raise ValueError("KV pool device or dtype changed")
+        decode = self.length > 0
+        if width != (1 if decode else max(self.prompts)):
+            raise ValueError("expected full prefill or one decode token per row")
+        ends = [n + 1 for n in self.lengths] if decode else self.prompts
+        if max(ends) > model.config.max_position_embeddings:
+            raise ValueError("context window exceeded")
+        self.pool.grow(self.tables, ends)
+        device = self.pool.layers[0].device
+        size = self.pool.size
+        slots = []
+        gather = None
+        for table, start, end in zip(self.tables, self.lengths, ends, strict=True):
+            slots.extend(table[i // size] * size + i % size for i in range(start, end))
+        if len(slots) != batch * width:
+            gather = torch.tensor([i * width + j for i, n in enumerate(ends)
+                                   for j in range(width - n, width)], device=device)
+        slots = torch.tensor(slots, device=device)
+        tiles = tuple(read_tiles(self.tables, ends, size, device)) if decode else ()
+        self._pending = ends
+        return [PagedLayer(x, slots, gather, tiles) for x in self.pool.layers]
+
+    def commit(self, end):
+        # Publish only after every layer and the output projection succeeded.
+        if (self._pending is None or max(self._pending) != end
+                or any(t is None for t in self.tables)):
+            raise ValueError("invalid paged KV commit")
+        self.lengths = self._pending.copy()
+        self._pending = None
+
+    def retire(self, keep):
+        keep = set(keep)
+        for i, table in enumerate(self.tables):
+            if i not in keep and table is not None:
+                self.pool.free.extend(table)
+                self.tables[i] = None
+
+    def close(self):
+        self.retire(())
+
+    @classmethod
+    def move(cls, sources):
+        pool = sources[0][0].pool
+        if len(set(sources)) != len(sources) or any(
+            cache.pool is not pool or not cache.length or i < 0 or cache.tables[i] is None
+            for cache, i in sources
+        ):
+            raise ValueError("expected distinct live rows from a shared pool")
+        result = cls(pool, [cache.prompts[i] for cache, i in sources])
+        result.lengths = [cache.lengths[i] for cache, i in sources]
+        for j, (cache, i) in enumerate(sources):
+            result.tables[j], cache.tables[i] = cache.tables[i], None
+        return result
