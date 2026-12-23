@@ -1,0 +1,91 @@
+"""Iteration-level admission and retirement for the scratch PyTorch provider."""
+
+import asyncio
+from collections import Counter
+
+from inference_engine.batch_decoder import BatchDecoder
+from inference_engine.providers.batched import DynamicBatchProvider
+
+
+class ContinuousBatchProvider(DynamicBatchProvider):
+    """Refill a running batch between decode steps without replaying live prompts.
+
+    Initial admission uses the parent FIFO window. Once decoding starts, never
+    wait for more work. Each iteration permits at most one extra prefill so
+    queued arrivals cannot indefinitely starve ongoing generations.
+    """
+
+    def __init__(self, runner, **options):
+        super().__init__(runner, **options)
+        self.refilled_rows = 0
+        self.forward_sizes = Counter()
+
+    def _refill_count(self, batch, live):
+        slots = self.max_batch_size - len(live)
+        if not slots or not self._pending:
+            return 0
+        width = max(batch.prefix_length(i) for i in live)
+        remaining = max(batch.remaining(i) for i in live)
+        count = 0
+        for job in self._pending:
+            # A new row first runs prefill separately. Its first prediction
+            # consumes one output token before it joins the live decode rows.
+            width = max(width, len(job.row.ids))
+            remaining = max(remaining, job.row.limit - 1)
+            capacity = width + remaining
+            if (capacity > self.runner.context or
+                    (len(live) + count + 1) * capacity > self.max_batch_tokens):
+                break
+            count += 1
+            if count == slots:
+                break
+        return count
+
+    async def _step(self, batch, jobs):
+        self.forward_sizes[len(jobs)] += 1
+        steps = await asyncio.to_thread(batch.step, [job.active for job in jobs])
+        self._publish(jobs, steps)
+
+    async def _run(self, jobs):
+        batch = BatchDecoder(self.runner, [job.row for job in jobs])
+        try:
+            while any(job.active for job in jobs):
+                await self._step(batch, jobs)
+                live = [i for i, job in enumerate(jobs) if job.active]
+                if not live:
+                    return
+                count = self._refill_count(batch, live)
+                if not count and len(live) == len(jobs):
+                    continue
+
+                sources = [(batch, i) for i in range(len(jobs))]
+                incoming = None
+                try:
+                    if count:
+                        new = [self._pending.popleft() for _ in range(count)]
+                        # Keep every in-flight job visible to the parent's error handler.
+                        jobs.extend(new)
+                        self.refilled_rows += count
+                        self.batch_sizes[count] += 1
+                        incoming = BatchDecoder(self.runner, [job.row for job in new])
+                        await self._step(incoming, new)
+                        sources.extend((incoming, i) for i in range(count))
+
+                    # Recheck after prefill: cancellation can retire any row during an await.
+                    keep = [i for i, job in enumerate(jobs) if job.active]
+                    if not keep:
+                        return
+                    if keep == live and len(live) == len(batch.rows):
+                        # All arrivals ended on their first token. The old layout still fits.
+                        del jobs[len(batch.rows):]
+                        continue
+                    selected = [sources[i] for i in keep]
+                    replacement = await asyncio.to_thread(BatchDecoder.merge, selected)
+                    batch.close()
+                    batch = replacement
+                    jobs[:] = [jobs[i] for i in keep]
+                finally:
+                    if incoming is not None:
+                        incoming.close()
+        finally:
+            batch.close()
