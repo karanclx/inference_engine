@@ -226,3 +226,26 @@ Set engine concurrency above the model batch size so the scheduler can see
 waiting work. Omitting `--continuous` keeps the existing dynamic scheduler.
 
 [Design, memory costs and results](NOTES.md#12-continuous-batching)
+
+## Paged KV cache and PagedAttention
+
+Enable paging on the scratch continuous provider with
+`ContinuousBatchProvider(runner, max_batch_size=4, page_size=16, max_batch_tokens=256)`.
+The pool reserves memory at construction. Choose a token budget divisible by
+the page size. Omitting the budget uses the model context length. Omitting
+the page size keeps dense continuous batching.
+
+With the PyTorch extra and checkpoint cached, run the mixed-prompt check,
+then compare dense and paged continuous decoding on short and longer prompts.
+
+```sh
+python examples/continuous.py --offline --device mps --page-size 16 --batch-tokens 256
+python examples/benchmark_continuous.py --offline --device mps --wait-ms 10 --page-size 16 --batch-tokens 256
+python examples/benchmark_continuous.py --offline --device mps --wait-ms 10 --page-size 16 --batch-tokens 1024 --prompt-repeats 16
+python -m unittest discover -s tests
+```
+
+Use `--device cpu` on CPU. The general serving benchmark also accepts
+`--page-size 16 --batch-tokens 256` with `--continuous`. Paging eliminates
+KV copies when rows change. Throughput varies by device and context length.
+See [implementation and results](NOTES.md#13-paged-kv-cache-and-pagedattention).
