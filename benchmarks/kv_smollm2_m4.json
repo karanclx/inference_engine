@@ -1,0 +1,418 @@
+{
+  "hardware": "Apple M4",
+  "checkpoint_revision": "93efa2f097d58c2a74874c7e644dbc9b0cee75a2",
+  "dtype": "float32",
+  "baseline_commit": "38f1e27",
+  "runs": [
+    {
+      "config": {
+        "model": "HuggingFaceTB/SmolLM2-135M",
+        "device": "mps",
+        "offline": true,
+        "lengths": [
+          32,
+          512
+        ],
+        "steps": 64,
+        "repeats": 4
+      },
+      "torch": "2.16.0",
+      "results": [
+        {
+          "prompt_tokens": 32,
+          "matched_ids_per_trial": 65,
+          "reserved_bytes": 4423680,
+          "cat_old_prefix_bytes": 187269120,
+          "cat": {
+            "median_ms_per_decode": 10.96047949226886,
+            "median_total_ms": 714.070645510219,
+            "samples": [
+              {
+                "prefill_ms": 11.778790998505428,
+                "decode_ms": 674.2986669996753,
+                "total_ms": 686.0774579981808
+              },
+              {
+                "prefill_ms": 12.275374989258125,
+                "decode_ms": 789.7552089998499,
+                "total_ms": 802.030583989108
+              },
+              {
+                "prefill_ms": 12.55875002243556,
+                "decode_ms": 696.3619579910301,
+                "total_ms": 708.9207080134656
+              },
+              {
+                "prefill_ms": 12.641165987588465,
+                "decode_ms": 706.579417019384,
+                "total_ms": 719.2205830069724
+              }
+            ]
+          },
+          "preallocated": {
+            "median_ms_per_decode": 11.0358636015917,
+            "median_total_ms": 719.8286875063786,
+            "samples": [
+              {
+                "prefill_ms": 13.867208996089175,
+                "decode_ms": 703.4763330011629,
+                "total_ms": 717.343541997252
+              },
+              {
+                "prefill_ms": 13.199625012930483,
+                "decode_ms": 709.1142080025747,
+                "total_ms": 722.3138330155052
+              },
+              {
+                "prefill_ms": 18.1055830034893,
+                "decode_ms": 634.0885829995386,
+                "total_ms": 652.1941660030279
+              },
+              {
+                "prefill_ms": 22.6090420037508,
+                "decode_ms": 735.6971249973867,
+                "total_ms": 758.3061670011375
+              }
+            ]
+          }
+        },
+        {
+          "prompt_tokens": 512,
+          "matched_ids_per_trial": 65,
+          "reserved_bytes": 26542080,
+          "cat_old_prefix_bytes": 1602846720,
+          "cat": {
+            "median_ms_per_decode": 10.110191734383989,
+            "median_total_ms": 723.4206249995623,
+            "samples": [
+              {
+                "prefill_ms": 74.79704098659568,
+                "decode_ms": 652.0079170004465,
+                "total_ms": 726.8049579870421
+              },
+              {
+                "prefill_ms": 75.3123750037048,
+                "decode_ms": 734.677542001009,
+                "total_ms": 809.9899170047138
+              },
+              {
+                "prefill_ms": 75.00829099444672,
+                "decode_ms": 640.8620419970248,
+                "total_ms": 715.8703329914715
+              },
+              {
+                "prefill_ms": 77.93966701137833,
+                "decode_ms": 642.0966250007041,
+                "total_ms": 720.0362920120824
+              }
+            ]
+          },
+          "preallocated": {
+            "median_ms_per_decode": 9.972153320404686,
+            "median_total_ms": 717.3544584948104,
+            "samples": [
+              {
+                "prefill_ms": 79.74441698752344,
+                "decode_ms": 644.270333024906,
+                "total_ms": 724.0147500124294
+              },
+              {
+                "prefill_ms": 78.016084007686,
+                "decode_ms": 669.9119159893598,
+                "total_ms": 747.9279999970458
+              },
+              {
+                "prefill_ms": 78.52887499029748,
+                "decode_ms": 632.1652919868939,
+                "total_ms": 710.6941669771913
+              },
+              {
+                "prefill_ms": 75.46525000361726,
+                "decode_ms": 617.5561250129249,
+                "total_ms": 693.0213750165422
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "config": {
+        "model": "HuggingFaceTB/SmolLM2-135M",
+        "device": "cpu",
+        "offline": true,
+        "lengths": [
+          32,
+          512
+        ],
+        "steps": 64,
+        "repeats": 4
+      },
+      "torch": "2.16.0",
+      "results": [
+        {
+          "prompt_tokens": 32,
+          "matched_ids_per_trial": 65,
+          "reserved_bytes": 4423680,
+          "cat_old_prefix_bytes": 187269120,
+          "cat": {
+            "median_ms_per_decode": 11.192833336053809,
+            "median_total_ms": 736.6057915205602,
+            "samples": [
+              {
+                "prefill_ms": 20.14320800662972,
+                "decode_ms": 729.2018750158604,
+                "total_ms": 749.3450830224901
+              },
+              {
+                "prefill_ms": 20.665208023274317,
+                "decode_ms": 750.0991669949144,
+                "total_ms": 770.7643750181887
+              },
+              {
+                "prefill_ms": 20.385708019603044,
+                "decode_ms": 703.4807919990271,
+                "total_ms": 723.8665000186302
+              },
+              {
+                "prefill_ms": 20.258584001567215,
+                "decode_ms": 692.3092080105562,
+                "total_ms": 712.5677920121234
+              }
+            ]
+          },
+          "preallocated": {
+            "median_ms_per_decode": 11.593902023378178,
+            "median_total_ms": 762.2860420087818,
+            "samples": [
+              {
+                "prefill_ms": 19.328584021423012,
+                "decode_ms": 738.7344999879133,
+                "total_ms": 758.0630840093363
+              },
+              {
+                "prefill_ms": 21.224041003733873,
+                "decode_ms": 745.2849590044934,
+                "total_ms": 766.5090000082273
+              },
+              {
+                "prefill_ms": 21.339792001526803,
+                "decode_ms": 746.2556250102352,
+                "total_ms": 767.595417011762
+              },
+              {
+                "prefill_ms": 19.4151250179857,
+                "decode_ms": 690.727874985896,
+                "total_ms": 710.1430000038818
+              }
+            ]
+          }
+        },
+        {
+          "prompt_tokens": 512,
+          "matched_ids_per_trial": 65,
+          "reserved_bytes": 26542080,
+          "cat_old_prefix_bytes": 1602846720,
+          "cat": {
+            "median_ms_per_decode": 13.350721031201829,
+            "median_total_ms": 1006.0132289945614,
+            "samples": [
+              {
+                "prefill_ms": 144.79958300944418,
+                "decode_ms": 874.4748329918366,
+                "total_ms": 1019.2744160012808
+              },
+              {
+                "prefill_ms": 163.41941701830365,
+                "decode_ms": 814.424540993059,
+                "total_ms": 977.8439580113627
+              },
+              {
+                "prefill_ms": 146.61016600439325,
+                "decode_ms": 861.312041990459,
+                "total_ms": 1007.9222079948522
+              },
+              {
+                "prefill_ms": 156.5239999908954,
+                "decode_ms": 847.5802500033751,
+                "total_ms": 1004.1042499942705
+              }
+            ]
+          },
+          "preallocated": {
+            "median_ms_per_decode": 11.616203453286289,
+            "median_total_ms": 887.5711875007255,
+            "samples": [
+              {
+                "prefill_ms": 157.23712497856468,
+                "decode_ms": 754.721667006379,
+                "total_ms": 911.9587919849437
+              },
+              {
+                "prefill_ms": 143.18254101090133,
+                "decode_ms": 725.3875419846736,
+                "total_ms": 868.5700829955749
+              },
+              {
+                "prefill_ms": 142.8608330024872,
+                "decode_ms": 736.0324170149397,
+                "total_ms": 878.8932500174269
+              },
+              {
+                "prefill_ms": 145.4074999783188,
+                "decode_ms": 750.8416250057053,
+                "total_ms": 896.2491249840241
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "config": {
+        "model": "HuggingFaceTB/SmolLM2-135M",
+        "device": "mps",
+        "offline": true,
+        "lengths": [
+          2048
+        ],
+        "steps": 64,
+        "repeats": 4
+      },
+      "torch": "2.16.0",
+      "results": [
+        {
+          "prompt_tokens": 2048,
+          "matched_ids_per_trial": 65,
+          "reserved_bytes": 97320960,
+          "cat_old_prefix_bytes": 6132695040,
+          "cat": {
+            "median_ms_per_decode": 12.743769539156347,
+            "median_total_ms": 1467.152333498234,
+            "samples": [
+              {
+                "prefill_ms": 633.9849999931175,
+                "decode_ms": 800.7166669995058,
+                "total_ms": 1434.7016669926234
+              },
+              {
+                "prefill_ms": 623.8410419900902,
+                "decode_ms": 857.96074999962,
+                "total_ms": 1481.8017919897102
+              },
+              {
+                "prefill_ms": 696.9669579993933,
+                "decode_ms": 809.7908339987043,
+                "total_ms": 1506.7577919980977
+              },
+              {
+                "prefill_ms": 631.0912079934496,
+                "decode_ms": 821.411667013308,
+                "total_ms": 1452.5028750067577
+              }
+            ]
+          },
+          "preallocated": {
+            "median_ms_per_decode": 10.960854820041277,
+            "median_total_ms": 1370.1241044909693,
+            "samples": [
+              {
+                "prefill_ms": 697.1346250211354,
+                "decode_ms": 713.8087909843307,
+                "total_ms": 1410.9434160054661
+              },
+              {
+                "prefill_ms": 647.2949579765555,
+                "decode_ms": 677.6426669966895,
+                "total_ms": 1324.937624973245
+              },
+              {
+                "prefill_ms": 631.4791670010891,
+                "decode_ms": 703.558916982729,
+                "total_ms": 1335.038083983818
+              },
+              {
+                "prefill_ms": 705.7796250155661,
+                "decode_ms": 699.4304999825545,
+                "total_ms": 1405.2101249981206
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "config": {
+        "model": "HuggingFaceTB/SmolLM2-135M",
+        "device": "cpu",
+        "offline": true,
+        "lengths": [
+          2048
+        ],
+        "steps": 64,
+        "repeats": 4
+      },
+      "torch": "2.16.0",
+      "results": [
+        {
+          "prompt_tokens": 2048,
+          "matched_ids_per_trial": 65,
+          "reserved_bytes": 97320960,
+          "cat_old_prefix_bytes": 6132695040,
+          "cat": {
+            "median_ms_per_decode": 16.218066078181437,
+            "median_total_ms": 1867.6945204933872,
+            "samples": [
+              {
+                "prefill_ms": 837.0152909774333,
+                "decode_ms": 1045.0486250047106,
+                "total_ms": 1882.063915982144
+              },
+              {
+                "prefill_ms": 805.1714169851039,
+                "decode_ms": 1030.8638330025133,
+                "total_ms": 1836.0352499876171
+              },
+              {
+                "prefill_ms": 824.4552919932175,
+                "decode_ms": 1028.869833011413,
+                "total_ms": 1853.3251250046305
+              },
+              {
+                "prefill_ms": 835.8862500172108,
+                "decode_ms": 1052.3647499794606,
+                "total_ms": 1888.2509999966715
+              }
+            ]
+          },
+          "preallocated": {
+            "median_ms_per_decode": 13.405279624976174,
+            "median_total_ms": 1677.1061875042506,
+            "samples": [
+              {
+                "prefill_ms": 806.0663329961244,
+                "decode_ms": 853.9170419971924,
+                "total_ms": 1659.9833749933168
+              },
+              {
+                "prefill_ms": 827.0235000236426,
+                "decode_ms": 861.9587499997579,
+                "total_ms": 1688.9822500234004
+              },
+              {
+                "prefill_ms": 840.5130000028294,
+                "decode_ms": 869.5874999975786,
+                "total_ms": 1710.100500000408
+              },
+              {
+                "prefill_ms": 812.2557500028051,
+                "decode_ms": 852.9743749822956,
+                "total_ms": 1665.2301249851007
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
