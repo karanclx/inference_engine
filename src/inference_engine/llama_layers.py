@@ -1,4 +1,4 @@
-"""FP32 Llama operations for unpadded sequences, expressed in PyTorch."""
+"""FP32 Llama operations for unpadded or left-padded sequences, expressed in PyTorch."""
 
 import torch
 from torch import nn
@@ -20,7 +20,7 @@ class RMSNorm(nn.Module):
 
 def rotary_tables(positions, inv_freq):
     """Share a single set of angles across all heads and layers."""
-    angles = positions.float()[:, None] * inv_freq[None, :]
+    angles = positions.float().unsqueeze(-1) * inv_freq
     return angles.cos(), angles.sin()
 
 
@@ -43,7 +43,7 @@ class GroupedAttention(nn.Module):
         self.v_proj = nn.Linear(cfg.hidden_size, kv_width, bias=False)
         self.o_proj = nn.Linear(q_width, cfg.hidden_size, bias=False)
 
-    def forward(self, x, tables, past, offset=0):
+    def forward(self, x, tables, past, offset=0, padding_mask=None):
         batch, length, _ = x.shape
 
         def heads(projection):
@@ -74,6 +74,10 @@ class GroupedAttention(nn.Module):
                 future = torch.ones(size, end, dtype=torch.bool, device=x.device)
                 future = future.triu(diagonal=end - size + 1)
                 scores.view(batch, -1, size, end).masked_fill_(future, -torch.inf)
+            if padding_mask is not None:
+                # Padded queries see no valid causal key. A finite minimum
+                # keeps their discarded states finite in subsequent layers.
+                scores.masked_fill_(padding_mask[..., :end], torch.finfo(scores.dtype).min)
             context = torch.softmax(scores, dim=-1) @ v[:, :, :end]
             chunks.append(context.reshape(batch, -1, size, self.dim))
         context = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
@@ -100,7 +104,9 @@ class DecoderBlock(nn.Module):
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.mlp = SwiGLU(cfg)
 
-    def forward(self, x, tables, past, offset=0):
-        update, kv = self.self_attn(self.input_layernorm(x), tables, past, offset)
+    def forward(self, x, tables, past, offset=0, padding_mask=None):
+        update, kv = self.self_attn(
+            self.input_layernorm(x), tables, past, offset, padding_mask
+        )
         x = x + update
         return x + self.mlp(self.post_attention_layernorm(x)), kv
