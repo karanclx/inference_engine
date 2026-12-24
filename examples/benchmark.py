@@ -24,6 +24,7 @@ def arguments():
     parser.add_argument("--no-cache", action="store_true", help="disable PyTorch KV reuse")
     parser.add_argument("--batch-size", type=int, help="enable dynamic batching up to this many rows")
     parser.add_argument("--continuous", action="store_true", help="refill rows during decoding")
+    parser.add_argument("--prefix-cache", action="store_true", help="reuse full prompt pages")
     parser.add_argument("--page-size", type=int, help="enable paged KV with this many tokens per page")
     parser.add_argument("--batch-wait-ms", type=float, default=2.0)
     parser.add_argument("--batch-tokens", type=int, help="KV positions per dense batch or page pool")
@@ -39,6 +40,8 @@ def arguments():
     parser.add_argument("--total-ms", type=float, default=3000)
     parser.add_argument("--json", action="store_true", help="emit summary and raw samples")
     args = parser.parse_args()
+    if args.prefix_cache and args.page_size is None:
+        parser.error("--prefix-cache requires --page-size")
     if args.page_size is not None:
         if not args.continuous or args.page_size < 1:
             parser.error("--page-size must be positive and requires --continuous")
@@ -109,7 +112,8 @@ async def main(args):
                 provider = provider_class(
                     runner, max_batch_size=args.batch_size, wait_ms=args.batch_wait_ms,
                     max_batch_tokens=args.batch_tokens,
-                    **({"page_size": args.page_size} if args.continuous else {}),
+                    **(dict(page_size=args.page_size, prefix_cache=args.prefix_cache)
+                       if args.continuous else {}),
                 )
         elif args.model:
             import httpx
