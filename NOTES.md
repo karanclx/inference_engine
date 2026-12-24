@@ -721,7 +721,7 @@ for incremental allocation at page boundaries and [vLLM's attention design](http
 for reading logical blocks in order. This implementation uses ordinary FP32
 PyTorch operations and a single scheduler worker. By default each page has
 one owner. Section 14 adds optional sharing for complete prompt pages.
-Preemption and fused device kernels are outside this version.
+Section 16 adds optional preemption. Attention uses PyTorch operations.
 
 ### Follow one request through the code
 
@@ -830,7 +830,7 @@ reused. We always need a final query to compute logits and only store KV.
 4. Releasing a row decrements references from leaf to root. Zero-reference
    pages enter an ordered idle queue. Allocation consumes free pages first,
    then evicts the oldest idle entries. Live paths stay pinned. The cache
-   stays within the existing pool. Admission still budgets each request's
+   stays within the existing pool. Default admission budgets each request's
    worst-case length independently, even on a hit.
 
 ### Use it
@@ -925,7 +925,7 @@ Use the scratch preallocated runner from section 14. Omit `max_step_tokens`
 to keep whole-prompt scheduling. The option requires paged continuous batching.
 
 - `max_batch_tokens` reserves KV storage across requests. Here the pool has
-  64 pages. Each admission still needs room for its full worst-case history.
+  64 pages. Default admission reserves each request’s worst-case history.
 - `max_step_tokens` limits new input positions per iteration, including
   padding. It also caps the number of active rows so every decoder can run.
   Attention still reads past keys and values, so equal token budgets can
@@ -972,3 +972,103 @@ A text event can span multiple tokens. Chunking reduced the longest observed
 pause at the cost of more forwards, repeated KV gathers and a longer wait
 for the new stream. Increase the budget if first-text latency matters more.
 These two-request results do not establish a universal optimal budget.
+
+## 16. Request preemption and recomputation
+
+### Why admit a request that might need to pause?
+
+Suppose a pool holds four 16-token pages. Two nine-token prompts each ask
+for up to 40 output tokens. Each request can eventually occupy 48 KV positions
+because its last prediction is never fed back into the model. Reserving three
+pages per request leaves the second stream waiting even though both prompts
+initially fit in two pages. If one ends early, they might never compete for
+the last page.
+
+The [continuous provider](src/inference_engine/providers/continuous.py)
+keeps worst-case reservation as the default. With `preempt=True` it admits
+by prompt pages and checks actual capacity before each forward. The design
+draws on [vLLM's scheduling and preemption policy](https://docs.vllm.ai/en/stable/design/arch_overview/)
+and [SGLang's decode retraction and token history](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/schedule_batch.py).
+It uses recomputation without swapping KV tensors to host memory.
+
+### Trace a pause and resume
+
+1. The [policy](src/inference_engine/providers/preemption.py) retires
+   inactive rows and adds up the extra pages needed for the next decode
+   across all live rows. [Available pages](src/inference_engine/paged_cache.py)
+   include idle prefix pages. Active shared pages stay pinned.
+2. If an unfinished prefill would run out of space, discard its partial KV
+   and retry it later. If decode still needs space, pause the newest active
+   rows until the older requests fit. Each checkpoint keeps sampled token
+   IDs and the incremental text decoder. The job retains its original
+   prompt, output queue, request identity and deadline.
+3. Return the paused jobs to the front in arrival order. While any are
+   paused, defer new admissions. Resume the oldest when the worst-case page
+   budgets of that job and the surviving decoders fit together. This limits
+   repeated replay but can leave capacity unused.
+4. [BatchDecoder](src/inference_engine/batch_decoder.py) rebuilds private
+   KV from the original prompt and generated IDs in bounded chunks. In the
+   example, each row holds 32 KV positions after 24 predictions. The last
+   prediction is still pending, so replay feeds 33 IDs. The first 32 are
+   recomputation. The last one is the normal input for the next prediction.
+   Only the final chunk samples a new token. Replay never republishes old
+   text or indexes generated tokens in the prefix cache.
+5. [Scheduler tests](tests/test_batching.py) cover simultaneous page growth,
+   multiple victims, cancellation while paused, errors during replay, sampling
+   counts, shared prefixes and repeated refills. Prior samples are preserved.
+   Future stochastic draws can differ when scheduling changes the order of
+   calls to the shared random generator.
+
+### Run it
+
+Use the scratch preallocated runner from section 14. Each individual request
+must still fit the entire pool at its maximum length. This policy manages KV
+capacity only. It cannot recover from a device allocation failure elsewhere.
+
+```python
+from inference_engine.providers.continuous import ContinuousBatchProvider
+
+provider = ContinuousBatchProvider(
+    runner, max_batch_size=2, page_size=16, max_batch_tokens=64,
+    max_step_tokens=24, preempt=True,
+)
+```
+
+The serving sweep accepts `--preempt` alongside `--continuous --page-size 16
+--step-tokens 24`. Inspect `preemptions`, `resumptions`, `recomputed_tokens`
+and `prefill_restarts` on the provider. A cancellation can cause fewer
+resumptions than preemptions.
+
+```sh
+python examples/benchmark_preemption.py --offline --device cpu
+python examples/benchmark_preemption.py --offline --device mps
+```
+
+### Results on Apple M4
+
+The [benchmark](examples/benchmark_preemption.py) compares the same paged,
+chunked scheduler with preemption off and on. Each trial starts two concurrent
+greedy requests with the same nine-token prompt, prefix sharing off, a
+20 ms admission window and the four-page pool above. SmolLM2-135M ran in
+FP32. The [raw samples](benchmarks/preemption_smollm2_m4.json) include four
+alternating measured pairs after one warmup pair. Medians below include
+tokenization and streaming. Text, finish reasons and usage matched in every
+pair.
+
+| Device | Output lengths | Output tokens/s, off → on | Both streams have text, ms | Longest text gap, ms |
+| --- | --- | ---: | ---: | ---: |
+| CPU | 16 + 16 | 107.5 → 107.4 | 20.0 → 20.0 | 18.8 → 18.9 |
+| CPU | 40 + 16 | 89.3 → 98.6 | 464.1 → 20.2 | 12.4 → 19.6 |
+| CPU | 40 + 40 | 90.4 → 96.2 | 459.8 → 20.2 | 11.2 → 214.2 |
+| MPS | 16 + 16 | 203.4 → 203.8 | 11.6 → 11.5 | 10.3 → 10.2 |
+| MPS | 40 + 16 | 113.1 → 154.6 | 364.7 → 11.1 | 9.0 → 9.5 |
+| MPS | 40 + 40 | 113.1 → 152.8 | 366.8 → 12.2 | 9.5 → 164.4 |
+
+The mixed pair finished in 40 forwards instead of 56 without a pause.
+The two long requests needed one preemption and 32 recomputed positions,
+reducing forwards from 80 to 57. Earlier batching drove the throughput
+gain. Replay cost extra work and moved some waiting into the middle of a
+response. The gap column measures the largest interval between consecutive
+nonempty text events in either stream and excludes waiting for first text.
+These small synthetic trials illustrate the tradeoff. Measure real prompt
+lengths and streaming latency targets before enabling optimistic admission.
