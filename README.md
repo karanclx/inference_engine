@@ -53,6 +53,17 @@ each. When requests finish, the scheduler recycles their pages and keeps
 the remaining requests' KV data in place. Choose a token budget divisible
 by the page size.
 
+### Keep active streams moving
+
+Add `--step-tokens 64` to the paged example to split long prompts across
+iterations. Active streams decode first. Smaller budgets can reduce pauses
+while increasing time to first text for new requests.
+[Scheduling and results](NOTES.md#15-chunked-prefill-and-token-budgets).
+
+```sh
+python examples/benchmark_chunked.py --offline --step-tokens 64
+```
+
 ### Reuse shared prompts
 
 Set `prefix_cache=True` on `ContinuousBatchProvider` with a `page_size` to
