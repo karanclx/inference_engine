@@ -893,3 +893,82 @@ can force padding up to the longest suffix. Reused token counts then
 overstate actual compute savings. Longer generations also spend more time
 in unchanged decode steps. Profile the particular workload before enabling
 sharing by default.
+
+## 15. Chunked prefill and token budgets
+
+### What stalls a stream?
+
+When a new request arrives, the continuous scheduler can prefill its entire
+prompt before the next decode step. A 443-token document can therefore stall
+a stream that needs just one more forward to deliver its next token. Prefix
+caching helps on repeated text. Chunking also works on a completely new prompt.
+
+The [budgeted scheduler](src/inference_engine/providers/chunked.py) follows
+[vLLM's decode-first policy](https://docs.vllm.ai/en/latest/configuration/optimization/)
+and draws on [SGLang's handling of unfinished requests](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/schedule_policy.py).
+This PyTorch implementation runs a batched decode and at most one separate
+prefill forward per iteration. It keeps one partial prompt in FIFO order.
+Short prompts that arrive behind a partial prompt still wait their turn.
+
+### Two different budgets
+
+```python
+from inference_engine.providers.continuous import ContinuousBatchProvider
+
+provider = ContinuousBatchProvider(
+    runner, max_batch_size=4, page_size=16,
+    max_batch_tokens=1024, max_step_tokens=64, prefix_cache=True,
+)
+```
+
+Use the scratch preallocated runner from section 14. Omit `max_step_tokens`
+to keep whole-prompt scheduling. The option requires paged continuous batching.
+
+- `max_batch_tokens` reserves KV storage across requests. Here the pool has
+  64 pages. Each admission still needs room for its full worst-case history.
+- `max_step_tokens` limits new input positions per iteration, including
+  padding. It also caps the number of active rows so every decoder can run.
+  Attention still reads past keys and values, so equal token budgets can
+  take different amounts of time.
+
+With three active rows, each gets one decode token. The remaining 61 slots
+can fit a padded group of short prompts or one chunk of the next long prompt.
+Group selection conservatively uses original prompt lengths. Prefix hits skip
+matched pages before execution. Unused capacity expires at the end of the step.
+
+[BatchDecoder](src/inference_engine/batch_decoder.py) advances a partial
+prompt without sampling or emitting text. [PagedKVCache](src/inference_engine/paged_cache.py)
+keeps committed lengths across chunks and scatters new entries into the
+existing pages. [LlamaDecoder](src/inference_engine/llama.py) starts RoPE at
+the absolute position of the chunk. The first chunk can start after a cached
+prefix. Subsequent chunks gather the existing history for causal attention.
+The final prompt forward publishes complete prefix pages, samples the first
+output and makes the row eligible for batched decoding. Cancellation or
+failure releases private pages and unpins borrowed pages.
+
+### Measure the tradeoff
+
+```sh
+python examples/benchmark_chunked.py --offline --device cpu --step-tokens 64
+python examples/benchmark_chunked.py --offline --device mps --step-tokens 64
+```
+
+[Paired trials](benchmarks/chunked_smollm2_m4.json) used FP32 SmolLM2-135M
+on Apple M4 with two slots, 16-token pages, a 1,024-position pool and no
+prefix caching. A 443-token prompt arrived after the first text from an
+active 32-token completion. The new request generated eight tokens. With
+one decoder, seven 63-token chunks left two tokens for the final prefill.
+The [benchmark](examples/benchmark_chunked.py) checked exact greedy text,
+usage and finish reasons. Each number is the median of four measured trials
+per mode after one warmup pair, alternating order.
+
+| Device | Whole → chunked, largest active text gap | New request first text | Combined output tokens/s |
+| --- | ---: | ---: | ---: |
+| CPU | 170.3 → 57.8 ms | 141.0 → 350.1 ms | 57.6 → 49.5 |
+| MPS | 92.7 → 33.9 ms | 82.7 → 224.9 ms | 84.9 → 78.6 |
+
+The gap measures consecutive nonempty text events as seen by the client.
+A text event can span multiple tokens. Chunking reduced the longest observed
+pause at the cost of more forwards, repeated KV gathers and a longer wait
+for the new stream. Increase the budget if first-text latency matters more.
+These two-request results do not establish a universal optimal budget.
