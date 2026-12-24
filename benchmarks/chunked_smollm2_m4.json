@@ -1,0 +1,227 @@
+{
+  "hardware": "Apple M4",
+  "dtype": "float32",
+  "baseline_commit": "872302c",
+  "batch_size": 2,
+  "page_size": 16,
+  "max_batch_tokens": 1024,
+  "wait_ms": 0,
+  "runs": [
+    {
+      "config": {
+        "model": "HuggingFaceTB/SmolLM2-135M",
+        "device": "cpu",
+        "offline": true,
+        "repeats": 4,
+        "step_tokens": 64
+      },
+      "torch": "2.16.0",
+      "medians": {
+        "whole": {
+          "max_active_gap_ms": 170.30145799799357,
+          "late_first_ms": 140.9811460034689,
+          "late_prompt_tokens": 443.0,
+          "output_tokens": 40.0,
+          "tokens_per_second": 57.63069354214617,
+          "partial_prefills": 0.0,
+          "seconds": 0.6940772289963206
+        },
+        "chunked": {
+          "max_active_gap_ms": 57.753104498260655,
+          "late_first_ms": 350.14731249248143,
+          "late_prompt_tokens": 443.0,
+          "output_tokens": 40.0,
+          "tokens_per_second": 49.453966876856995,
+          "partial_prefills": 7.0,
+          "seconds": 0.8088348750025034
+        }
+      },
+      "samples": {
+        "whole": [
+          {
+            "max_active_gap_ms": 177.39533400163054,
+            "late_first_ms": 149.46395900915377,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 54.86330011192442,
+            "partial_prefills": 0,
+            "seconds": 0.7290848330012523
+          },
+          {
+            "max_active_gap_ms": 168.65983299794607,
+            "late_first_ms": 141.1927500157617,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 58.44136866831777,
+            "partial_prefills": 0,
+            "seconds": 0.6844466670008842
+          },
+          {
+            "max_active_gap_ms": 171.94308299804106,
+            "late_first_ms": 140.76954199117608,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 57.518321710013254,
+            "partial_prefills": 0,
+            "seconds": 0.6954305830004159
+          },
+          {
+            "max_active_gap_ms": 166.41658399021253,
+            "late_first_ms": 139.66549999895506,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 57.743065374279084,
+            "partial_prefills": 0,
+            "seconds": 0.6927238749922253
+          }
+        ],
+        "chunked": [
+          {
+            "max_active_gap_ms": 57.80620899167843,
+            "late_first_ms": 367.58499999996275,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 46.666232429268625,
+            "partial_prefills": 7,
+            "seconds": 0.8571508330060169
+          },
+          {
+            "max_active_gap_ms": 57.70000000484288,
+            "late_first_ms": 349.6764159935992,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 50.13044625105689,
+            "partial_prefills": 7,
+            "seconds": 0.7979182910057716
+          },
+          {
+            "max_active_gap_ms": 57.39237499074079,
+            "late_first_ms": 345.48824999365024,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 49.52942146182253,
+            "partial_prefills": 7,
+            "seconds": 0.8076007920026314
+          },
+          {
+            "max_active_gap_ms": 58.853166992776096,
+            "late_first_ms": 350.61820899136364,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 49.378512291891454,
+            "partial_prefills": 7,
+            "seconds": 0.8100689580023754
+          }
+        ]
+      }
+    },
+    {
+      "config": {
+        "model": "HuggingFaceTB/SmolLM2-135M",
+        "device": "mps",
+        "offline": true,
+        "repeats": 4,
+        "step_tokens": 64
+      },
+      "torch": "2.16.0",
+      "medians": {
+        "whole": {
+          "max_active_gap_ms": 92.67191649996676,
+          "late_first_ms": 82.73860449844506,
+          "late_prompt_tokens": 443.0,
+          "output_tokens": 40.0,
+          "tokens_per_second": 84.93787000800367,
+          "partial_prefills": 0.0,
+          "seconds": 0.47093297899118625
+        },
+        "chunked": {
+          "max_active_gap_ms": 33.85643749788869,
+          "late_first_ms": 224.93750001012813,
+          "late_prompt_tokens": 443.0,
+          "output_tokens": 40.0,
+          "tokens_per_second": 78.55258025871278,
+          "partial_prefills": 7.0,
+          "seconds": 0.509298104501795
+        }
+      },
+      "samples": {
+        "whole": [
+          {
+            "max_active_gap_ms": 93.48120799404569,
+            "late_first_ms": 84.48170899646357,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 85.02710732303458,
+            "partial_prefills": 0,
+            "seconds": 0.470438207994448
+          },
+          {
+            "max_active_gap_ms": 101.69412501272745,
+            "late_first_ms": 85.54645901313052,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 82.07516803221417,
+            "partial_prefills": 0,
+            "seconds": 0.48735812498489395
+          },
+          {
+            "max_active_gap_ms": 89.23637500265613,
+            "late_first_ms": 79.30787501391023,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 90.35598577772832,
+            "partial_prefills": 0,
+            "seconds": 0.44269341600011103
+          },
+          {
+            "max_active_gap_ms": 91.86262500588782,
+            "late_first_ms": 80.99550000042655,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 84.84863269297277,
+            "partial_prefills": 0,
+            "seconds": 0.47142774998792447
+          }
+        ],
+        "chunked": [
+          {
+            "max_active_gap_ms": 41.93408400169574,
+            "late_first_ms": 236.2209580023773,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 74.18429159741872,
+            "partial_prefills": 7,
+            "seconds": 0.5391977080143988
+          },
+          {
+            "max_active_gap_ms": 31.52325001428835,
+            "late_first_ms": 210.6984169804491,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 80.03290024316273,
+            "partial_prefills": 7,
+            "seconds": 0.4997944580100011
+          },
+          {
+            "max_active_gap_ms": 33.42995900311507,
+            "late_first_ms": 215.9655000141356,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 79.5676359924002,
+            "partial_prefills": 7,
+            "seconds": 0.5027169589884579
+          },
+          {
+            "max_active_gap_ms": 34.28291599266231,
+            "late_first_ms": 233.90950000612065,
+            "late_prompt_tokens": 443,
+            "output_tokens": 40,
+            "tokens_per_second": 77.53752452502536,
+            "partial_prefills": 7,
+            "seconds": 0.5158792500151321
+          }
+        ]
+      }
+    }
+  ]
+}
