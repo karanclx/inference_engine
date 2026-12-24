@@ -56,6 +56,8 @@ class GroupedAttention(nn.Module):
         v = heads(self.v_proj)
         if isinstance(past, PagedLayer):
             past.write(k, v)
+            if past.metal is not None:
+                return self.o_proj(past.metal(q, past.storage)), None
             if past.tiles:
                 context = paged_attention(q, past.storage, past.tiles)
                 return self.o_proj(context.reshape(batch, 1, -1)), None
