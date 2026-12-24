@@ -24,6 +24,7 @@ def arguments():
     parser.add_argument("--no-cache", action="store_true", help="disable PyTorch KV reuse")
     parser.add_argument("--batch-size", type=int, help="enable dynamic batching up to this many rows")
     parser.add_argument("--continuous", action="store_true", help="refill rows during decoding")
+    parser.add_argument("--preempt", action="store_true", help="allow KV preemption and replay")
     parser.add_argument("--step-tokens", type=int, help="decode and prefill positions per iteration")
     parser.add_argument("--prefix-cache", action="store_true", help="reuse full prompt pages")
     parser.add_argument("--page-size", type=int, help="enable paged KV with this many tokens per page")
@@ -41,6 +42,8 @@ def arguments():
     parser.add_argument("--total-ms", type=float, default=3000)
     parser.add_argument("--json", action="store_true", help="emit summary and raw samples")
     args = parser.parse_args()
+    if args.preempt and args.step_tokens is None:
+        parser.error("--preempt requires --step-tokens")
     if args.step_tokens is not None and (args.step_tokens < 1 or args.page_size is None):
         parser.error("--step-tokens must be positive and requires --page-size")
     if args.prefix_cache and args.page_size is None:
@@ -116,7 +119,7 @@ async def main(args):
                     runner, max_batch_size=args.batch_size, wait_ms=args.batch_wait_ms,
                     max_batch_tokens=args.batch_tokens,
                     **(dict(page_size=args.page_size, prefix_cache=args.prefix_cache,
-                            max_step_tokens=args.step_tokens)
+                            max_step_tokens=args.step_tokens, preempt=args.preempt)
                        if args.continuous else {}),
                 )
         elif args.model:
@@ -149,6 +152,8 @@ async def main(args):
                 if args.continuous:
                     provider.refilled_rows = 0
                     provider.peak_step_tokens = provider.partial_prefills = 0
+                    provider.preemptions = provider.resumptions = 0
+                    provider.recomputed_tokens = provider.prefill_restarts = 0
             run = await benchmark(
                 engine, request, concurrency=level, requests=args.requests, warmup=args.warmup
             )
@@ -163,9 +168,17 @@ async def main(args):
                         row["scheduler_including_warmup"] = {
                             "peak_step_tokens": provider.peak_step_tokens,
                             "partial_prefills": provider.partial_prefills,
+                            "preemptions": provider.preemptions,
+                            "resumptions": provider.resumptions,
+                            "recomputed_tokens": provider.recomputed_tokens,
+                            "prefill_restarts": provider.prefill_restarts,
                         }
                     if not args.json:
                         print(f"  refilled rows: {provider.refilled_rows}")
+                        if args.preempt:
+                            print(f"  preemptions: {provider.preemptions}, "
+                                  f"resumed: {provider.resumptions}, "
+                                  f"recomputed tokens: {provider.recomputed_tokens}")
                 if not args.json:
                     print(f"  batch size counts: {row['batch_sizes']}")
             failed |= row["completed"] == 0
