@@ -102,7 +102,9 @@ class LlamaDecoder(nn.Module):
             shape = (batch, self.config.num_key_value_heads, offset, self.config.head_dim)
             if any(k.shape != shape or v.shape != shape for k, v in past):
                 raise ValueError("inconsistent KV dimensions")
-        if isinstance(storage, PagedKVCache) and not offset:
+        if isinstance(storage, PagedKVCache) and storage.chunked:
+            offset = storage.length or storage.starts[0]
+        elif isinstance(storage, PagedKVCache) and not offset:
             # Right-align the suffix queries with the entire key history.
             offset = max(storage.prompts) - length
         end = offset + length
@@ -113,9 +115,10 @@ class LlamaDecoder(nn.Module):
         if isinstance(storage, PagedKVCache):
             if left_padding is not None:
                 raise ValueError("paged cache derives padding from prompt lengths")
-            if storage.length:
+            # Single-row chunks already use absolute, unpadded positions.
+            if not storage.chunked and storage.length:
                 positions = torch.tensor(storage.lengths, device=input_ids.device)[:, None, None]
-            elif min(storage.prompts) != end:
+            elif not storage.chunked and min(storage.prompts) != end:
                 left_padding = torch.tensor(
                     [end - n for n in storage.prompts], device=input_ids.device
                 )
