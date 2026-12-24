@@ -10,7 +10,7 @@ from inference_engine.providers.chunked import run_budgeted
 
 
 class ContinuousBatchProvider(DynamicBatchProvider):
-    """Refill a running batch between decode steps without replaying live prompts.
+    """Refill a running batch between decode steps with optional KV preemption.
 
     Initial admission uses the parent FIFO window. Once decoding starts, never
     wait for more work. Each iteration permits at most one extra prefill so
@@ -18,7 +18,8 @@ class ContinuousBatchProvider(DynamicBatchProvider):
     """
 
     def __init__(
-        self, runner, *, page_size=None, prefix_cache=False, max_step_tokens=None, **options
+        self, runner, *, page_size=None, prefix_cache=False, max_step_tokens=None,
+        preempt=False, **options
     ):
         super().__init__(runner, **options)
         if prefix_cache and page_size is None:
@@ -28,6 +29,11 @@ class ContinuousBatchProvider(DynamicBatchProvider):
                 raise ValueError("max_step_tokens requires paging and a positive integer")
             # Leave room for at least one token per admitted row.
             self.max_batch_size = min(self.max_batch_size, max_step_tokens)
+        if type(preempt) is not bool or (preempt and max_step_tokens is None):
+            raise ValueError("preempt must be a boolean and requires max_step_tokens when enabled")
+        self.preempt = preempt
+        self.preemptions = self.resumptions = self.recomputed_tokens = 0
+        self.prefill_restarts = 0
         self.max_step_tokens = max_step_tokens
         self.peak_step_tokens = 0
         self.partial_prefills = 0
@@ -39,9 +45,9 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         self.forward_sizes = Counter()
 
     def _page_count(self, rows):
-        # Reserve for worst-case growth, but assign physical pages on demand.
+        # Optimistic scheduling checks actual decode growth before each write.
         def cost(row):
-            return self.pool.pages(len(row.ids) + row.limit - 1)
+            return self.pool.pages(len(row.ids) + (0 if self.preempt else row.limit - 1))
 
         available = self.pool.count - sum(cost(row) for row in rows)
         count = 0
