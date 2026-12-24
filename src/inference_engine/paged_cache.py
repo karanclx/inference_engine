@@ -1,5 +1,6 @@
 """Fixed physical KV pool with movable per-request page tables."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -11,10 +12,21 @@ from inference_engine.prefix_cache import PrefixCache
 class PagePool:
     """One worker owns this pool. Each page ID names the same slots in every layer."""
 
-    def __init__(self, model, capacity, page_size, *, prefix_cache=False):
+    def __init__(self, model, capacity, page_size, *, prefix_cache=False, attention="torch"):
         if (type(page_size) is not int or page_size < 1 or type(capacity) is not int
                 or capacity < page_size or capacity % page_size):
             raise ValueError("KV budget must be a positive multiple of a positive page size")
+        if attention not in ("torch", "metal", "metal-decode"):
+            raise ValueError("unknown paged attention backend")
+        self.attention = attention
+        if attention != "torch":
+            from inference_engine.metal_attention import shaders
+
+            weight = model.embed_tokens.weight
+            if (weight.device.type != "mps" or weight.dtype != torch.float32
+                    or model.config.head_dim != 64):
+                raise ValueError("Metal attention requires MPS, FP32 and head_dim=64")
+            shaders()
         self.prefix = PrefixCache(page_size) if prefix_cache else None
         self.model = model
         self.size = page_size
@@ -54,6 +66,7 @@ class PagedLayer:
     gather: torch.Tensor | None
     tiles: tuple
     context_slots: torch.Tensor | None
+    metal: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
 
     def context(self):
         # Right-align real KV histories. Masked placeholders repeat a valid
@@ -131,6 +144,13 @@ class PagedKVCache:
             gather = torch.tensor([i * width + j for i, n in enumerate(sizes)
                                    for j in range(width - n, width)], device=device)
         slots = torch.tensor(slots, device=device)
+        if self.pool.attention == "metal" or (decode and self.pool.attention == "metal-decode"):
+            from inference_engine.metal_attention import MetalPlan
+
+            plan = MetalPlan(self.pool, self.tables, ends, sizes, width, decode)
+            self._pending = ends
+            return [PagedLayer(x, slots, gather, (), None, plan) for x in self.pool.layers]
+
         tiles = tuple(read_tiles(self.tables, ends, size, device)) if decode else ()
         context = None
         if not decode and any(starts):
