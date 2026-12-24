@@ -719,8 +719,9 @@ The design draws on [vLLM's block pool](https://github.com/vllm-project/vllm/blo
 for reusable physical IDs, [SGLang's paged allocator](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/allocator/paged.py)
 for incremental allocation at page boundaries and [vLLM's attention design](https://docs.vllm.ai/en/stable/design/paged_attention/)
 for reading logical blocks in order. This implementation uses ordinary FP32
-PyTorch operations and a single scheduler worker. Each page has one owner.
-Prefix sharing, preemption and fused device kernels are outside this version.
+PyTorch operations and a single scheduler worker. By default each page has
+one owner. Section 14 adds optional sharing for complete prompt pages.
+Preemption and fused device kernels are outside this version.
 
 ### Follow one request through the code
 
@@ -788,3 +789,107 @@ extra gathers, masks and reductions. Profiling would be needed to attribute
 the slowdown to specific operations. Keep dense decoding as the default.
 A useful next experiment is a fused attention kernel that reads physical
 pages directly and keeps softmax statistics on chip.
+
+## 14. Prefix caching
+
+### Why reuse a prefix?
+
+Consider twelve questions about the same document. PagedAttention lets KV
+stay in place when the batch changes, but a fresh request still projects the
+entire document through every transformer layer. Causality makes the earlier
+tokens' keys and values independent of later questions. With fixed weights
+and positions, we can reuse that computation for an exact token prefix.
+
+[Our index](src/inference_engine/prefix_cache.py) combines the full-block
+matching idea from [vLLM](https://docs.vllm.ai/en/stable/design/prefix_caching/)
+with the protected paths and leaf eviction used in
+[SGLang's radix cache](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/radix_cache.py).
+It is a page-sized token trie. Each edge uses the parent page ID and the
+exact token tuple. Identical text after two different histories must miss.
+A parent ID can be recycled only after its last descendant has gone.
+
+### Trace a hit
+
+For a 227-token prompt and 16-token pages, a repeat matches 14 complete
+pages. [BatchDecoder](src/inference_engine/batch_decoder.py) feeds positions
+224–226 to the model. If the prompt is exactly 224 tokens, only 208 are
+reused. We always need a final query to compute logits and only store KV.
+
+1. [PagedKVCache](src/inference_engine/paged_cache.py) pins the longest
+   matching path. It allocates writable private slots for the suffix.
+   A partial last page stays private throughout decode.
+2. [The decoder](src/inference_engine/llama.py) right-aligns suffix queries
+   against full histories for RoPE and causal masking. New keys and values
+   go only to private slots. During a hit, each layer temporarily gathers
+   full KV histories for dense prefill attention. Only suffix positions run
+   through projections and MLPs. Single-token decode still uses PagedAttention.
+3. After the forward succeeds, full prompt pages become visible to later
+   requests, including refills during live decoding. Simultaneous cold rows
+   compute independently and then share one copy of identical complete pages.
+   Generated tokens are never indexed. Usage counts the entire prompt.
+4. Releasing a row decrements references from leaf to root. Zero-reference
+   pages enter an ordered idle queue. Allocation consumes free pages first,
+   then evicts the oldest idle entries. Live paths stay pinned. The cache
+   stays within the existing pool. Admission still budgets each request's
+   worst-case length independently, even on a hit.
+
+### Use it
+
+After caching the checkpoint, construct one provider per immutable model
+and trust boundary.
+
+```python
+from inference_engine.providers.continuous import ContinuousBatchProvider
+from inference_engine.torch_runner import TorchRunner
+
+runner = TorchRunner.load(
+    "HuggingFaceTB/SmolLM2-135M", scratch=True, preallocate=True, local_files_only=True
+)
+provider = ContinuousBatchProvider(
+    runner, max_batch_size=4, page_size=16, max_batch_tokens=2048, prefix_cache=True
+)
+```
+
+Sharing is off by default. A provider retains prompt token IDs and KV in
+memory across requests. There is no per-user namespace. Use separate
+providers for isolated tenants and rebuild the provider when weights change.
+Inspect `provider.pool.prefix` for cumulative `requests`, `hits`,
+`reused_tokens` and `evictions`. The serving sweep accepts `--prefix-cache`
+with `--continuous --page-size 16` and the usual scratch batching flags.
+
+### Paired benchmark
+
+```sh
+python examples/benchmark_prefix.py --offline --device cpu
+python examples/benchmark_prefix.py --offline --device mps
+```
+
+[Raw samples](benchmarks/prefix_smollm2_m4.json) compare paged continuous
+batching with reuse disabled and enabled on Apple M4, SmolLM2-135M FP32.
+Both use 128 pages of 16 tokens. Each trial starts with an empty pool and
+runs three successive groups of four requests, eight generated tokens each.
+The first group is cold. First-text latency below covers groups two and
+three. Throughput includes all three groups, including tokenization and
+streaming, and excludes model loading and provider construction. Values
+are medians of four alternating pairs after one warmup pair.
+
+| Device | Workload | Output tokens/s, off → on | Later first text in ms, off → on |
+| --- | --- | ---: | ---: |
+| CPU | Identical | 67.5 → 95.0 | 203.9 → 26.0 |
+| CPU | Shared document | 69.7 → 91.1 | 210.5 → 42.2 |
+| CPU | First page differs | 60.2 → 66.1 | 237.2 → 214.7 |
+| MPS | Identical | 138.6 → 200.0 | 117.5 → 17.8 |
+| MPS | Shared document | 134.2 → 194.5 | 126.9 → 21.0 |
+| MPS | First page differs | 134.3 → 135.4 | 127.6 → 126.6 |
+
+The [benchmark](examples/benchmark_prefix.py) checks greedy text, token
+usage and finish reasons against the baseline. Identical prompts reused
+1,792 positions per trial. Different endings reused 1,664. The miss control
+changed the beginning, reused zero positions and evicted 44 pages. Its
+timing differences cannot be attributed to skipped work.
+
+These are synthetic, prefill-heavy workloads. A long miss alongside hits
+can force padding up to the longest suffix. Reused token counts then
+overstate actual compute savings. Longer generations also spend more time
+in unchanged decode steps. Profile the particular workload before enabling
+sharing by default.
