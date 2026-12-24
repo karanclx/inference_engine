@@ -317,3 +317,29 @@ class PrefixTests(unittest.TestCase):
             batch.close()
         self.assertGreater(index.evictions, 0)
         self.assertEqual(sorted(self.pool.free + list(index.idle)), list(range(self.pool.count)))
+
+
+class ChunkedCacheTests(unittest.TestCase):
+    def test_irregular_chunks_with_reused_prefix_match_full_logits(self):
+        model = decoder()
+        pool = PagePool(model, 192, 8, prefix_cache=True)
+        ids = torch.arange(157).remainder(37)[None, :]
+        reference = model(ids).logits
+        seed = PagedKVCache(pool, [16])
+        seed.match(ids[:, :16].tolist())
+        model(ids[:, :16], use_cache=True, past_key_values=seed)
+        seed.close()
+        cache = PagedKVCache(pool, [156], chunked=True)
+        cache.match(ids[:, :156].tolist())
+        start = 16
+        for end in (17, 26, 155, 156, 157):
+            result = model(ids[:, start:end], use_cache=True, past_key_values=cache)
+            torch.testing.assert_close(result.logits, reference[:, start:end], atol=1e-5, rtol=1e-4)
+            self.assertEqual(cache.length, end)
+            if end < 156:
+                self.assertEqual(len(pool.prefix.edges), 2)
+                with self.assertRaises(ValueError):
+                    PagedKVCache.move([(cache, 0)])
+            start = end
+        cache.close()
+        self.assertEqual(len(pool.prefix.idle), 19)
