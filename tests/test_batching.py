@@ -474,3 +474,155 @@ class ChunkedTests(ContinuousTests):
         self.assertEqual(provider.peak_step_tokens, 1)
         self.assertEqual(provider.partial_prefills, 4)
         self.assertEqual(results[0].output, results[1].output)
+
+
+class PreemptionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.runner = make_runner()
+        self.registry = ModelRegistry([ModelSpec("chat", "local", "tiny", 32)])
+
+    def setup_engine(self, capacity=16, slots=2, step=4, prefix=False):
+        self.provider = ContinuousBatchProvider(
+            self.runner, max_batch_size=slots, wait_ms=100, page_size=4,
+            max_batch_tokens=capacity, max_step_tokens=step, prefix_cache=prefix, preempt=True,
+        )
+        return InferenceEngine(self.registry, {"local": self.provider}, timeout_seconds=5)
+
+    async def asyncTearDown(self):
+        if not hasattr(self, "provider"):
+            return
+        if self.provider._worker:
+            await self.provider._worker
+        pool = self.provider.pool
+        idle = list(pool.prefix.idle) if pool.prefix else []
+        self.assertEqual(sorted(pool.free + idle), list(range(pool.count)))
+        self.assertLessEqual(self.provider.peak_step_tokens, self.provider.max_step_tokens)
+
+    async def compare(self, engine, prompts, limit):
+        requests = [InferenceRequest("chat", p, max_tokens=limit) for p in prompts]
+        outputs = await asyncio.gather(*(engine.infer(r) for r in requests))
+        for request, result in zip(requests, outputs, strict=True):
+            expected = list(self.runner.tokens(request.prompt, limit))
+            self.assertEqual(result.output, "".join(t.text for t in expected))
+            self.assertEqual(result.request_id, request.request_id)
+            self.assertEqual(result.finish_reason, expected[-1].finish_reason)
+            self.assertEqual(result.usage, {"prompt_tokens": expected[-1].prompt_tokens,
+                                           "completion_tokens": len(expected)})
+
+    async def test_simultaneous_growth_and_chunked_replay(self):
+        await self.compare(self.setup_engine(step=3), ["a", "b"], 14)
+        self.assertEqual(self.provider.preemptions, 1)
+        self.assertEqual(self.provider.resumptions, 1)
+        self.assertEqual(self.provider.recomputed_tokens, 8)
+
+    async def test_multiple_victims_keep_fifo_order(self):
+        restored = []
+        initial = []
+        original = BatchDecoder.restore
+        prefill = BatchDecoder._prefill
+
+        def capture(batch):
+            initial.extend(row.ids for row in batch.rows)
+            prefill(batch)
+
+
+        def record(batch, checkpoint):
+            restored.append(batch.rows[0].ids)
+            original(batch, checkpoint)
+
+        engine = self.setup_engine(capacity=12, slots=3)
+        with (patch.object(BatchDecoder, "restore", record),
+              patch.object(BatchDecoder, "_prefill", capture)):
+            await self.compare(engine, ["a", "b", "c"], 12)
+        self.assertEqual(self.provider.preemptions, 2)
+        self.assertEqual(self.provider.resumptions, 2)
+        self.assertEqual(self.provider.recomputed_tokens, 8)
+        self.assertEqual(restored, initial[1:])
+
+    async def test_older_decode_can_displace_unfinished_prefill(self):
+        engine = self.setup_engine(capacity=12, step=2)
+        # One decoder crosses from page one to two while the eight-token
+        # prompt is still advancing one token per tick.
+        run = self.provider._run
+
+        async def short_first(jobs):
+            # The two tokenizer workers may finish in either order.
+            jobs.sort(key=lambda job: len(job.row.ids))
+            await run(jobs)
+
+        with patch.object(self.provider, "_run", short_first):
+            await self.compare(engine, ["a", "b c b c b c b c"], 5)
+        self.assertEqual(self.provider.prefill_restarts, 1)
+        self.assertEqual(self.provider.preemptions, 0)
+
+    async def test_shared_pages_and_private_replay(self):
+        engine = self.setup_engine(step=12, prefix=True)
+        await self.compare(engine, ["a b c a b", "a b c a c"], 12)
+        self.assertEqual(self.provider.preemptions, 1)
+        self.assertEqual(self.provider.pool.prefix.requests, 2)
+        self.assertTrue(all(parent is None for parent, _ in self.provider.pool.prefix.edges))
+
+    async def test_sampling_never_repeated(self):
+        engine = self.setup_engine()
+        with patch("inference_engine.batch_decoder.select_token", side_effect=[1, 2, 3] * 10) as draw:
+            results = await asyncio.gather(*(engine.infer(
+                InferenceRequest("chat", p, max_tokens=15, temperature=0.7)
+            ) for p in ("a", "b")))
+        self.assertEqual(draw.call_count, 30)
+        self.assertEqual(self.provider.resumptions, 1)
+        self.assertTrue(all(r.usage["completion_tokens"] == 15 for r in results))
+
+    async def test_cancel_paused_job(self):
+        from inference_engine.providers.preemption import Preemption
+
+        engine = self.setup_engine()
+        original = Preemption.protect_decode
+        tasks = {}
+
+        def cancel_victim(policy, *args):
+            partial = original(policy, *args)
+            if policy.paused:
+                victim = next(iter(policy.paused))
+                tasks[victim.row.ids[0]].cancel()
+            return partial
+
+        with patch.object(Preemption, "protect_decode", cancel_victim):
+            for i, prompt in enumerate(("a", "b"), 1):
+                tasks[i] = asyncio.create_task(engine.infer(
+                    InferenceRequest("chat", prompt, max_tokens=15)
+                ))
+            results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+        self.assertEqual(sum(isinstance(r, asyncio.CancelledError) for r in results), 1)
+        self.assertEqual(self.provider.resumptions, 0)
+        self.assertEqual(self.provider.preemptions, 1)
+
+    async def test_replay_failure_and_worker_recovery(self):
+        engine = self.setup_engine()
+        original = BatchDecoder.prompt_step
+
+        def fail_replay(batch, budget):
+            if batch.replay_ids and batch.cache is not None:
+                raise RuntimeError("second replay chunk")
+            return original(batch, budget)
+
+        with patch.object(BatchDecoder, "prompt_step", fail_replay):
+            outputs = await asyncio.gather(*(engine.infer(
+                InferenceRequest("chat", p, max_tokens=14)
+            ) for p in ("a", "b")), return_exceptions=True)
+        self.assertEqual(sum(isinstance(r, ProviderError) for r in outputs), 1)
+        await self.compare(engine, ["c"], 3)
+
+    async def test_oversized_request_and_invalid_options(self):
+        with self.assertRaises(ValueError):
+            ContinuousBatchProvider(self.runner, page_size=4, preempt=True)
+        engine = self.setup_engine()
+        with self.assertRaises(ProviderError):
+            await engine.infer(InferenceRequest("chat", "a", max_tokens=17))
+
+    async def test_repeated_refills_under_pressure(self):
+        engine = self.setup_engine(capacity=24, slots=4, step=6, prefix=True)
+        prompts = ["a", "b", "c", "a b", "a b c a b", "b c", "c a b", "a b c a c"] * 2
+        await self.compare(engine, prompts, 17)
+        self.assertGreater(self.provider.preemptions, 1)
+        self.assertEqual(self.provider.preemptions, self.provider.resumptions)
+        self.assertGreater(self.provider.refilled_rows, 0)
