@@ -3,6 +3,7 @@
 import asyncio
 
 from inference_engine.batch_decoder import BatchDecoder
+from inference_engine.providers.preemption import Preemption
 
 
 def group_size(waiting, budget):
@@ -22,6 +23,7 @@ async def run_budgeted(provider, jobs):
     Keep every admitted job in the caller's list for error propagation.
     Each iteration has one batched decode and at most one prefill forward.
     """
+    recovery = Preemption(provider) if provider.preempt else None
     decode = partial = None
     try:
         while jobs:
@@ -31,6 +33,8 @@ async def run_budgeted(provider, jobs):
                 partial = None
             waiting = [job for job in jobs[n:] if job.active]
             keep = [i for i in range(n) if jobs[i].active]
+            if recovery:
+                partial = recovery.protect_decode(jobs, decode, keep, waiting, partial)
             if len(keep) != n:
                 merged = None
                 if keep:
@@ -45,7 +49,9 @@ async def run_budgeted(provider, jobs):
             if not jobs:
                 return
             n = len(keep)
-            count = provider._page_count([j.row for j in jobs])
+            count = 0
+            if not recovery or not recovery.paused:
+                count = provider._page_count([j.row for j in jobs])
             if count:
                 jobs.extend(provider._pending.popleft() for _ in range(count))
                 provider.batch_sizes[count] += 1
@@ -56,10 +62,20 @@ async def run_budgeted(provider, jobs):
                 await provider._step(decode, jobs[:n])
             if n < len(jobs) and jobs[n].active:
                 budget = provider.max_step_tokens - used
-                size = 0 if partial else group_size(jobs[n:], budget)
+                size = 0
                 if partial is None:
-                    rows = [j.row for j in jobs[n:n + (size or 1)]]
-                    partial = BatchDecoder(provider.runner, rows, provider.pool)
+                    candidates = recovery.candidates(jobs, n) if recovery else jobs[n:]
+                    if not candidates:
+                        provider.peak_step_tokens = max(provider.peak_step_tokens, used)
+                        continue
+                    saved = recovery.paused.get(jobs[n]) if recovery else None
+                    if saved is None:
+                        size = group_size(candidates, budget)
+                    rows = [j.row for j in candidates[:size or 1]]
+                    partial = BatchDecoder(provider.runner, rows, provider.pool,
+                                           remember=provider.preempt)
+                    if saved:
+                        partial.restore(saved)
                 if size:
                     await provider._step(partial, jobs[n:n + size])
                     used += size * max(
@@ -72,6 +88,12 @@ async def run_budgeted(provider, jobs):
                     cost, steps = await asyncio.to_thread(partial.prompt_step, budget)
                     used += cost
                     ready = steps is not None
+                    if partial.replay_ids is not None:
+                        # The very last input is a normal, previously pending decode.
+                        provider.recomputed_tokens += cost - int(ready)
+                        if ready:
+                            del recovery.paused[jobs[n]]
+                            provider.resumptions += 1
                     if ready:
                         provider._publish(jobs[n:n + 1], steps)
                     else:
