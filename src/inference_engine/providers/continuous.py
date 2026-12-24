@@ -16,10 +16,12 @@ class ContinuousBatchProvider(DynamicBatchProvider):
     queued arrivals cannot indefinitely starve ongoing generations.
     """
 
-    def __init__(self, runner, *, page_size=None, **options):
+    def __init__(self, runner, *, page_size=None, prefix_cache=False, **options):
         super().__init__(runner, **options)
+        if prefix_cache and page_size is None:
+            raise ValueError("prefix caching requires a page size")
         self.pool = None if page_size is None else PagePool(
-            runner.model, self.max_batch_tokens, page_size
+            runner.model, self.max_batch_tokens, page_size, prefix_cache=prefix_cache
         )
         self.repacked_tokens = 0
         self.refilled_rows = 0
