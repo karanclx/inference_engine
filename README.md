@@ -53,6 +53,17 @@ each. When requests finish, the scheduler recycles their pages and keeps
 the remaining requests' KV data in place. Choose a token budget divisible
 by the page size.
 
+### Reuse shared prompts
+
+Set `prefix_cache=True` on `ContinuousBatchProvider` with a `page_size` to
+reuse complete KV pages across requests. This speeds up prefill when prompts
+share a system message or document. Keep each provider within one trust
+boundary because it retains prompt state. [Design and results](NOTES.md#14-prefix-caching).
+
+```sh
+python examples/benchmark_prefix.py --offline
+```
+
 ## Verify and benchmark
 
 ```sh
