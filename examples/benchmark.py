@@ -24,6 +24,7 @@ def arguments():
     parser.add_argument("--no-cache", action="store_true", help="disable PyTorch KV reuse")
     parser.add_argument("--batch-size", type=int, help="enable dynamic batching up to this many rows")
     parser.add_argument("--continuous", action="store_true", help="refill rows during decoding")
+    parser.add_argument("--step-tokens", type=int, help="decode and prefill positions per iteration")
     parser.add_argument("--prefix-cache", action="store_true", help="reuse full prompt pages")
     parser.add_argument("--page-size", type=int, help="enable paged KV with this many tokens per page")
     parser.add_argument("--batch-wait-ms", type=float, default=2.0)
@@ -40,6 +41,8 @@ def arguments():
     parser.add_argument("--total-ms", type=float, default=3000)
     parser.add_argument("--json", action="store_true", help="emit summary and raw samples")
     args = parser.parse_args()
+    if args.step_tokens is not None and (args.step_tokens < 1 or args.page_size is None):
+        parser.error("--step-tokens must be positive and requires --page-size")
     if args.prefix_cache and args.page_size is None:
         parser.error("--prefix-cache requires --page-size")
     if args.page_size is not None:
@@ -112,7 +115,8 @@ async def main(args):
                 provider = provider_class(
                     runner, max_batch_size=args.batch_size, wait_ms=args.batch_wait_ms,
                     max_batch_tokens=args.batch_tokens,
-                    **(dict(page_size=args.page_size, prefix_cache=args.prefix_cache)
+                    **(dict(page_size=args.page_size, prefix_cache=args.prefix_cache,
+                            max_step_tokens=args.step_tokens)
                        if args.continuous else {}),
                 )
         elif args.model:
@@ -144,6 +148,7 @@ async def main(args):
                 provider.batch_sizes.clear()
                 if args.continuous:
                     provider.refilled_rows = 0
+                    provider.peak_step_tokens = provider.partial_prefills = 0
             run = await benchmark(
                 engine, request, concurrency=level, requests=args.requests, warmup=args.warmup
             )
@@ -154,6 +159,11 @@ async def main(args):
                 row["batch_sizes"] = dict(+provider.batch_sizes)
                 if args.continuous:
                     row["refilled_rows"] = provider.refilled_rows
+                    if args.step_tokens:
+                        row["scheduler_including_warmup"] = {
+                            "peak_step_tokens": provider.peak_step_tokens,
+                            "partial_prefills": provider.partial_prefills,
+                        }
                     if not args.json:
                         print(f"  refilled rows: {provider.refilled_rows}")
                 if not args.json:
