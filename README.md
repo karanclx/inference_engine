@@ -53,6 +53,17 @@ each. When requests finish, the scheduler recycles their pages and keeps
 the remaining requests' KV data in place. Choose a token budget divisible
 by the page size.
 
+### Accelerate decode on Apple Silicon
+
+For FP32 SmolLM2 on MPS, try `metal-decode` to keep PyTorch prefill and
+use fused Metal attention for generation. Choose `metal` to fuse both stages.
+The default is `torch`. [M4 results and requirements](NOTES.md#17-fused-metal-attention).
+
+```sh
+python examples/continuous.py --offline --device mps --page-size 16 --batch-tokens 256 --attention metal-decode
+python examples/benchmark_metal.py --offline
+```
+
 ### Keep active streams moving
 
 Add `--step-tokens 64` to the paged example to split long prompts across
