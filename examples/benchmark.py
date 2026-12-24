@@ -24,6 +24,7 @@ def arguments():
     parser.add_argument("--no-cache", action="store_true", help="disable PyTorch KV reuse")
     parser.add_argument("--batch-size", type=int, help="enable dynamic batching up to this many rows")
     parser.add_argument("--continuous", action="store_true", help="refill rows during decoding")
+    parser.add_argument("--attention", choices=("torch", "metal", "metal-decode"), default="torch")
     parser.add_argument("--preempt", action="store_true", help="allow KV preemption and replay")
     parser.add_argument("--step-tokens", type=int, help="decode and prefill positions per iteration")
     parser.add_argument("--prefix-cache", action="store_true", help="reuse full prompt pages")
@@ -42,6 +43,8 @@ def arguments():
     parser.add_argument("--total-ms", type=float, default=3000)
     parser.add_argument("--json", action="store_true", help="emit summary and raw samples")
     args = parser.parse_args()
+    if args.attention != "torch" and (args.device != "mps" or args.page_size is None):
+        parser.error("Metal attention requires --device mps and --page-size")
     if args.preempt and args.step_tokens is None:
         parser.error("--preempt requires --step-tokens")
     if args.step_tokens is not None and (args.step_tokens < 1 or args.page_size is None):
@@ -119,7 +122,8 @@ async def main(args):
                     runner, max_batch_size=args.batch_size, wait_ms=args.batch_wait_ms,
                     max_batch_tokens=args.batch_tokens,
                     **(dict(page_size=args.page_size, prefix_cache=args.prefix_cache,
-                            max_step_tokens=args.step_tokens, preempt=args.preempt)
+                            max_step_tokens=args.step_tokens, preempt=args.preempt,
+                            attention=args.attention)
                        if args.continuous else {}),
                 )
         elif args.model:
