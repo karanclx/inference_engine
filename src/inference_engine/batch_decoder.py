@@ -20,12 +20,14 @@ class BatchInput:
 class BatchDecoder:
     """Run one shared forward per step, keeping sampling and text state per row."""
 
-    def __init__(self, runner: TorchRunner, rows: list[BatchInput], pool=None):
+    def __init__(self, runner: TorchRunner, rows: list[BatchInput], pool=None, *, remember=False):
         self.pool = pool
         self.runner = runner
         self.rows = rows
         self.decoders = [DecodeStream(skip_special_tokens=True) for _ in rows]
         self.counts = [0] * len(rows)
+        self.history = [[] for _ in rows] if remember else None
+        self.replay_ids = None
         self.cache = None
         self.padding = None
         self.inputs = None
@@ -49,13 +51,21 @@ class BatchDecoder:
         capacity = width + max(row.limit for row in self.rows) - 1
         self.cache = StaticKVCache(self.runner.model, capacity, len(self.rows))
 
+    def restore(self, checkpoint):
+        """Resume the text decoder and feed the last prediction exactly once."""
+        self.history = [checkpoint.tokens]
+        self.counts = [len(checkpoint.tokens)]
+        self.decoders = [checkpoint.decoder]
+        self.replay_ids = self.rows[0].ids + checkpoint.tokens
+
     @torch.inference_mode()
     def prompt_step(self, budget):
         """Advance a single paged prompt. Only its last chunk samples a token."""
-        ids = self.rows[0].ids
+        ids = self.replay_ids if self.replay_ids is not None else self.rows[0].ids
         if self.cache is None:
             self.cache = PagedKVCache(self.pool, [len(ids)], chunked=True)
-            if self.pool.prefix is not None:
+            # Replay contains generated tokens, which must stay private.
+            if self.pool.prefix is not None and self.replay_ids is None:
                 self.cache.match([ids])
         start = self.cache.length or self.cache.starts[0]
         end = min(len(ids), start + budget)
@@ -86,6 +96,8 @@ class BatchDecoder:
             if row.temperature:
                 tokens[i] = select_token(logits[i], row.temperature)
             token = tokens[i]
+            if self.history is not None:
+                self.history[i].append(token)
             if token in self.runner.eos:
                 text, reason = "", "stop"
             else:
@@ -109,6 +121,8 @@ class BatchDecoder:
         runner = sources[0][0].runner
         merged = cls(runner, [batch.rows[i] for batch, i in sources])
         merged.decoders = [batch.decoders[i] for batch, i in sources]
+        if sources[0][0].history is not None:
+            merged.history = [batch.history[i] for batch, i in sources]
         merged.counts = [batch.counts[i] for batch, i in sources]
         merged.inputs = torch.cat([batch.inputs[i:i+1] for batch, i in sources])
         if sources[0][0].pool is not None:
