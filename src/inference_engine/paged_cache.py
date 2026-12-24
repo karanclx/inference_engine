@@ -27,15 +27,20 @@ class PagePool:
         self.layers = [weight.new_empty(shape) for _ in model.layers]
         self.reserved_bytes = sum(x.numel() * x.element_size() for x in self.layers)
 
+    @property
+    def available(self):
+        """Immediately writable pages plus unpinned, evictable prefix pages."""
+        return len(self.free) + (len(self.prefix.idle) if self.prefix else 0)
+
     def pages(self, length):
         return (length + self.size - 1) // self.size
 
     def grow(self, tables, ends):
         needs = [self.pages(n) - len(t) for t, n in zip(tables, ends, strict=True)]
-        extra = sum(needs) - len(self.free)
-        if extra > (len(self.prefix.idle) if self.prefix else 0):
+        required = sum(needs)
+        if required > self.available:
             raise ValueError("KV page pool exhausted")
-        for _ in range(extra):
+        for _ in range(required - len(self.free)):
             self.free.append(self.prefix.evict())
         for table, need in zip(tables, needs, strict=True):
             table.extend(self.free.pop() for _ in range(need))
@@ -149,15 +154,20 @@ class PagedKVCache:
         self.lengths = self._pending.copy()
         self._pending = None
 
+    def release_row(self, i):
+        table = self.tables[i]
+        if table is not None:
+            if self.pool.prefix is None:
+                self.pool.free.extend(table)
+            else:
+                self.pool.prefix.release(table, self.pool.free)
+            self.tables[i] = None
+
     def retire(self, keep):
         keep = set(keep)
-        for i, table in enumerate(self.tables):
-            if i not in keep and table is not None:
-                if self.pool.prefix is None:
-                    self.pool.free.extend(table)
-                else:
-                    self.pool.prefix.release(table, self.pool.free)
-                self.tables[i] = None
+        for i in range(len(self.tables)):
+            if i not in keep:
+                self.release_row(i)
 
     def close(self):
         self.retire(())
