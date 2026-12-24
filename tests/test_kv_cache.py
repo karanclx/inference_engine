@@ -1,5 +1,6 @@
 """Static storage, sequence isolation and incremental decoder parity."""
 
+import random
 import unittest
 from importlib.util import find_spec
 from unittest.mock import patch
@@ -227,3 +228,92 @@ class PagedCacheTests(unittest.TestCase):
         for size in (0, -1, True, 3):
             with self.assertRaises(ValueError):
                 PagePool(self.model, 4, size)
+
+
+class PrefixTests(unittest.TestCase):
+    def setUp(self):
+        self.model = decoder()
+        self.pool = PagePool(self.model, 512, 4, prefix_cache=True)
+
+    def prefill(self, rows):
+        cache = PagedKVCache(self.pool, list(map(len, rows)))
+        self.addCleanup(cache.close)
+        suffixes = cache.match(rows)
+        width = max(map(len, suffixes))
+        ids = torch.tensor([[0] * (width - len(s)) + s for s in suffixes])
+        result = self.model(ids, use_cache=True, past_key_values=cache)
+        for i, (row, suffix) in enumerate(zip(rows, suffixes, strict=True)):
+            expected = self.model(torch.tensor([row])).logits
+            torch.testing.assert_close(result.logits[i, -len(suffix):], expected[0, -len(suffix):],
+                                       atol=1e-5, rtol=1e-4)
+        return cache
+
+    def test_mixed_lengths_and_context_sensitive_match(self):
+        base = [1, 2, 3, 4] + [5, 6, 7, 8] * 33
+        self.prefill([base]).close()
+        rows = [base + [3], [9] + base[1:] + [3], base[:4] + [2, 3], [1]]
+        batch = self.prefill(rows)
+        self.assertEqual(batch.starts, [136, 0, 4, 0])
+        self.assertEqual(self.pool.prefix.reused_tokens, 140)
+        output = self.model(torch.tensor([[7]] * 4), use_cache=True, past_key_values=batch)
+        for i, row in enumerate(rows):
+            expected = self.model(torch.tensor([row + [7]])).logits
+            torch.testing.assert_close(output.logits[i, -1], expected[0, -1],
+                                       atol=1e-5, rtol=1e-4)
+
+    def test_aligned_hit_and_private_writable_tails(self):
+        base = list(range(8))
+        first = self.prefill([base, base])
+        self.assertEqual(first.tables[0], first.tables[1])
+        self.assertEqual(self.pool.prefix.hits, 0)
+        other = self.prefill([base, base + [9], base + [10]])
+        self.assertEqual(other.starts, [4, 8, 8])
+        self.assertEqual(other.tables[0], first.tables[0])
+        self.assertNotEqual(other.tables[1][-1], other.tables[2][-1])
+        first.close()
+        self.assertEqual(self.pool.prefix.refs[other.tables[0][0]], 3)
+        other.close()
+        self.assertEqual(len(self.pool.prefix.idle), 2)
+
+    def test_pressure_protects_live_paths_and_reuses_ids(self):
+        self.pool = PagePool(self.model, 12, 4, prefix_cache=True)
+        base = list(range(8))
+        self.prefill([base]).close()
+        live = self.prefill([base[:4] + [9]])
+        self.prefill([[11] * 4]).close()
+        self.assertEqual(self.pool.prefix.evictions, 1)
+        live.close()
+        self.assertEqual(self.prefill([base + [6]]).starts, [4])
+        self.assertEqual(self.pool.prefix.evictions, 2)
+
+    def test_failed_prefill_never_publishes(self):
+        base = list(range(8))
+        self.prefill([base[:4]]).close()
+        cache = PagedKVCache(self.pool, [8])
+        ids = torch.tensor(cache.match([base]))
+        with patch.object(self.model.norm, "forward", side_effect=RuntimeError("fail")):
+            with self.assertRaises(RuntimeError):
+                self.model(ids, use_cache=True, past_key_values=cache)
+        cache.close()
+        self.assertEqual(len(self.pool.prefix.idle), 1)
+        self.assertEqual(self.prefill([base + [1]]).starts, [4])
+
+    def test_branching_eviction_stress(self):
+        rng = random.Random(803)
+        self.pool = PagePool(self.model, 32, 4, prefix_cache=True)
+        index = self.pool.prefix
+        live = []
+        for _ in range(80):
+            if len(live) == 2 or (live and rng.random() < 0.3):
+                live.pop(rng.randrange(len(live))).close()
+            row = [1, 2, 3, 4] + [rng.randrange(5, 8)] * 4 + [rng.randrange(9, 15)] * 4
+            live.append(self.prefill([row[:rng.randrange(5, 13)]]))
+            for page, (parent, tokens) in index.keys.items():
+                self.assertEqual(index.edges[parent, tokens], page)
+                if parent is not None:
+                    self.assertIn(parent, index.keys)
+                    self.assertGreaterEqual(index.refs[parent], index.refs[page])
+        for batch in live:
+            batch.close()
+        self.assertGreater(index.evictions, 0)
+        self.assertEqual(sorted(self.pool.free + list(index.idle)), list(range(self.pool.count)))
