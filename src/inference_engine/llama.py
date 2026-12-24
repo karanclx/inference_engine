@@ -63,7 +63,7 @@ KV = tuple[torch.Tensor, torch.Tensor]
 @dataclass
 class DecoderOutput:
     logits: torch.Tensor
-    past_key_values: tuple[KV, ...] | StaticKVCache | None
+    past_key_values: tuple[KV, ...] | StaticKVCache | PagedKVCache | None
 
 
 class LlamaDecoder(nn.Module):
@@ -102,6 +102,9 @@ class LlamaDecoder(nn.Module):
             shape = (batch, self.config.num_key_value_heads, offset, self.config.head_dim)
             if any(k.shape != shape or v.shape != shape for k, v in past):
                 raise ValueError("inconsistent KV dimensions")
+        if isinstance(storage, PagedKVCache) and not offset:
+            # Right-align the suffix queries with the entire key history.
+            offset = max(storage.prompts) - length
         end = offset + length
         if end > self.config.max_position_embeddings:
             raise ValueError("context window exceeded")
@@ -110,11 +113,11 @@ class LlamaDecoder(nn.Module):
         if isinstance(storage, PagedKVCache):
             if left_padding is not None:
                 raise ValueError("paged cache derives padding from prompt lengths")
-            if offset:
+            if storage.length:
                 positions = torch.tensor(storage.lengths, device=input_ids.device)[:, None, None]
-            elif min(storage.prompts) != length:
+            elif min(storage.prompts) != end:
                 left_padding = torch.tensor(
-                    [length - n for n in storage.prompts], device=input_ids.device
+                    [end - n for n in storage.prompts], device=input_ids.device
                 )
         if left_padding is not None:
             if left_padding.shape != (batch,):
