@@ -75,6 +75,17 @@ boundary because it retains prompt state. [Design and results](NOTES.md#14-prefi
 python examples/benchmark_prefix.py --offline
 ```
 
+### Handle KV memory pressure
+
+Set `preempt=True` with `page_size` and `max_step_tokens` to admit requests
+based on prompt size. If KV fills up, the scheduler can pause a stream and
+rebuild its history later. This can shorten the initial wait but cause a
+visible pause mid-response. [Policy and benchmarks](NOTES.md#16-request-preemption-and-recomputation).
+
+```sh
+python examples/benchmark_preemption.py --offline
+```
+
 ## Verify and benchmark
 
 ```sh
