@@ -50,6 +50,24 @@ class BatchDecoder:
         self.cache = StaticKVCache(self.runner.model, capacity, len(self.rows))
 
     @torch.inference_mode()
+    def prompt_step(self, budget):
+        """Advance a single paged prompt. Only its last chunk samples a token."""
+        ids = self.rows[0].ids
+        if self.cache is None:
+            self.cache = PagedKVCache(self.pool, [len(ids)], chunked=True)
+            if self.pool.prefix is not None:
+                self.cache.match([ids])
+        start = self.cache.length or self.cache.starts[0]
+        end = min(len(ids), start + budget)
+        self.inputs = torch.tensor([ids[start:end]], device=self.runner.device)
+        if end == len(ids):
+            return end - start, self.step([True])
+        self.runner.model(
+            self.inputs, use_cache=True, past_key_values=self.cache, logits_to_keep=1
+        )
+        return end - start, None
+
+    @torch.inference_mode()
     def step(self, active: list[bool]) -> list[TokenStep | None]:
         if self.cache is None:
             self._prefill()
