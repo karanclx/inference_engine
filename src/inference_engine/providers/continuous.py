@@ -19,9 +19,11 @@ class ContinuousBatchProvider(DynamicBatchProvider):
 
     def __init__(
         self, runner, *, page_size=None, prefix_cache=False, max_step_tokens=None,
-        preempt=False, **options
+        preempt=False, attention="torch", **options
     ):
         super().__init__(runner, **options)
+        if attention != "torch" and page_size is None:
+            raise ValueError("Metal attention requires paging")
         if prefix_cache and page_size is None:
             raise ValueError("prefix caching requires a page size")
         if max_step_tokens is not None:
@@ -38,7 +40,8 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         self.peak_step_tokens = 0
         self.partial_prefills = 0
         self.pool = None if page_size is None else PagePool(
-            runner.model, self.max_batch_tokens, page_size, prefix_cache=prefix_cache
+            runner.model, self.max_batch_tokens, page_size,
+            prefix_cache=prefix_cache, attention=attention,
         )
         self.repacked_tokens = 0
         self.refilled_rows = 0
