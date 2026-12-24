@@ -326,3 +326,49 @@ class PagedContinuousTests(ContinuousTests):
         self.assertEqual(provider.refilled_rows, 1)
         self.assertEqual(provider.pool.peak_pages, 3)
         self.assertEqual(sorted(provider.pool.free), [0, 1, 2])
+
+
+class PrefixBatchTests(ContinuousTests):
+    """Also run the cancellation, refill and failure tests with page sharing."""
+
+    def setUp(self):
+        super().setUp()
+        self.provider = ContinuousBatchProvider(
+            self.runner, max_batch_size=2, wait_ms=25, page_size=2,
+            max_batch_tokens=64, prefix_cache=True,
+        )
+        self.engine = InferenceEngine(self.registry, {"local": self.provider})
+
+    async def asyncTearDown(self):
+        if self.provider._worker is not None:
+            await self.provider._worker
+        pool = self.provider.pool
+        self.assertFalse(any(pool.prefix.refs.values()))
+        self.assertEqual(sorted(pool.free + list(pool.prefix.idle)), list(range(pool.count)))
+
+    async def test_shared_prefix_during_live_refill(self):
+        prompt = "a b c a b"
+        first = InferenceRequest("chat", prompt, max_tokens=28)
+        late = InferenceRequest("chat", "a b c a c", max_tokens=5)
+        async with self.engine.stream(first) as stream:
+            await anext(stream)
+            response = await self.engine.infer(late)
+            async for _ in stream:
+                pass
+        self.assertEqual(self.provider.refilled_rows, 1)
+        self.assertEqual(self.provider.pool.prefix.reused_tokens, 4)
+        self.assertEqual(response.usage["prompt_tokens"], 5)
+        expected = list(self.runner.tokens(late.prompt, late.max_tokens))
+        self.assertEqual(response.output, "".join(s.text for s in expected))
+
+    async def test_repeated_prompt_only_projects_suffix(self):
+        widths = []
+        handle = self.runner.model.embed_tokens.register_forward_pre_hook(
+            lambda module, args: widths.append(args[0].size(1))
+        )
+        self.addCleanup(handle.remove)
+        for _ in range(2):
+            await self.engine.infer(InferenceRequest("chat", "a b c a b", max_tokens=1))
+        self.assertEqual(widths, [5, 1])
+        with self.assertRaisesRegex(ValueError, "page size"):
+            ContinuousBatchProvider(self.runner, prefix_cache=True)
