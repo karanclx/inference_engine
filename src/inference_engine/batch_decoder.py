@@ -31,16 +31,20 @@ class BatchDecoder:
         self.inputs = None
 
     def _prefill(self):
-        width = max(len(row.ids) for row in self.rows)
-        pads = [width - len(row.ids) for row in self.rows]
+        prompts = [row.ids for row in self.rows]
+        if self.pool is not None:
+            self.cache = PagedKVCache(self.pool, list(map(len, prompts)))
+            if self.pool.prefix is not None:
+                prompts = self.cache.match(prompts)
+        width = max(map(len, prompts))
+        pads = [width - len(ids) for ids in prompts]
         if self.pool is None and any(pads):
             self.padding = torch.tensor(pads, device=self.runner.device)
         self.inputs = torch.tensor(
-            [[0] * n + row.ids for n, row in zip(pads, self.rows, strict=True)],
+            [[0] * n + ids for n, ids in zip(pads, prompts, strict=True)],
             device=self.runner.device, dtype=torch.long,
         )
         if self.pool is not None:
-            self.cache = PagedKVCache(self.pool, [len(row.ids) for row in self.rows])
             return
         capacity = width + max(row.limit for row in self.rows) - 1
         self.cache = StaticKVCache(self.runner.model, capacity, len(self.rows))
