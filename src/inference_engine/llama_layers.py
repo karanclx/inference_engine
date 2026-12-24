@@ -59,7 +59,8 @@ class GroupedAttention(nn.Module):
             if past.tiles:
                 context = paged_attention(q, past.storage, past.tiles)
                 return self.o_proj(context.reshape(batch, 1, -1)), None
-            # Prefill already has all prompt keys and values in dense tensors.
+            if past.context_slots is not None:
+                k, v = past.context()
         elif isinstance(past, LayerBuffer):
             k, v = past.append(offset, k, v)
         elif past is not None:
