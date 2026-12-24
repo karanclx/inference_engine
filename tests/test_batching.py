@@ -372,3 +372,105 @@ class PrefixBatchTests(ContinuousTests):
         self.assertEqual(widths, [5, 1])
         with self.assertRaisesRegex(ValueError, "page size"):
             ContinuousBatchProvider(self.runner, prefix_cache=True)
+
+
+class ChunkedTests(ContinuousTests):
+    def setUp(self):
+        super().setUp()
+        self.provider = ContinuousBatchProvider(
+            self.runner, max_batch_size=2, wait_ms=10, page_size=4,
+            max_batch_tokens=128, max_step_tokens=5, prefix_cache=True,
+        )
+        self.engine = InferenceEngine(self.registry, {"local": self.provider})
+
+    async def asyncTearDown(self):
+        if self.provider._worker:
+            await self.provider._worker
+        pool = self.provider.pool
+        self.assertFalse(any(pool.prefix.refs.values()))
+        self.assertEqual(sorted(pool.free + list(pool.prefix.idle)), list(range(pool.count)))
+        self.assertLessEqual(self.provider.peak_step_tokens, 5)
+
+    async def test_decode_precedes_each_partial_prefill(self):
+        widths = []
+        hook = self.runner.model.embed_tokens.register_forward_pre_hook(
+            lambda module, args: widths.append(tuple(args[0].shape))
+        )
+        self.addCleanup(hook.remove)
+        long = InferenceRequest("chat", "a b c " * 6, max_tokens=3)
+        async with self.engine.stream(InferenceRequest("chat", "a", max_tokens=30)) as events:
+            await anext(events)
+            response = await self.engine.infer(long)
+            async for _ in events:
+                pass
+        self.assertEqual(self.provider.partial_prefills, 4)
+        start = widths.index((1, 4))
+        self.assertEqual(widths[start - 1:start + 9], [(1, 1), (1, 4)] * 4 + [(1, 1), (1, 2)])
+        self.assertEqual(response.usage, {"prompt_tokens": 18, "completion_tokens": 3})
+        expected = list(self.runner.tokens(long.prompt, long.max_tokens))
+        self.assertEqual(response.output, "".join(t.text for t in expected))
+
+    async def test_prefix_hit_charges_only_suffix_for_chunk(self):
+        for _ in range(2):
+            response = await self.engine.infer(
+                InferenceRequest("chat", "a b c " * 5, max_tokens=1)
+            )
+            self.assertEqual(response.usage["prompt_tokens"], 15)
+        self.assertEqual(self.provider.partial_prefills, 2)
+        self.assertEqual(self.provider.pool.prefix.reused_tokens, 12)
+
+    async def test_cancel_during_partial_prefill(self):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        original = BatchDecoder.prompt_step
+
+        def notify(batch, budget):
+            result = original(batch, budget)
+            loop.call_soon_threadsafe(started.set)
+            return result
+
+        with patch.object(BatchDecoder, "prompt_step", notify):
+            task = asyncio.create_task(self.engine.infer(
+                InferenceRequest("chat", "a b c " * 25, max_tokens=5)
+            ))
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await self.provider._worker
+        self.assertFalse(self.provider.pool.prefix.edges)
+        self.assertEqual(len(self.provider.pool.free), self.provider.pool.count)
+
+    async def test_failure_mid_prompt_and_recovery(self):
+        calls = 0
+
+        def fail_second(module, args):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("failed chunk")
+
+        hook = self.runner.model.norm.register_forward_pre_hook(fail_second)
+        try:
+            with self.assertRaises(ProviderError):
+                await self.engine.infer(InferenceRequest("chat", "a b c " * 6, max_tokens=1))
+        finally:
+            hook.remove()
+        self.assertFalse(self.provider.pool.prefix.edges)
+        result = await self.engine.infer(InferenceRequest("chat", "a", max_tokens=1))
+        self.assertEqual(result.usage["completion_tokens"], 1)
+
+    async def test_one_token_budget_and_config(self):
+        for value in [0, -1, True, 1.5]:
+            with self.assertRaises(ValueError):
+                ContinuousBatchProvider(self.runner, page_size=4, max_step_tokens=value)
+        with self.assertRaises(ValueError):
+            ContinuousBatchProvider(self.runner, max_step_tokens=4)
+        provider = ContinuousBatchProvider(self.runner, page_size=4, max_step_tokens=1, wait_ms=0)
+        engine = InferenceEngine(self.registry, {"local": provider})
+        results = await asyncio.gather(*(engine.infer(
+            InferenceRequest("chat", "a b c", max_tokens=3)
+        ) for _ in range(2)))
+        self.assertEqual(provider.peak_step_tokens, 1)
+        self.assertEqual(provider.partial_prefills, 4)
+        self.assertEqual(results[0].output, results[1].output)
