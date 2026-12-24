@@ -17,7 +17,7 @@ async def main(args):
     registry = ModelRegistry([ModelSpec("chat", "local", args.model, 48)])
     provider = ContinuousBatchProvider(
         runner, max_batch_size=2, wait_ms=10, page_size=args.page_size,
-        max_batch_tokens=args.batch_tokens,
+        max_batch_tokens=args.batch_tokens, max_step_tokens=args.step_tokens,
     )
     engine = InferenceEngine(registry, {"local": provider}, max_concurrency=4)
     requests = [
@@ -64,4 +64,8 @@ if __name__ == "__main__":
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--page-size", type=int)
     parser.add_argument("--batch-tokens", type=int)
-    asyncio.run(main(parser.parse_args()))
+    parser.add_argument("--step-tokens", type=int, help="requires --page-size")
+    args = parser.parse_args()
+    if args.step_tokens is not None and (args.step_tokens < 1 or args.page_size is None):
+        parser.error("--step-tokens must be positive and requires --page-size")
+    asyncio.run(main(args))
