@@ -1072,3 +1072,109 @@ response. The gap column measures the largest interval between consecutive
 nonempty text events in either stream and excludes waiting for first text.
 These small synthetic trials illustrate the tradeoff. Measure real prompt
 lengths and streaming latency targets before enabling optimistic admission.
+
+## 17. Fused Metal attention
+
+### Why fuse attention?
+
+In section 13, paged decode gathered each tile into a temporary tensor,
+masked unused slots, computed attention scores and then combined softmax
+statistics. Each of those PyTorch operations can add GPU dispatches and
+memory traffic. A longer history requires more tiles at every layer and
+every decode step.
+
+The [Metal kernels](src/inference_engine/attention.metal) follow physical
+page IDs and fuse the query-key dot product, scaling, causal bounds, online
+softmax and value accumulation in one dispatch per layer. They write the
+result directly in the flattened head layout consumed by the output projection.
+Projections, rotary embeddings, cache writes and the rest of the decoder
+still run through PyTorch.
+
+Design references include [vLLM Metal's paged shaders](https://github.com/vllm-project/vllm-metal/blob/main/vllm_metal/metal/README.md)
+and [SGLang's attention backend](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/attention/triton_backend.py)
+for split KV work and separate extend and decode paths. The implementation
+here uses [PyTorch's Metal compiler](https://docs.pytorch.org/docs/main/generated/torch.mps.compile_shader.html).
+It has no MLX, Triton or vLLM runtime dependency.
+
+### From page tables to GPU threads
+
+[PagePool](src/inference_engine/paged_cache.py) selects the backend.
+[MetalPlan](src/inference_engine/metal_attention.py) checks the page indices,
+uploads a compact integer table once per model forward and shares it across
+layers. Each row records the logical end, number of valid queries and physical
+page IDs. [GroupedAttention](src/inference_engine/llama_layers.py) first
+writes the new KV pairs, then launches the kernel. Query heads map to KV
+heads by integer division, avoiding repeated KV data.
+
+- **Prefill.** One 32-lane SIMD group processes a query head at one position.
+  Eight teams of four lanes process eight key positions in parallel. Each
+  team reduces a 64-channel dot product using lane shuffles. The causal
+  bound is the row end minus the number of later queries. This also handles
+  prefix hits and chunked prompts. Left-padding queries write zero.
+- **Decode.** One 256-thread group handles a row and query head. Eight SIMD
+  groups scan interleaved key positions. Each lane reads two adjacent FP32
+  channels. Partial statistics live in threadgroup memory. After a barrier,
+  the first SIMD group combines the nonempty partitions, including when
+  there are fewer than eight keys.
+- **Normalization.** Each partition tracks a maximum m, exponential sum Z
+  and weighted value sum N, as in section 13. For global maximum M, multiply
+  each partition's N and Z by exp(m − M), sum across partitions and divide
+  the two sums. This keeps the full attention matrix out of device memory.
+
+### Selecting a backend
+
+Use a scratch preallocated runner on Apple Silicon with MPS, FP32 weights,
+64 channels per head and a PyTorch build exposing `torch.mps.compile_shader`.
+The runtime checks for 32-lane SIMD groups and adequate threadgroup size.
+Explicit unsupported configurations raise an error. CPU and CUDA users
+can keep the default PyTorch backend.
+
+```python
+from inference_engine.providers.continuous import ContinuousBatchProvider
+
+provider = ContinuousBatchProvider(
+    runner, max_batch_size=4, page_size=16, max_batch_tokens=4096,
+    attention="metal-decode",
+)
+```
+
+| Setting | Prefill | Decode |
+| --- | --- | --- |
+| `torch` (default) | PyTorch | PyTorch |
+| `metal-decode` | PyTorch | Metal |
+| `metal` | Metal | Metal |
+
+The same choices work with `--attention` in the continuous demo and the
+serving sweep. The packaged shader compiles on first use and the process
+caches the library.
+
+### Measurements
+
+```sh
+python examples/benchmark_metal.py --offline
+```
+
+[Raw M4 results](benchmarks/metal_smollm2_m4.json) use SmolLM2-135M FP32,
+PyTorch 2.16.0 and 16-token pages. The [benchmark](examples/benchmark_metal.py)
+times the full model on four equal-length rows. It synchronizes MPS at
+each phase boundary, excludes compilation and warmup, rotates mode order,
+and reports the median of six trials per configuration with 24 greedy
+decode steps per trial. Tokens/s is aggregate throughput across the four rows.
+
+| Prompt tokens per row | PyTorch prefill ms | Metal prefill ms | PyTorch decode tokens/s | Metal decode only | Both stages Metal |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 13.3 | 13.0 | 415.6 | 493.5 | 493.3 |
+| 128 | 62.1 | 62.1 | 306.1 | 473.5 | 473.5 |
+| 512 | 282.7 | 315.5 | 177.5 | 419.1 | 418.4 |
+
+All greedy IDs matched across all modes. Maximum absolute logit difference
+was 0.0000363 or less. The [GPU tests](tests/test_metal.py) additionally
+compare against independent CPU attention with fragmented pages and NaN
+tails, and check chunked prompts, cached prefixes and invalid layouts.
+
+A separate interleaved streaming run with 12 requests and four slots went
+from 307.3 to 365.0 output tokens/s with full Metal, an 18.8% improvement.
+All streamed texts matched. The longer model-only test showed a different
+tradeoff. At 512 tokens, fused prefill took 11.6% longer while decode-only
+Metal delivered 2.36 times the baseline decode throughput. Start with
+`metal-decode` on this hardware and measure your own prompt distribution.
