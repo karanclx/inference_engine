@@ -1,19 +1,21 @@
-"""Fixed physical KV pool with exclusive, movable per-request page tables."""
+"""Fixed physical KV pool with movable per-request page tables."""
 
 from dataclasses import dataclass
 
 import torch
 
 from inference_engine.paged_attention import read_tiles
+from inference_engine.prefix_cache import PrefixCache
 
 
 class PagePool:
     """One worker owns this pool. Each page ID names the same slots in every layer."""
 
-    def __init__(self, model, capacity, page_size):
+    def __init__(self, model, capacity, page_size, *, prefix_cache=False):
         if (type(page_size) is not int or page_size < 1 or type(capacity) is not int
                 or capacity < page_size or capacity % page_size):
             raise ValueError("KV budget must be a positive multiple of a positive page size")
+        self.prefix = PrefixCache(page_size) if prefix_cache else None
         self.model = model
         self.size = page_size
         self.count = capacity // page_size
@@ -30,8 +32,11 @@ class PagePool:
 
     def grow(self, tables, ends):
         needs = [self.pages(n) - len(t) for t, n in zip(tables, ends, strict=True)]
-        if sum(needs) > len(self.free):
+        extra = sum(needs) - len(self.free)
+        if extra > (len(self.prefix.idle) if self.prefix else 0):
             raise ValueError("KV page pool exhausted")
+        for _ in range(extra):
+            self.free.append(self.prefix.evict())
         for table, need in zip(tables, needs, strict=True):
             table.extend(self.free.pop() for _ in range(need))
         self.peak_pages = max(self.peak_pages, self.count - len(self.free))
@@ -43,6 +48,14 @@ class PagedLayer:
     slots: torch.Tensor
     gather: torch.Tensor | None
     tiles: tuple
+    context_slots: torch.Tensor | None
+
+    def context(self):
+        # Right-align real KV histories. Masked placeholders repeat a valid
+        # slot from the same row, never an uninitialized or unrelated page.
+        batch, width = self.context_slots.shape
+        pairs = self.storage.flatten(0, 1).index_select(0, self.context_slots.flatten())
+        return pairs.view(batch, width, *pairs.shape[1:]).transpose(1, 3).unbind(2)
 
     def write(self, key, value):
         pairs = torch.stack((key.transpose(1, 2), value.transpose(1, 2)), dim=2).flatten(0, 1)
@@ -62,6 +75,18 @@ class PagedKVCache:
         self.tables = [[] for _ in prompts]
         self.lengths = [0] * len(prompts)
         self._pending = None
+        self._ids = None
+        self.starts = [0] * len(prompts)
+
+    def match(self, rows):
+        if (self.pool.prefix is None or self._ids is not None or self.length
+                or any(t != [] for t in self.tables) or list(map(len, rows)) != self.prompts):
+            raise ValueError("expected a fresh prefix-enabled prompt batch")
+        self._ids = rows
+        for i, ids in enumerate(rows):
+            self.tables[i] = self.pool.prefix.acquire(ids)
+            self.starts[i] = len(self.tables[i]) * self.pool.size
+        return [ids[start:] for ids, start in zip(rows, self.starts, strict=True)]
 
     @property
     def length(self):
@@ -76,9 +101,11 @@ class PagedKVCache:
         if weight.device != layer.device or weight.dtype != layer.dtype:
             raise ValueError("KV pool device or dtype changed")
         decode = self.length > 0
-        if width != (1 if decode else max(self.prompts)):
-            raise ValueError("expected full prefill or one decode token per row")
+        starts = self.lengths if decode else self.starts
         ends = [n + 1 for n in self.lengths] if decode else self.prompts
+        sizes = [end - start for end, start in zip(ends, starts, strict=True)]
+        if width != max(sizes):
+            raise ValueError("expected full prefill or one decode token per row")
         if max(ends) > model.config.max_position_embeddings:
             raise ValueError("context window exceeded")
         self.pool.grow(self.tables, ends)
@@ -86,21 +113,32 @@ class PagedKVCache:
         size = self.pool.size
         slots = []
         gather = None
-        for table, start, end in zip(self.tables, self.lengths, ends, strict=True):
+        for table, start, end in zip(self.tables, starts, ends, strict=True):
             slots.extend(table[i // size] * size + i % size for i in range(start, end))
         if len(slots) != batch * width:
-            gather = torch.tensor([i * width + j for i, n in enumerate(ends)
+            gather = torch.tensor([i * width + j for i, n in enumerate(sizes)
                                    for j in range(width - n, width)], device=device)
         slots = torch.tensor(slots, device=device)
         tiles = tuple(read_tiles(self.tables, ends, size, device)) if decode else ()
+        context = None
+        if not decode and any(starts):
+            indices = []
+            for table, end in zip(self.tables, ends, strict=True):
+                row = [table[i // size] * size + i % size for i in range(end)]
+                indices.append([row[0]] * (max(ends) - end) + row)
+            context = torch.tensor(indices, device=device)
         self._pending = ends
-        return [PagedLayer(x, slots, gather, tiles) for x in self.pool.layers]
+        return [PagedLayer(x, slots, gather, tiles, context) for x in self.pool.layers]
 
     def commit(self, end):
         # Publish only after every layer and the output projection succeeded.
         if (self._pending is None or max(self._pending) != end
                 or any(t is None for t in self.tables)):
             raise ValueError("invalid paged KV commit")
+        if self._ids is not None:
+            for ids, table, start in zip(self._ids, self.tables, self.starts, strict=True):
+                self.pool.prefix.publish(ids, table, start // self.pool.size, self.pool.free)
+            self._ids = None
         self.lengths = self._pending.copy()
         self._pending = None
 
@@ -108,7 +146,10 @@ class PagedKVCache:
         keep = set(keep)
         for i, table in enumerate(self.tables):
             if i not in keep and table is not None:
-                self.pool.free.extend(table)
+                if self.pool.prefix is None:
+                    self.pool.free.extend(table)
+                else:
+                    self.pool.prefix.release(table, self.pool.free)
                 self.tables[i] = None
 
     def close(self):
