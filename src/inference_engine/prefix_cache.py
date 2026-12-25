@@ -23,17 +23,24 @@ class PrefixCache:
         self.idle.pop(page, None)
         self.refs[page] += 1
 
-    def acquire(self, ids):
+    def _matches(self, ids):
         """Leave at least one token to compute the next-token logits."""
-        pages = []
         parent = None
         for end in range(self.size, len(ids), self.size):
             page = self.edges.get((parent, tuple(ids[end - self.size:end])))
             if page is None:
                 break
-            self._pin(page)
-            pages.append(page)
+            yield page
             parent = page
+
+    def match_tokens(self, ids):
+        """Probe without pinning, touching eviction order or counting a lookup."""
+        return sum(self.size for _ in self._matches(ids))
+
+    def acquire(self, ids):
+        pages = list(self._matches(ids))
+        for page in pages:
+            self._pin(page)
         self.requests += 1
         self.hits += bool(pages)
         self.reused_tokens += len(pages) * self.size
