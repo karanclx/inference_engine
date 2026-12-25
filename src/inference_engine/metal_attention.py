@@ -1,4 +1,4 @@
-"""Runtime-compiled Apple GPU attention for the FP32 paged Llama decoder."""
+"""Runtime-compiled Apple GPU attention for the paged Llama decoder."""
 
 from functools import lru_cache
 from importlib.resources import files
@@ -7,12 +7,16 @@ import platform
 import torch
 
 
-@lru_cache(maxsize=1)
-def shaders():
+@lru_cache(maxsize=2)
+def shaders(dtype=torch.float32):
     if (platform.machine() != "arm64" or not torch.backends.mps.is_available()
             or not hasattr(torch.mps, "compile_shader")):
         raise RuntimeError("Metal attention requires Apple Silicon and torch.mps.compile_shader")
     source = files("inference_engine").joinpath("attention.metal").read_text(encoding="utf-8")
+    if dtype not in (torch.float16, torch.float32):
+        raise ValueError("Metal attention requires FP16 or FP32")
+    if dtype == torch.float16:
+        source = "#define HALF_STORAGE 1\n" + source
     lib = torch.mps.compile_shader(source)
     for kernel, size in ((lib.causal_prefill, 32), (lib.paged_decode, 256)):
         if kernel.thread_execution_width != 32 or kernel.max_threads_per_threadgroup < size:
@@ -40,13 +44,15 @@ class MetalPlan:
         self.meta = torch.tensor(data, device=self.device, dtype=torch.int32)
         self.shape = (len(tables), heads, width, dim)
         self.storage_shape = (pages, size, 2, kv_heads, dim)
-        self.kernel = shaders().paged_decode if decode else shaders().causal_prefill
+        self.dtype = pool.layers[0].dtype
+        library = shaders(self.dtype)
+        self.kernel = library.paged_decode if decode else library.causal_prefill
         self.group = 256 if decode else 32
 
     def __call__(self, q, storage):
         if (q.shape != self.shape or storage.shape != self.storage_shape
                 or q.device != self.device or storage.device != self.device
-                or q.dtype != torch.float32 or storage.dtype != torch.float32
+                or q.dtype != self.dtype or storage.dtype != self.dtype
                 or not storage.is_contiguous() or storage.storage_offset()):
             raise ValueError("incompatible Metal attention buffers")
         batch, heads, width, dim = self.shape
