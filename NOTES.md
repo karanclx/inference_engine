@@ -1112,7 +1112,7 @@ heads by integer division, avoiding repeated KV data.
   bound is the row end minus the number of later queries. This also handles
   prefix hits and chunked prompts. Left-padding queries write zero.
 - **Decode.** One 256-thread group handles a row and query head. Eight SIMD
-  groups scan interleaved key positions. Each lane reads two adjacent FP32
+  groups scan interleaved key positions. Each lane reads two adjacent
   channels. Partial statistics live in threadgroup memory. After a barrier,
   the first SIMD group combines the nonempty partitions, including when
   there are fewer than eight keys.
@@ -1123,7 +1123,7 @@ heads by integer division, avoiding repeated KV data.
 
 ### Selecting a backend
 
-Use a scratch preallocated runner on Apple Silicon with MPS, FP32 weights,
+Use a scratch preallocated runner on Apple Silicon with MPS, FP32 or FP16 storage,
 64 channels per head and a PyTorch build exposing `torch.mps.compile_shader`.
 The runtime checks for 32-lane SIMD groups and adequate threadgroup size.
 Explicit unsupported configurations raise an error. CPU and CUDA users
@@ -1178,3 +1178,126 @@ All streamed texts matched. The longer model-only test showed a different
 tradeoff. At 512 tokens, fused prefill took 11.6% longer while decode-only
 Metal delivered 2.36 times the baseline decode throughput. Start with
 `metal-decode` on this hardware and measure your own prompt distribution.
+
+## 18. FP16 execution and INT8 weights
+
+### What gets smaller?
+
+A decode step reads all transformer projection weights for a small number
+of tokens. Smaller weights can reduce memory traffic. KV memory also grows
+with the number and length of active requests. Reducing its element size
+lets the same memory budget hold twice as many positions. The scheduler's
+budget is expressed in tokens, so increase it explicitly to use that space.
+
+The [loader](src/inference_engine/llama_weights.py) validates the original
+floating-point safetensors file, including tied embeddings and parameter
+shapes, then converts it on CPU before transfer to the target device.
+The checkpoint on disk stays unchanged. INT8 conversion runs once per load.
+This path accepts the same dense Llama checkpoint as FP32. It does not
+import prequantized AWQ, GPTQ or GGUF files.
+
+| Mode | Transformer projection weights | Embeddings, head and norms | Activations and KV |
+| --- | --- | --- | --- |
+| `fp32` (default) | FP32 | FP32 | FP32 |
+| `fp16` | FP16 | FP16 | FP16 |
+| `int8` (W8A16) | Signed INT8 plus FP16 scales | FP16 | FP16 |
+
+The design separates weight storage from activation precision, following
+[vLLM's quantization configuration](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py)
+and [SGLang's linear layer dispatch](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/linear.py).
+The implementation is local to the scratch decoder and adds no dependencies.
+
+### Trace a quantized projection
+
+For a weight matrix W with shape [output, input], each output channel gets
+one scale. [Int8Linear](src/inference_engine/quantization.py) computes the
+following for row i.
+
+1. Set sᵢ to max(abs(Wᵢ)) / 127, rounded to FP16. Clamp tiny scales to the
+   smallest positive FP16 subnormal. Use scale 1 for all-zero rows.
+2. Store Qᵢ = clamp(round(Wᵢ / sᵢ), −127, 127) as signed bytes. Each row has
+   its own range so one large channel cannot reduce every row's resolution.
+3. Compute yᵢ ≈ sᵢ × dot(x, Qᵢ). Aligned CPU and MPS projections use
+   PyTorch's internal `_weight_int8pack_mm` when available. The portable
+   fallback expands one projection temporarily for a floating-point linear
+   operation. This fallback can cost extra time and temporary memory.
+
+Only the four attention and three MLP projections per layer are quantized.
+The 30-layer SmolLM2 model therefore has 210 quantized projections. Keeping
+the tied embedding and vocabulary projection in FP16 explains why total
+model storage exceeds one byte per parameter.
+
+[RMSNorm and attention](src/inference_engine/llama_layers.py) compute
+squared means, attention scores and softmax in FP32. RoPE frequencies and
+angle computation stay FP32 before the tables are cast to activation dtype.
+The [Metal kernels](src/inference_engine/attention.metal) read half-width
+pairs and accumulate in float. The final projection runs in the selected
+floating-point dtype and returns logits cast to FP32 for sampling. A cast
+cannot restore precision already lost in the projection.
+
+### Run and reproduce
+
+```python
+from inference_engine.torch_runner import TorchRunner
+
+runner = TorchRunner.load(
+    "HuggingFaceTB/SmolLM2-135M", scratch=True, preallocate=True,
+    precision="int8", device="mps", local_files_only=True,
+)
+```
+
+```sh
+python examples/continuous.py --offline --device mps --precision int8 --attention metal-decode --page-size 16 --batch-tokens 256
+python examples/benchmark_precision.py --offline --device mps --attention metal-decode
+python examples/benchmark_precision.py --offline --device cpu
+```
+
+The [benchmark](examples/benchmark_precision.py) holds all three models
+resident, rotates mode order and excludes loading, conversion and one warmup
+round. Six measured rounds use 128 prompt tokens per row, 24 greedy decode
+steps and 16-token pages. MPS synchronizes around each phase. CPU uses
+PyTorch attention. MPS uses PyTorch prefill and Metal decode for all three
+modes. Each mode feeds back its own predictions for speed measurements.
+
+### Apple M4 results
+
+[Raw SmolLM2 trials](benchmarks/precision_smollm2_m4.json) report model
+parameters and buffers, including scales, separately from reserved KV bytes.
+These figures exclude allocator overhead, transient activations, tokenizer
+state and loading peaks. They measure tensor storage, not process RSS.
+
+| Mode | Model MiB | KV per position | KV for four 160-position rows |
+| --- | ---: | ---: | ---: |
+| FP32 | 513.1 | 45 KiB | 28.125 MiB |
+| FP16 | 256.6 | 22.5 KiB | 14.0625 MiB |
+| INT8 | 155.6 | 22.5 KiB | 14.0625 MiB |
+
+Median aggregate decode tokens/s and prefill latency follow. Prefill values
+in the final column are in FP32 / FP16 / INT8 order.
+
+| Device | Rows | FP32 | FP16 | INT8 | Prefill ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MPS | 1 | 123.5 | 173.3 | 178.1 | 19.3 / 17.8 / 20.4 |
+| MPS | 4 | 443.4 | 573.9 | 676.0 | 64.7 / 58.9 / 61.2 |
+| CPU | 1 | 76.9 | 90.1 | 89.2 | 44.5 / 157.0 / 231.2 |
+| CPU | 4 | 128.1 | 194.8 | 164.5 | 122.5 / 670.7 / 891.4 |
+
+### How much did predictions change?
+
+The diagnostic feeds all models the same four short passages covering prose,
+math, Python and a question-answer pair. Each next-token distribution sees
+the same ground-truth prefix. This isolates numerical changes from divergence
+after the first different generated token. Results below use MPS and the
+ordinary uncached forward over 118 prediction positions.
+
+| Mode | Top choice shared with FP32 | Mean KL from FP32, nats | Mean target NLL, nats |
+| --- | ---: | ---: | ---: |
+| FP32 | 118/118 | 0 | 1.97188 |
+| FP16 | 118/118 | 0.000077 | 1.97192 |
+| INT8 | 113/118 | 0.05903 | 2.06038 |
+
+Agreement measures similarity to FP32. It says nothing about whether the
+reference answer is correct. This small sample cannot establish general
+task quality. On this M4, start with FP16 for GPU inference, use INT8 when
+memory or batched decode throughput dominates, and keep FP32 for CPU
+workloads with substantial prompt processing. Recheck on your own prompts.
