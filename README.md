@@ -46,6 +46,9 @@ for chunk in client.completions.create(
     print(chunk.choices[0].text, end="", flush=True)
 ```
 
+Add `--enable-metrics` to expose queue, latency, token and KV cache metrics
+at `http://127.0.0.1:8000/metrics`. [Prometheus queries and overhead](NOTES.md#21-serving-metrics).
+
 [Chat, API limits and serving benchmarks](NOTES.md#20-openai-compatible-inference-server)
 
 ### Choose precision
