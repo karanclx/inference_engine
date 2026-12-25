@@ -1,0 +1,122 @@
+"""Offline checks for engine lifecycle accounting and the Prometheus endpoint."""
+
+import asyncio
+import unittest
+from importlib.util import find_spec
+from types import SimpleNamespace
+
+if not find_spec("prometheus_client") or not find_spec("aiohttp"):
+    raise unittest.SkipTest("install the server extra")
+
+from aiohttp.test_utils import TestClient, TestServer
+from prometheus_client.parser import text_string_to_metric_families
+
+from inference_engine import InferenceEngine, InferenceRequest, ModelRegistry, ModelSpec
+from inference_engine.errors import EngineBusyError, InferenceTimeoutError, PromptLimitError, ProviderError
+from inference_engine.http_api import create_app
+from inference_engine.metrics import ServingMetrics
+from inference_engine.provider import ProviderResult
+from inference_engine.server import arguments, build_engine
+
+
+class Local:
+    async def generate(self, request, model):
+        if request.prompt == "block":
+            await asyncio.Event().wait()
+        if request.prompt == "invalid":
+            raise PromptLimitError()
+        return ProviderResult("answer", usage={"prompt_tokens": 3, "completion_tokens": 2})
+
+    async def stream(self, request, model):
+        yield ""
+        yield "a"
+        if request.prompt == "fail":
+            raise RuntimeError("private detail")
+        if request.prompt == "block":
+            await asyncio.Event().wait()
+        yield await self.generate(request, model)
+
+
+class MetricsTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.metrics = ServingMetrics()
+        self.model = ModelSpec("local", "native", "private-model", 32)
+        self.engine = InferenceEngine(ModelRegistry([self.model]), {"native": Local()},
+                                      max_concurrency=1, max_queue_size=1, metrics=self.metrics)
+
+    def value(self, name, **labels):
+        return self.metrics.registry.get_sample_value("inference_" + name, labels)
+
+    async def test_scrape_and_stream_failure_after_headers(self):
+        app = create_app(self.engine, self.model, api_key="secret")
+        async with TestClient(TestServer(app), headers={"Authorization": "Bearer secret"}) as client:
+            denied = await client.get("/metrics", headers={"Authorization": "Bearer bad"})
+            self.assertEqual(denied.status, 401)
+            for prompt, stream in [("private prompt", False), ("ok", True), ("fail", True)]:
+                response = await client.post("/v1/completions", json=dict(
+                    model="local", prompt=prompt, stream=stream))
+                self.assertEqual(response.status, 200)
+                await response.read()
+            response = await client.get("/metrics")
+            self.assertEqual(response.content_type, "text/plain")
+            body = await response.text()
+            for word in ("private", "secret", "answer", "cmpl-"):
+                self.assertNotIn(word, body)
+            self.assertTrue(list(text_string_to_metric_families(body)))
+        self.assertEqual(self.value("requests_total", outcome="success"), 2)
+        self.assertEqual(self.value("requests_total", outcome="error"), 1)
+        self.assertEqual(self.value("prompt_tokens_total"), 6)
+        self.assertEqual(self.value("generated_tokens_total"), 4)
+        self.assertEqual(self.value("first_text_seconds_count"), 2)
+        self.assertEqual(self.value("request_seconds_count"), 2)
+        self.assertEqual(self.value("queue_seconds_count"), 3)
+
+    async def test_cancel_waiting_and_active(self):
+        request = InferenceRequest("local", "block")
+        async with self.engine.stream(request) as events:
+            await anext(events)
+            waiting = asyncio.create_task(self.engine.infer(request))
+            await asyncio.sleep(0)
+            self.assertEqual(self.value("requests_active"), 1)
+            self.assertEqual(self.value("requests_waiting"), 1)
+            with self.assertRaises(EngineBusyError):
+                await self.engine.infer(request)
+            waiting.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiting
+        self.assertEqual(self.value("requests_active"), 0)
+        self.assertEqual(self.value("requests_waiting"), 0)
+        self.assertEqual(self.value("requests_total", outcome="cancelled"), 2)
+        self.assertEqual(self.value("requests_total", outcome="busy"), 1)
+        self.assertEqual(self.value("queue_seconds_count"), 1)
+
+    async def test_timeout_and_invalid_budget(self):
+        engine = InferenceEngine(ModelRegistry([self.model]), {"native": Local()},
+                                 timeout_seconds=.02, metrics=self.metrics)
+        with self.assertRaises(InferenceTimeoutError):
+            await engine.infer(InferenceRequest("local", "block"))
+        with self.assertRaises(ProviderError):
+            await engine.infer(InferenceRequest("local", "invalid"))
+        self.assertEqual(self.value("requests_total", outcome="timeout"), 1)
+        self.assertEqual(self.value("requests_total", outcome="invalid"), 1)
+        self.assertEqual(self.value("requests_active"), 0)
+        self.assertEqual(self.value("request_seconds_count"), 0)
+
+    async def test_cli_opt_in_and_isolated_registries(self):
+        for flags, status in [([], 404), (["--enable-metrics"], 200)]:
+            engine, model, _ = build_engine(arguments(["--echo", *flags]))
+            async with TestClient(TestServer(create_app(engine, model))) as client:
+                response = await client.get("/metrics")
+                self.assertEqual(response.status, status)
+                self.assertNotIn("inference_kv_pages", await response.text())
+
+    def test_scrape_reads_live_scheduler_state(self):
+        prefix = SimpleNamespace(requests=5, hits=3, reused_tokens=48, evictions=1)
+        pool = SimpleNamespace(count=8, available=6, reserved_bytes=1024, prefix=prefix)
+        provider = SimpleNamespace(pool=pool, preemptions=2, recomputed_tokens=9)
+        self.metrics = ServingMetrics(provider)
+        self.assertEqual(self.value("kv_available_pages"), 6)
+        pool.available = 8
+        self.assertEqual(self.value("kv_available_pages"), 8)
+        self.assertEqual(self.value("prefix_hits_total"), 3)
+        self.assertEqual(self.value("preemptions_total"), 2)
