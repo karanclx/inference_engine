@@ -20,6 +20,7 @@ from inference_engine.llama import LlamaDecoder, LlamaSpec
 from inference_engine.providers.batched import DynamicBatchProvider
 from inference_engine.providers.continuous import ContinuousBatchProvider
 from inference_engine.providers.pytorch import PyTorchProvider
+from inference_engine.text_generation import TextRequest
 from inference_engine.torch_runner import TorchRunner
 
 
@@ -246,6 +247,15 @@ class ContinuousTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(peer.done())
         self.assertEqual((await peer).usage["completion_tokens"], 24)
         self.assertEqual(self.provider.refilled_rows, 1)
+
+    async def test_stop_across_tokens_releases_pages_early(self):
+        request = TextRequest("chat", "c", max_tokens=8, temperature=1, stop=("a b",))
+        with patch("inference_engine.batch_decoder.select_token", side_effect=[1, 2]) as draw:
+            result = await self.engine.infer(request)
+        self.assertEqual(draw.call_count, 2)
+        self.assertEqual(result.output, "")
+        self.assertEqual(result.finish_reason, "stop")
+        self.assertEqual(result.usage["completion_tokens"], 2)
 
     async def test_budget_defers_incompatible_replacement(self):
         provider = ContinuousBatchProvider(
