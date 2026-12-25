@@ -1,0 +1,343 @@
+{
+  "config": {
+    "model": "HuggingFaceTB/SmolLM2-135M",
+    "device": "mps",
+    "precision": "fp16",
+    "attention": "metal-decode",
+    "offline": true,
+    "repeats": 6
+  },
+  "torch": "2.16.0",
+  "results": {
+    "interleaved": {
+      "capacity_tokens": 576,
+      "medians": {
+        "fifo": {
+          "seconds": 0.5394091039925115,
+          "tokens_per_second": 88.98627877794567,
+          "output_tokens": 48.0,
+          "median_latency_ms": 316.6188227405655,
+          "max_latency_ms": 539.1124585003126,
+          "hits": 0.0,
+          "reused_tokens": 0.0,
+          "evictions": 170.0,
+          "promotions": 0.0
+        },
+        "lpm": {
+          "seconds": 0.3366310830024304,
+          "tokens_per_second": 142.59007487592925,
+          "output_tokens": 48.0,
+          "median_latency_ms": 214.93072900921106,
+          "max_latency_ms": 336.3001669931691,
+          "hits": 8.0,
+          "reused_tokens": 2048.0,
+          "evictions": 42.0,
+          "promotions": 4.0
+        }
+      },
+      "samples": {
+        "fifo": [
+          {
+            "seconds": 0.5391767919936683,
+            "tokens_per_second": 89.02460327069062,
+            "output_tokens": 48,
+            "median_latency_ms": 316.8215414916631,
+            "max_latency_ms": 538.8834170007613,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.5396414159913547,
+            "tokens_per_second": 88.94795428520071,
+            "output_tokens": 48,
+            "median_latency_ms": 316.0321665054653,
+            "max_latency_ms": 539.341499999864,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.5828498339978978,
+            "tokens_per_second": 82.3539738713782,
+            "output_tokens": 48,
+            "median_latency_ms": 339.8855004925281,
+            "max_latency_ms": 582.5523329840507,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.5620514999900479,
+            "tokens_per_second": 85.40142673909762,
+            "output_tokens": 48,
+            "median_latency_ms": 337.23795851983596,
+            "max_latency_ms": 561.7486659903079,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.5353513750014827,
+            "tokens_per_second": 89.66073917315906,
+            "output_tokens": 48,
+            "median_latency_ms": 316.41610398946796,
+            "max_latency_ms": 535.0756249972619,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.5376960409921594,
+            "tokens_per_second": 89.26976644914507,
+            "output_tokens": 48,
+            "median_latency_ms": 315.4471875168383,
+            "max_latency_ms": 537.4100420158356,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          }
+        ],
+        "lpm": [
+          {
+            "seconds": 0.323593625013018,
+            "tokens_per_second": 148.33419539111435,
+            "output_tokens": 48,
+            "median_latency_ms": 209.4959999958519,
+            "max_latency_ms": 323.29995802138,
+            "hits": 8,
+            "reused_tokens": 2048,
+            "evictions": 42,
+            "promotions": 4
+          },
+          {
+            "seconds": 0.34704766698996536,
+            "tokens_per_second": 138.30953083856312,
+            "output_tokens": 48,
+            "median_latency_ms": 224.35304149985313,
+            "max_latency_ms": 346.7689160024747,
+            "hits": 8,
+            "reused_tokens": 2048,
+            "evictions": 42,
+            "promotions": 4
+          },
+          {
+            "seconds": 0.34691591700538993,
+            "tokens_per_second": 138.3620573375255,
+            "output_tokens": 48,
+            "median_latency_ms": 222.6338750042487,
+            "max_latency_ms": 346.63645797991194,
+            "hits": 8,
+            "reused_tokens": 2048,
+            "evictions": 42,
+            "promotions": 4
+          },
+          {
+            "seconds": 0.32942466699751094,
+            "tokens_per_second": 145.7085786486131,
+            "output_tokens": 48,
+            "median_latency_ms": 206.72179199755192,
+            "max_latency_ms": 329.11600000807084,
+            "hits": 8,
+            "reused_tokens": 2048,
+            "evictions": 42,
+            "promotions": 4
+          },
+          {
+            "seconds": 0.33586079100496136,
+            "tokens_per_second": 142.91635488731683,
+            "output_tokens": 48,
+            "median_latency_ms": 214.73668751423247,
+            "max_latency_ms": 335.49900000798516,
+            "hits": 8,
+            "reused_tokens": 2048,
+            "evictions": 42,
+            "promotions": 4
+          },
+          {
+            "seconds": 0.3374013749998994,
+            "tokens_per_second": 142.2637948645417,
+            "output_tokens": 48,
+            "median_latency_ms": 215.12477050418966,
+            "max_latency_ms": 337.10133397835307,
+            "hits": 8,
+            "reused_tokens": 2048,
+            "evictions": 42,
+            "promotions": 4
+          }
+        ]
+      }
+    },
+    "unique": {
+      "capacity_tokens": 576,
+      "medians": {
+        "fifo": {
+          "seconds": 0.5272618955059443,
+          "tokens_per_second": 91.03635410686411,
+          "output_tokens": 48.0,
+          "median_latency_ms": 309.06182275066385,
+          "max_latency_ms": 526.9911875075195,
+          "hits": 0.0,
+          "reused_tokens": 0.0,
+          "evictions": 170.0,
+          "promotions": 0.0
+        },
+        "lpm": {
+          "seconds": 0.5262732289993437,
+          "tokens_per_second": 91.20737852750841,
+          "output_tokens": 48.0,
+          "median_latency_ms": 308.44307274674065,
+          "max_latency_ms": 525.992437498644,
+          "hits": 0.0,
+          "reused_tokens": 0.0,
+          "evictions": 170.0,
+          "promotions": 0.0
+        }
+      },
+      "samples": {
+        "fifo": [
+          {
+            "seconds": 0.5408796670089941,
+            "tokens_per_second": 88.74432323447245,
+            "output_tokens": 48,
+            "median_latency_ms": 316.63222950010095,
+            "max_latency_ms": 540.5901249905583,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.5437117500114255,
+            "tokens_per_second": 88.28207225426219,
+            "output_tokens": 48,
+            "median_latency_ms": 314.9789164890535,
+            "max_latency_ms": 543.4182499884628,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.527201666001929,
+            "tokens_per_second": 91.04675325480548,
+            "output_tokens": 48,
+            "median_latency_ms": 308.69975000678096,
+            "max_latency_ms": 526.9232499995269,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.5273221250099596,
+            "tokens_per_second": 91.02595495892272,
+            "output_tokens": 48,
+            "median_latency_ms": 309.42389549454674,
+            "max_latency_ms": 527.0591250155121,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.5253277500160038,
+            "tokens_per_second": 91.37152948523604,
+            "output_tokens": 48,
+            "median_latency_ms": 306.8901459919289,
+            "max_latency_ms": 525.0160410068929,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.5241240840114187,
+            "tokens_per_second": 91.58136682563561,
+            "output_tokens": 48,
+            "median_latency_ms": 307.20966651279014,
+            "max_latency_ms": 523.778750008205,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          }
+        ],
+        "lpm": [
+          {
+            "seconds": 0.557762125012232,
+            "tokens_per_second": 86.05819191998262,
+            "output_tokens": 48,
+            "median_latency_ms": 335.3852709842613,
+            "max_latency_ms": 557.4480420036707,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.532486959011294,
+            "tokens_per_second": 90.14305268456711,
+            "output_tokens": 48,
+            "median_latency_ms": 314.0415419911733,
+            "max_latency_ms": 532.2012090182398,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.524802208004985,
+            "tokens_per_second": 91.46302981931062,
+            "output_tokens": 48,
+            "median_latency_ms": 307.85587498394307,
+            "max_latency_ms": 524.5064999908209,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.5261769579956308,
+            "tokens_per_second": 91.224063065868,
+            "output_tokens": 48,
+            "median_latency_ms": 308.0189375032205,
+            "max_latency_ms": 525.9081250114832,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.5263695000030566,
+            "tokens_per_second": 91.19069398914881,
+            "output_tokens": 48,
+            "median_latency_ms": 308.8672079902608,
+            "max_latency_ms": 526.0767499858048,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          },
+          {
+            "seconds": 0.5255457920138724,
+            "tokens_per_second": 91.33362064619668,
+            "output_tokens": 48,
+            "median_latency_ms": 307.77810399013106,
+            "max_latency_ms": 525.2596249920316,
+            "hits": 0,
+            "reused_tokens": 0,
+            "evictions": 170,
+            "promotions": 0
+          }
+        ]
+      }
+    }
+  }
+}
