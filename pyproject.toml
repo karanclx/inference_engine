@@ -21,6 +21,7 @@ server = ["aiohttp>=3.11,<4", "prometheus-client>=0.21,<1"]
 client = ["openai>=1.60,<3"]
 ollama = ["httpx>=0.27,<1"]
 pytorch = [
+    "numpy>=1.24,<3",
     "torch>=2.6,<3",
     "transformers>=4.57,<5",
     "tokenizers>=0.22.2,<0.23",
