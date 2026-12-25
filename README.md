@@ -26,6 +26,18 @@ the decoder. Omit the flag to run the Hugging Face model instead. The custom
 loader supports dense, bias-free Llama checkpoints with standard RoPE and
 a single safetensors file.
 
+### Choose precision
+
+The scratch decoder defaults to FP32. Try `--precision fp16` on Apple
+Silicon to halve KV storage, or `--precision int8` to compress projection
+weights further. Both use the same floating-point checkpoint.
+[Memory, throughput and accuracy](NOTES.md#18-fp16-execution-and-int8-weights).
+
+```sh
+python examples/pytorch.py --scratch --preallocate --offline --device mps --precision fp16 "The planets are"
+python examples/benchmark_precision.py --offline --device mps --attention metal-decode
+```
+
 ## How it works
 
 | Component | What it does |
@@ -55,7 +67,7 @@ by the page size.
 
 ### Accelerate decode on Apple Silicon
 
-For FP32 SmolLM2 on MPS, try `metal-decode` to keep PyTorch prefill and
+For SmolLM2 on MPS, try `metal-decode` to keep PyTorch prefill and
 use fused Metal attention for generation. Choose `metal` to fuse both stages.
 The default is `torch`. [M4 results and requirements](NOTES.md#17-fused-metal-attention).
 
