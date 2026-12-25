@@ -1,0 +1,61 @@
+"""Process-local metrics for one resident engine, with a private Prometheus registry."""
+
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, generate_latest
+from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
+
+
+class ServingMetrics:
+    def __init__(self, provider=None):
+        self.registry = CollectorRegistry()
+        options = dict(registry=self.registry, namespace="inference")
+        self.waiting = Gauge("requests_waiting", "Waiting for an engine slot.", **options)
+        self.active = Gauge("requests_active", "Holding an engine slot.", **options)
+        self.requests = Counter("requests", "Engine attempts by outcome.", ["outcome"], **options)
+        for outcome in ("success", "busy", "timeout", "cancelled", "invalid", "error"):
+            self.requests.labels(outcome)
+        self.prompt = Counter("prompt_tokens", "Prompt tokens in completed requests.", **options)
+        self.output = Counter("generated_tokens", "Sampled tokens in completed requests.", **options)
+        buckets = (.0001, .0005, .001, .002, .005, .01, .02, .05, .1, .2, .5, 1, 2, 5, 10, 30, 60, 120)
+        self.queue = Histogram("queue_seconds", "Wait for an acquired engine slot.",
+                               buckets=buckets, **options)
+        self.duration = Histogram("request_seconds", "Successful engine latency including queue.",
+                                  buckets=buckets, **options)
+        self.first = Histogram("first_text_seconds", "First nonempty stream delta including queue.",
+                               buckets=buckets, **options)
+        if getattr(provider, "pool", None) is not None:
+            self.registry.register(_Scheduler(provider))
+
+    def completed(self, usage):
+        self.prompt.inc(usage.get("prompt_tokens", 0))
+        self.output.inc(usage.get("completion_tokens", 0))
+
+    def render(self):
+        return generate_latest(self.registry)
+
+
+class _Scheduler:
+    """Read existing host counters at scrape time without synchronizing the GPU."""
+
+    def __init__(self, provider):
+        self.provider = provider
+
+    def collect(self):
+        p = self.provider
+        pool = p.pool
+        yield GaugeMetricFamily("inference_kv_pages", "Physical KV pages.", value=pool.count)
+        yield GaugeMetricFamily("inference_kv_available_pages", "Free or evictable pages.",
+                                value=pool.available)
+        yield GaugeMetricFamily("inference_kv_reserved_bytes", "Preallocated KV bytes.",
+                                value=pool.reserved_bytes)
+        yield CounterMetricFamily("inference_preemptions", "Decode preemptions.", value=p.preemptions)
+        yield CounterMetricFamily("inference_recomputed_tokens", "Replayed tokens.",
+                                  value=p.recomputed_tokens)
+        prefix = pool.prefix
+        if prefix is not None:
+            yield CounterMetricFamily("inference_prefix_lookups", "Prefix lookups.", value=prefix.requests)
+            yield CounterMetricFamily("inference_prefix_hits", "Lookups reusing at least one page.",
+                                      value=prefix.hits)
+            yield CounterMetricFamily("inference_prefix_reused_tokens", "Cached prompt tokens reused.",
+                                      value=prefix.reused_tokens)
+            yield CounterMetricFamily("inference_prefix_evictions", "Evicted cached pages.",
+                                      value=prefix.evictions)
