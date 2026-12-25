@@ -1,0 +1,883 @@
+{
+  "hardware": "Apple M4",
+  "baseline_commit": "97f2ef8",
+  "method": "request-local n-gram",
+  "runs": [
+    {
+      "config": {
+        "model": "HuggingFaceTB/SmolLM2-135M",
+        "draft_model": null,
+        "precision": "fp32",
+        "device": "cpu",
+        "offline": true,
+        "lookahead": 4,
+        "max_tokens": 48,
+        "repeats": 4
+      },
+      "torch": "2.16.0",
+      "results": {
+        "repeated": {
+          "prompt_tokens": 49,
+          "finish_reason": "length",
+          "medians": {
+            "baseline": {
+              "target_forwards": 48.0,
+              "draft_forwards": 0.0,
+              "proposed": 0.0,
+              "accepted": 0.0,
+              "corrections": 0.0,
+              "bonus": 0.0,
+              "seconds": 0.5456743540125899,
+              "output_tokens": 48.0,
+              "tokens_per_second": 87.9664326657861,
+              "tokens_per_target_forward": 1.0
+            },
+            "speculative": {
+              "target_forwards": 48.0,
+              "draft_forwards": 0.0,
+              "proposed": 67.0,
+              "accepted": 0.0,
+              "corrections": 18.0,
+              "bonus": 0.0,
+              "seconds": 0.7282798545056721,
+              "output_tokens": 48.0,
+              "tokens_per_second": 66.00516371405423,
+              "tokens_per_target_forward": 1.0,
+              "acceptance": 0.0
+            }
+          },
+          "samples": {
+            "baseline": [
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.5698257080221083,
+                "output_tokens": 48,
+                "tokens_per_second": 84.23628369911609,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.5431511659990065,
+                "output_tokens": 48,
+                "tokens_per_second": 88.37318780622446,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.5481975420261733,
+                "output_tokens": 48,
+                "tokens_per_second": 87.55967752534774,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.5346140420006122,
+                "output_tokens": 48,
+                "tokens_per_second": 89.7843981433339,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              }
+            ],
+            "speculative": [
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 67,
+                "accepted": 0,
+                "corrections": 18,
+                "bonus": 0,
+                "seconds": 0.700442708999617,
+                "output_tokens": 48,
+                "tokens_per_second": 68.52808856923407,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": 0.0
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 67,
+                "accepted": 0,
+                "corrections": 18,
+                "bonus": 0,
+                "seconds": 0.7561170000117272,
+                "output_tokens": 48,
+                "tokens_per_second": 63.482238858874396,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": 0.0
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 67,
+                "accepted": 0,
+                "corrections": 18,
+                "bonus": 0,
+                "seconds": 0.7783133340126369,
+                "output_tokens": 48,
+                "tokens_per_second": 61.671820207079556,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": 0.0
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 67,
+                "accepted": 0,
+                "corrections": 18,
+                "bonus": 0,
+                "seconds": 0.6796227080048993,
+                "output_tokens": 48,
+                "tokens_per_second": 70.62742229568642,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": 0.0
+              }
+            ]
+          }
+        },
+        "structured": {
+          "prompt_tokens": 65,
+          "finish_reason": "length",
+          "medians": {
+            "baseline": {
+              "target_forwards": 48.0,
+              "draft_forwards": 0.0,
+              "proposed": 0.0,
+              "accepted": 0.0,
+              "corrections": 0.0,
+              "bonus": 0.0,
+              "seconds": 0.556008354498772,
+              "output_tokens": 48.0,
+              "tokens_per_second": 86.33013099277255,
+              "tokens_per_target_forward": 1.0
+            },
+            "speculative": {
+              "target_forwards": 24.0,
+              "draft_forwards": 0.0,
+              "proposed": 56.0,
+              "accepted": 24.0,
+              "corrections": 10.0,
+              "bonus": 5.0,
+              "seconds": 0.39931256249838043,
+              "output_tokens": 48.0,
+              "tokens_per_second": 120.20754967122586,
+              "tokens_per_target_forward": 2.0,
+              "acceptance": 0.42857142857142855
+            }
+          },
+          "samples": {
+            "baseline": [
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.5498914999770932,
+                "output_tokens": 48,
+                "tokens_per_second": 87.28994720231088,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.5575665000069421,
+                "output_tokens": 48,
+                "tokens_per_second": 86.08838586859571,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.5573369589983486,
+                "output_tokens": 48,
+                "tokens_per_second": 86.12384164557483,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.5546797499991953,
+                "output_tokens": 48,
+                "tokens_per_second": 86.53642033997029,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              }
+            ],
+            "speculative": [
+              {
+                "target_forwards": 24,
+                "draft_forwards": 0,
+                "proposed": 56,
+                "accepted": 24,
+                "corrections": 10,
+                "bonus": 5,
+                "seconds": 0.39498366601765156,
+                "output_tokens": 48,
+                "tokens_per_second": 121.52401258500373,
+                "tokens_per_target_forward": 2.0,
+                "acceptance": 0.42857142857142855
+              },
+              {
+                "target_forwards": 24,
+                "draft_forwards": 0,
+                "proposed": 56,
+                "accepted": 24,
+                "corrections": 10,
+                "bonus": 5,
+                "seconds": 0.40176416697795503,
+                "output_tokens": 48,
+                "tokens_per_second": 119.47307387080586,
+                "tokens_per_target_forward": 2.0,
+                "acceptance": 0.42857142857142855
+              },
+              {
+                "target_forwards": 24,
+                "draft_forwards": 0,
+                "proposed": 56,
+                "accepted": 24,
+                "corrections": 10,
+                "bonus": 5,
+                "seconds": 0.40044299999135546,
+                "output_tokens": 48,
+                "tokens_per_second": 119.86724702650864,
+                "tokens_per_target_forward": 2.0,
+                "acceptance": 0.42857142857142855
+              },
+              {
+                "target_forwards": 24,
+                "draft_forwards": 0,
+                "proposed": 56,
+                "accepted": 24,
+                "corrections": 10,
+                "bonus": 5,
+                "seconds": 0.3981821250054054,
+                "output_tokens": 48,
+                "tokens_per_second": 120.54785231594309,
+                "tokens_per_target_forward": 2.0,
+                "acceptance": 0.42857142857142855
+              }
+            ]
+          }
+        },
+        "prose": {
+          "prompt_tokens": 12,
+          "finish_reason": "length",
+          "medians": {
+            "baseline": {
+              "target_forwards": 48.0,
+              "draft_forwards": 0.0,
+              "proposed": 0.0,
+              "accepted": 0.0,
+              "corrections": 0.0,
+              "bonus": 0.0,
+              "seconds": 0.5477267084934283,
+              "output_tokens": 48.0,
+              "tokens_per_second": 87.78826163212761,
+              "tokens_per_target_forward": 1.0
+            },
+            "speculative": {
+              "target_forwards": 44.0,
+              "draft_forwards": 0.0,
+              "proposed": 8.0,
+              "accepted": 4.0,
+              "corrections": 1.0,
+              "bonus": 1.0,
+              "seconds": 0.49844714600476436,
+              "output_tokens": 48.0,
+              "tokens_per_second": 96.31013737325576,
+              "tokens_per_target_forward": 1.0909090909090908,
+              "acceptance": 0.5
+            }
+          },
+          "samples": {
+            "baseline": [
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.5159318340010941,
+                "output_tokens": 48,
+                "tokens_per_second": 93.03554624213828,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.5248370000044815,
+                "output_tokens": 48,
+                "tokens_per_second": 91.45696663838513,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.5706164169823751,
+                "output_tokens": 48,
+                "tokens_per_second": 84.11955662587009,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.579499332990963,
+                "output_tokens": 48,
+                "tokens_per_second": 82.8301212225011,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              }
+            ],
+            "speculative": [
+              {
+                "target_forwards": 44,
+                "draft_forwards": 0,
+                "proposed": 8,
+                "accepted": 4,
+                "corrections": 1,
+                "bonus": 1,
+                "seconds": 0.4907117080001626,
+                "output_tokens": 48,
+                "tokens_per_second": 97.8171077181311,
+                "tokens_per_target_forward": 1.0909090909090908,
+                "acceptance": 0.5
+              },
+              {
+                "target_forwards": 44,
+                "draft_forwards": 0,
+                "proposed": 8,
+                "accepted": 4,
+                "corrections": 1,
+                "bonus": 1,
+                "seconds": 0.49310554200201295,
+                "output_tokens": 48,
+                "tokens_per_second": 97.34224402573041,
+                "tokens_per_target_forward": 1.0909090909090908,
+                "acceptance": 0.5
+              },
+              {
+                "target_forwards": 44,
+                "draft_forwards": 0,
+                "proposed": 8,
+                "accepted": 4,
+                "corrections": 1,
+                "bonus": 1,
+                "seconds": 0.5037887500075158,
+                "output_tokens": 48,
+                "tokens_per_second": 95.2780307207811,
+                "tokens_per_target_forward": 1.0909090909090908,
+                "acceptance": 0.5
+              },
+              {
+                "target_forwards": 44,
+                "draft_forwards": 0,
+                "proposed": 8,
+                "accepted": 4,
+                "corrections": 1,
+                "bonus": 1,
+                "seconds": 0.5389553749992047,
+                "output_tokens": 48,
+                "tokens_per_second": 89.06117691111409,
+                "tokens_per_target_forward": 1.0909090909090908,
+                "acceptance": 0.5
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "config": {
+        "model": "HuggingFaceTB/SmolLM2-135M",
+        "draft_model": null,
+        "precision": "fp32",
+        "device": "mps",
+        "offline": true,
+        "lookahead": 4,
+        "max_tokens": 48,
+        "repeats": 4
+      },
+      "torch": "2.16.0",
+      "results": {
+        "repeated": {
+          "prompt_tokens": 49,
+          "finish_reason": "length",
+          "medians": {
+            "baseline": {
+              "target_forwards": 48.0,
+              "draft_forwards": 0.0,
+              "proposed": 0.0,
+              "accepted": 0.0,
+              "corrections": 0.0,
+              "bonus": 0.0,
+              "seconds": 0.47114847900229506,
+              "output_tokens": 48.0,
+              "tokens_per_second": 101.8787460130415,
+              "tokens_per_target_forward": 1.0
+            },
+            "speculative": {
+              "target_forwards": 48.0,
+              "draft_forwards": 0.0,
+              "proposed": 67.0,
+              "accepted": 0.0,
+              "corrections": 18.0,
+              "bonus": 0.0,
+              "seconds": 0.5302614789979998,
+              "output_tokens": 48.0,
+              "tokens_per_second": 90.54159292978974,
+              "tokens_per_target_forward": 1.0,
+              "acceptance": 0.0
+            }
+          },
+          "samples": {
+            "baseline": [
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.45809629099676386,
+                "output_tokens": 48,
+                "tokens_per_second": 104.78146394845858,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.4714224170020316,
+                "output_tokens": 48,
+                "tokens_per_second": 101.81951105603267,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.47087454100255854,
+                "output_tokens": 48,
+                "tokens_per_second": 101.93798097005033,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.47623141601798125,
+                "output_tokens": 48,
+                "tokens_per_second": 100.79133460230949,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              }
+            ],
+            "speculative": [
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 67,
+                "accepted": 0,
+                "corrections": 18,
+                "bonus": 0,
+                "seconds": 0.5381846250093076,
+                "output_tokens": 48,
+                "tokens_per_second": 89.18872403530641,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": 0.0
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 67,
+                "accepted": 0,
+                "corrections": 18,
+                "bonus": 0,
+                "seconds": 0.5027692920120899,
+                "output_tokens": 48,
+                "tokens_per_second": 95.47122460065792,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": 0.0
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 67,
+                "accepted": 0,
+                "corrections": 18,
+                "bonus": 0,
+                "seconds": 0.6090082500013523,
+                "output_tokens": 48,
+                "tokens_per_second": 78.81666627651336,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": 0.0
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 67,
+                "accepted": 0,
+                "corrections": 18,
+                "bonus": 0,
+                "seconds": 0.522338332986692,
+                "output_tokens": 48,
+                "tokens_per_second": 91.89446182427307,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": 0.0
+              }
+            ]
+          }
+        },
+        "structured": {
+          "prompt_tokens": 65,
+          "finish_reason": "length",
+          "medians": {
+            "baseline": {
+              "target_forwards": 48.0,
+              "draft_forwards": 0.0,
+              "proposed": 0.0,
+              "accepted": 0.0,
+              "corrections": 0.0,
+              "bonus": 0.0,
+              "seconds": 0.4646650209906511,
+              "output_tokens": 48.0,
+              "tokens_per_second": 103.30442413027095,
+              "tokens_per_target_forward": 1.0
+            },
+            "speculative": {
+              "target_forwards": 24.0,
+              "draft_forwards": 0.0,
+              "proposed": 56.0,
+              "accepted": 24.0,
+              "corrections": 10.0,
+              "bonus": 5.0,
+              "seconds": 0.26681135449325666,
+              "output_tokens": 48.0,
+              "tokens_per_second": 179.90242828397322,
+              "tokens_per_target_forward": 2.0,
+              "acceptance": 0.42857142857142855
+            }
+          },
+          "samples": {
+            "baseline": [
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.46164887500344776,
+                "output_tokens": 48,
+                "tokens_per_second": 103.9751261164484,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.47661733301356435,
+                "output_tokens": 48,
+                "tokens_per_second": 100.70972387114998,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.46762845799094066,
+                "output_tokens": 48,
+                "tokens_per_second": 102.64559219988682,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.46170158399036154,
+                "output_tokens": 48,
+                "tokens_per_second": 103.96325606065507,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              }
+            ],
+            "speculative": [
+              {
+                "target_forwards": 24,
+                "draft_forwards": 0,
+                "proposed": 56,
+                "accepted": 24,
+                "corrections": 10,
+                "bonus": 5,
+                "seconds": 0.26668616698589176,
+                "output_tokens": 48,
+                "tokens_per_second": 179.986838246992,
+                "tokens_per_target_forward": 2.0,
+                "acceptance": 0.42857142857142855
+              },
+              {
+                "target_forwards": 24,
+                "draft_forwards": 0,
+                "proposed": 56,
+                "accepted": 24,
+                "corrections": 10,
+                "bonus": 5,
+                "seconds": 0.2734841660130769,
+                "output_tokens": 48,
+                "tokens_per_second": 175.5129033602071,
+                "tokens_per_target_forward": 2.0,
+                "acceptance": 0.42857142857142855
+              },
+              {
+                "target_forwards": 24,
+                "draft_forwards": 0,
+                "proposed": 56,
+                "accepted": 24,
+                "corrections": 10,
+                "bonus": 5,
+                "seconds": 0.26693654200062156,
+                "output_tokens": 48,
+                "tokens_per_second": 179.81801832095448,
+                "tokens_per_target_forward": 2.0,
+                "acceptance": 0.42857142857142855
+              },
+              {
+                "target_forwards": 24,
+                "draft_forwards": 0,
+                "proposed": 56,
+                "accepted": 24,
+                "corrections": 10,
+                "bonus": 5,
+                "seconds": 0.2596288339991588,
+                "output_tokens": 48,
+                "tokens_per_second": 184.87931120992332,
+                "tokens_per_target_forward": 2.0,
+                "acceptance": 0.42857142857142855
+              }
+            ]
+          }
+        },
+        "prose": {
+          "prompt_tokens": 12,
+          "finish_reason": "length",
+          "medians": {
+            "baseline": {
+              "target_forwards": 48.0,
+              "draft_forwards": 0.0,
+              "proposed": 0.0,
+              "accepted": 0.0,
+              "corrections": 0.0,
+              "bonus": 0.0,
+              "seconds": 0.47110635400167666,
+              "output_tokens": 48.0,
+              "tokens_per_second": 101.88790162669407,
+              "tokens_per_target_forward": 1.0
+            },
+            "speculative": {
+              "target_forwards": 44.0,
+              "draft_forwards": 0.0,
+              "proposed": 8.0,
+              "accepted": 4.0,
+              "corrections": 1.0,
+              "bonus": 1.0,
+              "seconds": 0.43277777098410297,
+              "output_tokens": 48.0,
+              "tokens_per_second": 110.93860876584883,
+              "tokens_per_target_forward": 1.0909090909090908,
+              "acceptance": 0.5
+            }
+          },
+          "samples": {
+            "baseline": [
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.44831691699801013,
+                "output_tokens": 48,
+                "tokens_per_second": 107.06711743427931,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.4706880000012461,
+                "output_tokens": 48,
+                "tokens_per_second": 101.97838058304636,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.4715247080021072,
+                "output_tokens": 48,
+                "tokens_per_second": 101.79742267034179,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              },
+              {
+                "target_forwards": 48,
+                "draft_forwards": 0,
+                "proposed": 0,
+                "accepted": 0,
+                "corrections": 0,
+                "bonus": 0,
+                "seconds": 0.4809555829851888,
+                "output_tokens": 48,
+                "tokens_per_second": 99.80131575160065,
+                "tokens_per_target_forward": 1.0,
+                "acceptance": null
+              }
+            ],
+            "speculative": [
+              {
+                "target_forwards": 44,
+                "draft_forwards": 0,
+                "proposed": 8,
+                "accepted": 4,
+                "corrections": 1,
+                "bonus": 1,
+                "seconds": 0.41440158401383087,
+                "output_tokens": 48,
+                "tokens_per_second": 115.8296730796231,
+                "tokens_per_target_forward": 1.0909090909090908,
+                "acceptance": 0.5
+              },
+              {
+                "target_forwards": 44,
+                "draft_forwards": 0,
+                "proposed": 8,
+                "accepted": 4,
+                "corrections": 1,
+                "bonus": 1,
+                "seconds": 0.43955208398983814,
+                "output_tokens": 48,
+                "tokens_per_second": 109.2020758138635,
+                "tokens_per_target_forward": 1.0909090909090908,
+                "acceptance": 0.5
+              },
+              {
+                "target_forwards": 44,
+                "draft_forwards": 0,
+                "proposed": 8,
+                "accepted": 4,
+                "corrections": 1,
+                "bonus": 1,
+                "seconds": 0.4260034579783678,
+                "output_tokens": 48,
+                "tokens_per_second": 112.67514171783415,
+                "tokens_per_target_forward": 1.0909090909090908,
+                "acceptance": 0.5
+              },
+              {
+                "target_forwards": 44,
+                "draft_forwards": 0,
+                "proposed": 8,
+                "accepted": 4,
+                "corrections": 1,
+                "bonus": 1,
+                "seconds": 0.4474551659950521,
+                "output_tokens": 48,
+                "tokens_per_second": 107.27331730153894,
+                "tokens_per_target_forward": 1.0909090909090908,
+                "acceptance": 0.5
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
