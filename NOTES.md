@@ -1414,3 +1414,116 @@ proposals. The numbered list accepted a smaller fraction and still saved
 24 forwards. Repeated colors triggered many matches without useful guesses.
 These three short prompts illustrate workload sensitivity rather than a
 general speed guarantee.
+
+## 20. OpenAI-compatible inference server
+
+A Python caller used to own the engine. Two separate scripts could each load
+a checkpoint and allocate their own KV pool. With `inference-serve`, one process
+owns both. Independent clients can now share a continuous batch. The public
+model name defaults to `local`, so switching checkpoints only changes the
+server command.
+
+### Follow one request
+
+1. [server.py](src/inference_engine/server.py) loads a scratch decoder once
+   and connects it to the paged continuous scheduler. The default engine
+   admits eight active requests and queues 32 more. The scheduler runs up
+   to four rows using a shared 4,096-token pool with 16-token pages. Those
+   are separate limits. An admitted request may still wait for a free row.
+2. [http_api.py](src/inference_engine/http_api.py) accepts JSON on loopback
+   with a 1 MiB body limit. [openai_protocol.py](src/inference_engine/openai_protocol.py)
+   validates parameters and turns messages into a prompt off the event loop.
+   A tokenizer chat template already supplies special tokens, so the encoder
+   skips inserting them again. Without a template we format role-labelled
+   lines ending in `Assistant:`. The default SmolLM2-135M is a base model.
+   Chat formatting alone cannot teach it to follow instructions.
+3. [batched.py](src/inference_engine/providers/batched.py) checks the encoded
+   prompt and generation budget before scheduling. Each row can have its own
+   [stop buffer](src/inference_engine/text_generation.py). For a stop string
+   `END`, a delta ending in `E` holds that character until the next delta
+   resolves it. A match retires the row immediately. Usage counts sampled
+   tokens including the hidden delimiter. At the length limit, any unmatched
+   suffix is flushed.
+4. Buffered calls return one JSON object. Streaming waits for the first
+   engine event before sending HTTP headers, so an admission failure can
+   still return 429. Chat sends an assistant role, then content deltas.
+   Both endpoints send a finish reason, optional usage with empty choices,
+   and `[DONE]` over server-sent events. Failures after headers become
+   error events. Disconnect cancellation closes the stream and frees capacity.
+
+### Local API
+
+Follow the [quickstart](README.md#serve-the-model-locally). Omit `--offline`
+on the first checkpoint download. For a transport check without PyTorch,
+install `.[server]` and run `inference-serve --echo`. Echo has no tokenizer
+and cannot provide model usage or stop matching.
+
+The CLI binds to 127.0.0.1. Set `INFERENCE_API_KEY` before launch to require
+a matching bearer token on all routes except `GET /health`. Otherwise any
+local client can connect and the SDK key is a placeholder. This setup is
+intended for a trusted local machine. Prefix caching is opt-in and shared.
+
+- `GET /v1/models` lists the alias. `GET /v1/models/local` retrieves it.
+- `POST /v1/completions` accepts one text prompt.
+- `POST /v1/chat/completions` accepts text messages with system, user or
+  assistant roles. With the quickstart client, try the following.
+
+```python
+stream = client.chat.completions.create(
+    model="local", messages=[{"role": "user", "content": "Name a planet."}],
+    max_completion_tokens=32, temperature=0, stop=["\nUser:"],
+    stream=True, stream_options={"include_usage": True},
+)
+for chunk in stream:
+    if chunk.choices:
+        print(chunk.choices[0].delta.content or "", end="", flush=True)
+    else:
+        print(chunk.usage)
+```
+
+Both endpoints support one choice, greedy decoding by default, temperatures
+from 0 to 2, and up to four stop strings of 1–256 characters each.
+`max_tokens` defaults to 128 capped by the server limit (512 by default).
+Chat also accepts `max_completion_tokens` in its place. The optional `user`
+field is ignored. Tools, logprobs, multimodal input and the Responses API
+are outside this subset. Invalid budgets return 400, missing models 404,
+and engine timeouts 504. The server uses continuous decoding without
+speculation.
+
+### What does HTTP cost?
+
+```sh
+HF_HUB_OFFLINE=1 python -m unittest discover -s tests
+python examples/benchmark_server.py --offline --device cpu
+python examples/benchmark_server.py --offline --device mps --precision fp16 --attention metal-decode
+```
+
+The [benchmark](examples/benchmark_server.py) compares direct engine streams
+with the official async OpenAI client over loopback TCP. Both paths use
+the same resident SmolLM2-135M, prompt and greedy 24-token target. Each
+concurrency level gets one warm-up pair and six measured pairs, alternating
+order. Every run must match text, token counts and finish reason.
+
+| Apple M4 | Streams | Direct tok/s | SDK tok/s | First text in ms, direct → SDK |
+| --- | ---: | ---: | ---: | ---: |
+| CPU FP32 | 1 | 88.3 | 85.6 | 20.57 → 22.08 |
+| CPU FP32 | 4 | 107.0 | 101.2 | 49.45 → 56.05 |
+| MPS FP16 Metal decode | 1 | 149.7 | 147.0 | 12.31 → 13.97 |
+| MPS FP16 Metal decode | 4 | 501.2 | 478.8 | 20.12 → 21.43 |
+
+Throughput is the median aggregate output rate per wave. First text is the
+median across waves of each wave's median time to the first nonempty delta.
+At four MPS streams the complete client path cost 4.5% throughput and added
+1.31 ms to first text. The client and server share an event loop here.
+These [samples](benchmarks/server_smollm2_m4.json) include SDK parsing and
+local transport, exclude startup, and cover short bursts only.
+
+### References
+
+[vLLM's serving interface](https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/)
+guided the use of a configurable base URL and a served model name.
+[SGLang's chat handler](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/entrypoints/openai/serving_chat.py)
+informed the separation of chat formatting and streaming from scheduling.
+The response envelopes follow the OpenAI [chat](https://platform.openai.com/docs/api-reference/chat/create)
+and [completion](https://platform.openai.com/docs/api-reference/completions/create)
+references. The CLI enables [aiohttp handler cancellation](https://docs.aiohttp.org/en/stable/web_advanced.html#web-handler-cancellation).
