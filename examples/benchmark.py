@@ -18,6 +18,7 @@ def arguments():
     backend = parser.add_mutually_exclusive_group()
     backend.add_argument("--model", help="Ollama model name (default uses offline Echo)")
     backend.add_argument("--torch-model", help="Transformers model ID or local directory")
+    parser.add_argument("--precision", choices=("fp32", "fp16", "int8"), default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--scratch", action="store_true", help="use the in-repo Llama decoder")
     parser.add_argument("--preallocate", action="store_true", help="reserve scratch KV storage once")
@@ -43,6 +44,8 @@ def arguments():
     parser.add_argument("--total-ms", type=float, default=3000)
     parser.add_argument("--json", action="store_true", help="emit summary and raw samples")
     args = parser.parse_args()
+    if args.precision != "fp32" and not args.scratch:
+        parser.error("fp16 and int8 require --scratch")
     if args.attention != "torch" and (args.device != "mps" or args.page_size is None):
         parser.error("Metal attention requires --device mps and --page-size")
     if args.preempt and args.step_tokens is None:
@@ -108,7 +111,7 @@ async def main(args):
             runner = await asyncio.to_thread(
                 TorchRunner.load, checkpoint, device=args.device,
                 use_cache=not args.no_cache, preallocate=args.preallocate,
-                local_files_only=args.offline, scratch=args.scratch,
+                precision=args.precision, local_files_only=args.offline, scratch=args.scratch,
             )
             if args.batch_size is None:
                 provider = PyTorchProvider(runner)
