@@ -8,9 +8,13 @@ from huggingface_hub import hf_hub_download
 from safetensors import safe_open
 
 from inference_engine.llama import LlamaDecoder, LlamaSpec
+from inference_engine.quantization import quantize_projections
 
 
-def load_llama(name: str, *, local_files_only: bool = False) -> LlamaDecoder:
+def load_llama(name: str, *, local_files_only: bool = False, precision="fp32") -> LlamaDecoder:
+    if precision not in ("fp32", "fp16", "int8"):
+        raise ValueError("precision must be fp32, fp16 or int8")
+
     def resolve(filename):
         if Path(name).is_dir():
             return Path(name) / filename
@@ -26,9 +30,21 @@ def load_llama(name: str, *, local_files_only: bool = False) -> LlamaDecoder:
             target = key.removeprefix("model.")
             if target in state:
                 raise ValueError(f"duplicate parameter: {target}")
-            state[target] = source.get_tensor(key).float()
+            state[target] = source.get_tensor(key)
+            if not state[target].is_floating_point():
+                raise ValueError(f"expected floating-point checkpoint tensor: {target}")
     if spec.tie_word_embeddings and "lm_head.weight" in state:
         if not torch.equal(state.pop("lm_head.weight"), state["embed_tokens.weight"]):
             raise ValueError("checkpoint contains conflicting tied weights")
     decoder.load_state_dict(state, strict=True, assign=True)
-    return decoder.requires_grad_(False).eval()
+    state.clear()
+    decoder.requires_grad_(False)
+    if precision == "int8":
+        quantize_projections(decoder.layers)
+    # Keep the original rotary frequencies in FP32, including on long contexts.
+    dtype = torch.float32 if precision == "fp32" else torch.float16
+    for child in decoder.children():
+        child.to(dtype=dtype)
+    if dtype == torch.float16 and any(not p.isfinite().all() for p in decoder.parameters()):
+        raise ValueError("checkpoint has non-finite weights after FP16 conversion")
+    return decoder.eval()
