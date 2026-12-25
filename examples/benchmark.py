@@ -18,6 +18,8 @@ def arguments():
     backend = parser.add_mutually_exclusive_group()
     backend.add_argument("--model", help="Ollama model name (default uses offline Echo)")
     backend.add_argument("--torch-model", help="Transformers model ID or local directory")
+    parser.add_argument("--speculative-tokens", type=int, help="verify up to K draft tokens")
+    parser.add_argument("--draft-model", help="optional compatible scratch model instead of n-grams")
     parser.add_argument("--precision", choices=("fp32", "fp16", "int8"), default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--scratch", action="store_true", help="use the in-repo Llama decoder")
@@ -44,8 +46,16 @@ def arguments():
     parser.add_argument("--total-ms", type=float, default=3000)
     parser.add_argument("--json", action="store_true", help="emit summary and raw samples")
     args = parser.parse_args()
+    if args.draft_model and not args.speculative_tokens:
+        parser.error("--draft-model requires --speculative-tokens")
+    if args.speculative_tokens is not None and (
+        args.speculative_tokens < 1 or not args.preallocate or not args.scratch
+    ):
+        parser.error("positive --speculative-tokens requires --scratch --preallocate")
     if args.precision != "fp32" and not args.scratch:
         parser.error("fp16 and int8 require --scratch")
+    if args.speculative_tokens and args.batch_size is not None:
+        parser.error("speculative decoding currently runs without --batch-size")
     if args.attention != "torch" and (args.device != "mps" or args.page_size is None):
         parser.error("Metal attention requires --device mps and --page-size")
     if args.preempt and args.step_tokens is None:
@@ -113,6 +123,13 @@ async def main(args):
                 use_cache=not args.no_cache, preallocate=args.preallocate,
                 precision=args.precision, local_files_only=args.offline, scratch=args.scratch,
             )
+            if args.speculative_tokens:
+                from inference_engine.speculative import SpeculativeRunner
+
+                runner = await asyncio.to_thread(
+                    SpeculativeRunner.from_target, runner, args.speculative_tokens,
+                    draft_model=args.draft_model, precision=args.precision, local_files_only=args.offline,
+                )
             if args.batch_size is None:
                 provider = PyTorchProvider(runner)
             else:
