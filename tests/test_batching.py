@@ -619,6 +619,22 @@ class PreemptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.provider.pool.prefix.requests, 2)
         self.assertTrue(all(parent is None for parent, _ in self.provider.pool.prefix.edges))
 
+    async def test_seed_survives_preemption_and_mixed_greedy_rows(self):
+        self.runner.eos = set()  # Force both rows to grow beyond the shared pool.
+        engine = self.setup_engine()
+        requests = [TextRequest("chat", prompt, max_tokens=15, temperature=.8,
+                                seed=seed, top_k=4, top_p=.95)
+                    for prompt, seed in (("a", 0), ("b", 41))]
+        serial = [await engine.infer(request) for request in requests]
+        mixed = await asyncio.gather(*(engine.infer(r) for r in reversed(requests)))
+        self.assertEqual(self.provider.resumptions, 1)
+        self.assertEqual([r.output for r in serial], [r.output for r in reversed(mixed)])
+        greedy = TextRequest("chat", "c", max_tokens=3, temperature=0, seed=42, top_k=2)
+        first, second = await asyncio.gather(engine.infer(requests[0]), engine.infer(greedy))
+        self.assertEqual(first.output, serial[0].output)
+        self.assertEqual(second.output, (await engine.infer(InferenceRequest(
+            "chat", "c", max_tokens=3))).output)
+
     async def test_sampling_never_repeated(self):
         engine = self.setup_engine()
         with patch("inference_engine.batch_decoder.select_token", side_effect=[1, 2, 3] * 10) as draw:
