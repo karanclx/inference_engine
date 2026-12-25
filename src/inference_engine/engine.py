@@ -8,12 +8,16 @@ from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from math import isfinite
 from time import perf_counter
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
-from inference_engine.errors import EngineBusyError, InferenceTimeoutError, ProviderError
+from inference_engine.errors import EngineBusyError, InferenceTimeoutError, PromptLimitError, ProviderError
 from inference_engine.models import InferenceRequest, InferenceResponse, ModelSpec, StreamEvent
 from inference_engine.provider import Provider, ProviderResult, StreamingProvider
 from inference_engine.registry import ModelRegistry
+
+
+if TYPE_CHECKING:
+    from inference_engine.metrics import ServingMetrics
 
 
 class InferenceEngine:
@@ -27,6 +31,7 @@ class InferenceEngine:
         timeout_seconds: float = 60.0,
         max_concurrency: int = 100,
         max_queue_size: int = 100,
+        metrics: ServingMetrics | None = None,
     ) -> None:
         if (
             type(timeout_seconds) not in (float, int)
@@ -39,6 +44,7 @@ class InferenceEngine:
         if type(max_queue_size) is not int or max_queue_size < 0:
             raise ValueError("max_queue_size must be a nonnegative integer")
         self._admission_limit = max_concurrency + max_queue_size
+        self.metrics = metrics
         self._pending = 0
         self._registry = registry
         self._providers = dict(providers)
@@ -65,21 +71,41 @@ class InferenceEngine:
     @asynccontextmanager
     async def _admit(self) -> AsyncIterator[tuple[float, float]]:
         # On a single event loop no other task can run between check and increment.
+        metrics = self.metrics
         if self._pending >= self._admission_limit:
+            if metrics:
+                metrics.requests.labels("busy").inc()
             raise EngineBusyError("inference capacity exhausted")
         started = perf_counter()
         self._pending += 1
+        admitted = None
+        outcome = "cancelled"
+        if metrics:
+            metrics.waiting.inc()
         try:
             async with asyncio.timeout(self._timeout_seconds):
                 async with self._capacity:
-                    yield started, perf_counter()
+                    admitted = perf_counter()
+                    if metrics:
+                        metrics.waiting.dec()
+                        metrics.active.inc()
+                        metrics.queue.observe(admitted - started)
+                    yield started, admitted
+            outcome = "success"
         except (TimeoutError, InferenceTimeoutError) as exc:
+            outcome = "timeout"
             raise InferenceTimeoutError("inference request timed out") from exc
         except Exception as exc:
+            outcome = "invalid" if isinstance(exc, PromptLimitError) else "error"
             # Even adapter-defined ProviderError messages may contain secrets.
             raise ProviderError("provider request failed") from exc
         finally:
             self._pending -= 1
+            if metrics:
+                (metrics.waiting if admitted is None else metrics.active).dec()
+                metrics.requests.labels(outcome).inc()
+                if outcome == "success":
+                    metrics.duration.observe(perf_counter() - started)
 
     async def infer(self, request: InferenceRequest) -> InferenceResponse:
         request, model, provider = self._resolve(request)
@@ -88,6 +114,8 @@ class InferenceEngine:
             if not isinstance(result, ProviderResult):
                 raise TypeError("expected ProviderResult")
 
+        if self.metrics:
+            self.metrics.completed(result.usage)
         return InferenceResponse(
             request_id=request.request_id,
             model=model.name,
@@ -115,12 +143,14 @@ class InferenceEngine:
             try:
                 async with self._admit() as (started, admitted):
                     final = await _pump(
-                        provider, request, model, started, admitted, events
+                        provider, request, model, started, admitted, events, self.metrics
                     )
             except (Exception, asyncio.CancelledError) as exc:
                 if not closing:
                     await events.put(exc)
             else:
+                if self.metrics:
+                    self.metrics.completed(final.usage)
                 # The runtime is finished. Release capacity before final delivery.
                 await events.put(final)
 
@@ -150,6 +180,7 @@ async def _pump(
     started: float,
     admitted: float,
     events: asyncio.Queue[StreamEvent | BaseException],
+    metrics: ServingMetrics | None = None,
 ) -> StreamEvent:
     first = previous = None
     async with aclosing(provider.stream(request, model)) as source:
@@ -166,6 +197,8 @@ async def _pump(
             if text:
                 if first is None:
                     first = elapsed
+                    if metrics:
+                        metrics.first.observe(first / 1000)
                 if previous is not None:
                     gap = elapsed - previous
                 previous = elapsed
