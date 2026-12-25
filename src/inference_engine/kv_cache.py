@@ -99,6 +99,12 @@ class StaticKVCache:
         target.commit(width)
         return target
 
+    def truncate(self, length):
+        """Discard a speculative suffix. The next append overwrites stale slots."""
+        if not self._layers or type(length) is not int or not 0 <= length <= self.length:
+            raise ValueError("invalid KV rollback")
+        self._length = length
+
     def reset(self):
         if not self._layers:
             raise ValueError("KV cache is closed")
