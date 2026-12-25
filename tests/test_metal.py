@@ -112,3 +112,28 @@ class MetalTests(unittest.TestCase):
         plan = MetalPlan(pool, [[0]], [1], [1], 1, True)
         with self.assertRaises(ValueError):
             plan(torch.zeros(1, 4, 1, 32, device="mps"), pool.layers[0])
+
+    def test_half_pages_and_int8_projections(self):
+        from inference_engine.quantization import quantize_projections
+
+        for quantized in (False, True):
+            model = decoder()
+            if quantized:
+                quantize_projections(model.layers)
+            for child in model.children():
+                child.half()
+            model.to("mps")
+            ids = torch.arange(133, device="mps").remainder(41)[None, :]
+            reference = model(ids).logits
+            for mode in ("metal", "metal-decode"):
+                pool = PagePool(model, 144, 16, attention=mode)
+                self.assertEqual(pool.layers[0].dtype, torch.float16)
+                cache = PagedKVCache(pool, [132], chunked=True)
+                start = 0
+                for end in (7, 132, 133):
+                    result = model(ids[:, start:end], use_cache=True, past_key_values=cache)
+                    self.assertTrue(result.logits.isfinite().all())
+                    torch.testing.assert_close(result.logits, reference[:, start:end],
+                                               rtol=0.005, atol=0.08)
+                    start = end
+                cache.close()
