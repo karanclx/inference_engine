@@ -48,7 +48,11 @@ for chunk in client.completions.create(
 
 For repeatable sampling, pass `temperature=0.8, seed=42, top_p=0.9` and
 optionally `extra_body={"top_k": 50}` to the client call.
-[Sampling order and performance](NOTES.md#23-per-request-sampling).
+[Sampling order](NOTES.md#23-per-request-sampling) · [Faster top-p sampling](NOTES.md#24-lossless-top-p-sorting)
+
+The engine automatically accelerates full-vocabulary top-p sorting when
+the scores fit exactly in FP16. To try it, use `top_p=0.9` with positive
+temperature and omit `top_k`.
 
 Add `--enable-metrics` to expose queue, latency, token and KV cache metrics
 at `http://127.0.0.1:8000/metrics`. [Prometheus queries and overhead](NOTES.md#21-serving-metrics).
