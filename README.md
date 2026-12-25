@@ -38,6 +38,17 @@ python examples/pytorch.py --scratch --preallocate --offline --device mps --prec
 python examples/benchmark_precision.py --offline --device mps --attention metal-decode
 ```
 
+### Verify several draft tokens at once
+
+Use `--speculative-tokens 4` for request-local n-gram proposals. Add
+`--draft-model PATH` to use a compatible smaller Llama instead. This path
+uses a single preallocated stream. [Algorithm and tradeoffs](NOTES.md#19-speculative-decoding).
+
+```sh
+python examples/pytorch.py --scratch --preallocate --offline --speculative-tokens 4 "Item 1: check the logs. Item 2: check the logs. Item"
+python examples/benchmark_speculative.py --offline --device mps
+```
+
 ## How it works
 
 | Component | What it does |
