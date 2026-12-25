@@ -1,0 +1,80 @@
+"""Serve one resident checkpoint on localhost with an OpenAI-compatible text API."""
+
+import argparse
+import os
+
+from aiohttp import web
+
+from inference_engine import InferenceEngine, ModelRegistry, ModelSpec
+from inference_engine.http_api import create_app
+
+
+def arguments(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
+    source.add_argument("--echo", action="store_true", help="offline transport check without weights")
+    parser.add_argument("--served-model-name", default="local")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
+    parser.add_argument("--precision", choices=("fp32", "fp16", "int8"), default="fp32")
+    parser.add_argument("--attention", choices=("torch", "metal", "metal-decode"), default="torch")
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--batch-tokens", type=int, default=4096)
+    parser.add_argument("--page-size", type=int, default=16)
+    parser.add_argument("--step-tokens", type=int)
+    parser.add_argument("--preempt", action="store_true")
+    parser.add_argument("--prefix-cache", action="store_true")
+    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--slots", type=int, default=8)
+    parser.add_argument("--queue", type=int, default=32)
+    parser.add_argument("--timeout", type=float, default=120)
+    args = parser.parse_args(argv)
+    if args.attention != "torch" and args.device != "mps":
+        parser.error("Metal attention requires MPS")
+    if args.preempt and not args.step_tokens:
+        parser.error("--preempt requires --step-tokens")
+    if args.page_size < 1 or args.batch_tokens < 1 or args.batch_tokens % args.page_size:
+        parser.error("choose a positive batch token budget divisible by the page size")
+    return args
+
+
+def build_engine(args):
+    tokenizer = None
+    if args.echo:
+        from inference_engine.providers.echo import EchoProvider
+
+        provider = EchoProvider()
+    else:
+        from inference_engine.providers.continuous import ContinuousBatchProvider
+        from inference_engine.torch_runner import TorchRunner
+
+        runner = TorchRunner.load(
+            args.model, scratch=True, preallocate=True, device=args.device,
+            precision=args.precision, local_files_only=args.offline,
+        )
+        tokenizer = runner.tokenizer
+        provider = ContinuousBatchProvider(
+            runner, max_batch_size=args.batch_size, max_batch_tokens=args.batch_tokens,
+            page_size=args.page_size, max_step_tokens=args.step_tokens, preempt=args.preempt,
+            prefix_cache=args.prefix_cache, attention=args.attention,
+        )
+    model = ModelSpec(args.served_model_name, "local", "echo" if args.echo else args.model,
+                      args.max_tokens)
+    engine = InferenceEngine(
+        ModelRegistry([model]), {"local": provider}, max_concurrency=args.slots,
+        max_queue_size=args.queue, timeout_seconds=args.timeout,
+    )
+    return engine, model, tokenizer
+
+
+def main():
+    args = arguments()
+    engine, model, tokenizer = build_engine(args)
+    app = create_app(engine, model, tokenizer=tokenizer, api_key=os.getenv("INFERENCE_API_KEY"))
+    web.run_app(app, host="127.0.0.1", port=args.port, handler_cancellation=True, access_log=None)
+
+
+if __name__ == "__main__":
+    main()
