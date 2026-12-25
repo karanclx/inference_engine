@@ -22,6 +22,7 @@ class _Job:
     output: asyncio.Queue[str | ProviderResult | Exception]
     active: bool = True
     stop: StopBuffer | None = None
+    bypasses: int = 0
 
 
 class DynamicBatchProvider(PyTorchProvider):
