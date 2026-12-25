@@ -23,10 +23,10 @@ class PagePool:
             from inference_engine.metal_attention import shaders
 
             weight = model.embed_tokens.weight
-            if (weight.device.type != "mps" or weight.dtype != torch.float32
+            if (weight.device.type != "mps" or weight.dtype not in (torch.float16, torch.float32)
                     or model.config.head_dim != 64):
-                raise ValueError("Metal attention requires MPS, FP32 and head_dim=64")
-            shaders()
+                raise ValueError("Metal attention requires MPS, FP16 or FP32 and head_dim=64")
+            shaders(weight.dtype)
         self.prefix = PrefixCache(page_size) if prefix_cache else None
         self.model = model
         self.size = page_size
