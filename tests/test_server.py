@@ -26,6 +26,7 @@ class Local:
         self.waiting = asyncio.Event()
 
     async def generate(self, request, model):
+        self.last_request = request
         if request.prompt == "limit":
             raise PromptLimitError("secret token count")
         return ProviderResult("hello 🪐", "length", {"prompt_tokens": 4, "completion_tokens": 2})
@@ -125,6 +126,20 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             res = await client.post("/v1/chat/completions", json=dict(model="local", messages=messages))
             self.assertEqual(res.status, 400)
 
+    async def test_sampling_options_on_both_endpoints(self):
+        client = await self.serve(tokenizer=Mock(chat_template=None))
+        for path, inputs in (("completions", {"prompt": "hello"}),
+                             ("chat/completions", {"messages": [{"role": "user", "content": "hi"}]})):
+            body = dict(model="local", temperature=.8, seed=0, top_p=.9, top_k=50, **inputs)
+            for key, value in (("top_k", False), ("seed", 2**63), ("top_p", 0)):
+                response = await client.post("/v1/" + path, json={**body, key: value})
+                self.assertEqual(response.status, 400)
+                self.assertEqual((await response.json())["error"]["param"], key)
+            response = await client.post("/v1/" + path, json=body)
+            self.assertEqual(response.status, 200)
+            req = self.provider.last_request
+            self.assertEqual((req.temperature, req.seed, req.top_p, req.top_k), (.8, 0, .9, 50))
+
     async def test_template_and_output_limits(self):
         tokenizer = Mock(chat_template="available")
         tokenizer.apply_chat_template.return_value = "formatted"
@@ -167,6 +182,11 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         engine, model, tokenizer = build_engine(arguments(["--echo"]))
         self.assertIsNone(tokenizer)
         async with TestClient(TestServer(create_app(engine, model))) as client:
+            rejected = await client.post("/v1/completions", json={
+                "model": "local", "prompt": "hello", "seed": 0,
+            })
+            self.assertEqual(rejected.status, 400)
+            self.assertEqual((await rejected.json())["error"]["param"], "seed")
             res = await client.post("/v1/chat/completions", json={
                 "model": "local", "messages": [{"role": "user", "content": "hi"}],
             })
