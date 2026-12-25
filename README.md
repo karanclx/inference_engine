@@ -134,6 +134,10 @@ boundary because it retains prompt state. [Design and results](NOTES.md#14-prefi
 python examples/benchmark_prefix.py --offline
 ```
 
+For interleaved document requests, try `inference-serve --prefix-cache --schedule-policy lpm`.
+The scheduler can move cache hits ahead of misses. FIFO remains the default.
+[Fairness and benchmarks](NOTES.md#22-cache-aware-scheduling).
+
 ### Handle KV memory pressure
 
 Set `preempt=True` with `page_size` and `max_step_tokens` to admit requests
