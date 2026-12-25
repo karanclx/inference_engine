@@ -1,0 +1,118 @@
+"""OpenAI-style text endpoints around a single resident inference engine."""
+
+import asyncio
+import hmac
+import json
+import time
+
+from aiohttp import web
+
+from inference_engine.errors import (
+    EngineBusyError, InferenceTimeoutError, PromptLimitError, ProviderError,
+)
+from inference_engine.openai_protocol import APIError, parse_completion
+
+
+def translate(exc):
+    if isinstance(exc, APIError):
+        return exc
+    if isinstance(exc, EngineBusyError):
+        return APIError("Inference queue is full.", status=429, code="server_busy")
+    if isinstance(exc, InferenceTimeoutError):
+        return APIError("Inference timed out.", status=504, code="timeout")
+    if isinstance(exc, ProviderError) and isinstance(exc.__cause__, PromptLimitError):
+        return APIError("Input and output exceed the token budget.", code="context_length_exceeded")
+    if isinstance(exc, web.HTTPException):
+        return APIError(exc.reason, status=exc.status, code="http_error")
+    return APIError("Inference failed.", status=500, code="server_error")
+
+
+async def stream_response(http, engine, call):
+    response = web.StreamResponse(headers={
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+        "X-Request-ID": call.request.request_id,
+    })
+
+    async def send(data):
+        await response.write(("data: " + json.dumps(data, allow_nan=False) + "\n\n").encode())
+
+    async with engine.stream(call.request) as events:
+        # Admission and first-forward failures must still be ordinary HTTP errors.
+        event = await anext(events)
+        await response.prepare(http)
+        try:
+            if call.chat:
+                await send(call.response(role=True))
+            while True:
+                if event.delta:
+                    await send(call.response(event.delta))
+                if event.done:
+                    await send(call.response(reason=event.finish_reason))
+                    if call.include_usage:
+                        await send(call.response(counts=event.usage, usage_only=True))
+                    break
+                event = await anext(events)
+        except ConnectionError:
+            raise
+        except Exception as exc:
+            await send(translate(exc).payload)
+        await response.write(b"data: [DONE]\n\n")
+    return response
+
+
+def create_app(engine, model, *, tokenizer=None, api_key=None):
+    """Serve one public alias. Enable aiohttp handler cancellation when hosting."""
+    created = int(time.time())
+    info = dict(id=model.name, object="model", created=created, owned_by="local")
+    expected = f"Bearer {api_key}".encode() if api_key else None
+
+    @web.middleware
+    async def guard(request, handler):
+        try:
+            if expected and request.path != "/health":
+                supplied = request.headers.get("Authorization", "").encode()
+                if not hmac.compare_digest(supplied, expected):
+                    raise APIError("Invalid API key.", status=401, code="invalid_api_key")
+            return await handler(request)
+        except ConnectionError:
+            raise
+        except Exception as exc:
+            error = translate(exc)
+            return web.json_response(error.payload, status=error.status)
+
+    async def health(request):
+        return web.json_response({"status": "ok"})
+
+    async def models(request):
+        return web.json_response({"object": "list", "data": [info]})
+
+    async def retrieve(request):
+        if request.match_info["name"] != model.name:
+            raise APIError("Model not found.", "model", status=404, code="model_not_found")
+        return web.json_response(info)
+
+    async def complete(request):
+        if request.content_type != "application/json":
+            raise APIError("Expected application/json.", status=415, code="invalid_content_type")
+        try:
+            body = json.loads((await request.read()).decode("utf-8"))
+        except (ValueError, RecursionError):
+            raise APIError("Malformed JSON.", code="invalid_json") from None
+        call = await asyncio.to_thread(parse_completion, body, model,
+                                       request.path == "/v1/chat/completions", tokenizer)
+        if call.stream:
+            return await stream_response(request, engine, call)
+        result = await engine.infer(call.request)
+        return web.json_response(call.response(result.output, result.finish_reason, result.usage),
+                                 headers={"X-Request-ID": result.request_id})
+
+    app = web.Application(middlewares=[guard], client_max_size=1024 * 1024)
+    app.add_routes([
+        web.get("/health", health),
+        web.get("/v1/models", models),
+        web.get("/v1/models/{name:.+}", retrieve),
+        web.post("/v1/completions", complete),
+        web.post("/v1/chat/completions", complete),
+    ])
+    return app
