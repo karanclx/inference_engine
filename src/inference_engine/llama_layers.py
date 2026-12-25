@@ -1,4 +1,4 @@
-"""FP32 Llama operations for unpadded or left-padded sequences, expressed in PyTorch."""
+"""Mixed-precision Llama operations for unpadded or left-padded sequences, expressed in PyTorch."""
 
 import torch
 from torch import nn
@@ -16,8 +16,10 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x):
-        mean_square = x.square().mean(dim=-1, keepdim=True)
-        return (x * torch.rsqrt(mean_square + self.eps)) * self.weight
+        values = x.float()
+        mean_square = values.square().mean(dim=-1, keepdim=True)
+        normalized = values * torch.rsqrt(mean_square + self.eps)
+        return normalized.to(x.dtype) * self.weight
 
 
 def rotary_tables(positions, inv_freq):
@@ -71,6 +73,9 @@ class GroupedAttention(nn.Module):
 
         # Fold each group of Q heads into rows so no KV heads are duplicated.
         # Only materialize scores for a bounded number of query positions.
+        # Preserve FP32 dot products and softmax without widening stored KV.
+        present = (k, v)
+        q, k, v = q.float(), k.float(), v.float()
         offset = k.size(2) - length
         chunks = []
         for start in range(0, length, 128):
@@ -93,7 +98,7 @@ class GroupedAttention(nn.Module):
             chunks.append(context.reshape(batch, -1, size, self.dim))
         context = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
         merged = context.transpose(1, 2).reshape(batch, length, -1)
-        return self.o_proj(merged), (k, v)
+        return self.o_proj(merged.to(x.dtype)), present
 
 
 class SwiGLU(nn.Module):
