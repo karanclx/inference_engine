@@ -2,6 +2,8 @@
 
 import torch
 
+from inference_engine.logit_sort import stable_descending
+
 
 def distribution(logits, temperature, top_k, top_p):
     """Return normalized weights and an optional map back to vocabulary IDs."""
@@ -12,7 +14,7 @@ def distribution(logits, temperature, top_k, top_p):
         # ties by token ID so a different subset cannot enter the nucleus.
         values, ids = scores.topk(top_k + 1)
         if values[top_k - 1] == values[top_k]:
-            values, ids = scores.sort(descending=True, stable=True)
+            values, ids = stable_descending(scores)
         elif top_p < 1 and (values[1:top_k] == values[:top_k - 1]).any():
             # A nucleus can also split a tie inside the retained set.
             ids = ids[:top_k].sort().values
@@ -20,7 +22,7 @@ def distribution(logits, temperature, top_k, top_p):
             ids = ids[order]
         scores, ids = values[:top_k], ids[:top_k]
     elif top_p < 1:
-        scores, ids = scores.sort(descending=True, stable=True)
+        scores, ids = stable_descending(scores)
 
     weights = torch.softmax((scores - scores.max()) / max(temperature, 1e-38), dim=0)
     if top_p < 1:
