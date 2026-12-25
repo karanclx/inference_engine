@@ -113,10 +113,11 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
     def test_scrape_reads_live_scheduler_state(self):
         prefix = SimpleNamespace(requests=5, hits=3, reused_tokens=48, evictions=1)
         pool = SimpleNamespace(count=8, available=6, reserved_bytes=1024, prefix=prefix)
-        provider = SimpleNamespace(pool=pool, preemptions=2, recomputed_tokens=9)
+        provider = SimpleNamespace(pool=pool, preemptions=2, recomputed_tokens=9, prefix_promotions=4)
         self.metrics = ServingMetrics(provider)
         self.assertEqual(self.value("kv_available_pages"), 6)
         pool.available = 8
         self.assertEqual(self.value("kv_available_pages"), 8)
         self.assertEqual(self.value("prefix_hits_total"), 3)
+        self.assertEqual(self.value("prefix_promotions_total"), 4)
         self.assertEqual(self.value("preemptions_total"), 2)
