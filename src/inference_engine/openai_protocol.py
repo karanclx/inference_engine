@@ -4,7 +4,7 @@ import time
 from dataclasses import dataclass, field
 from uuid import uuid4
 
-from inference_engine.text_generation import TextRequest
+from inference_engine.text_generation import TextRequest, invalid_sampling_field
 
 
 class APIError(Exception):
@@ -86,6 +86,7 @@ def parse_completion(body, model, chat, tokenizer=None):
     if not isinstance(body, dict):
         raise APIError("Expected a JSON object.")
     allowed = {"model", "max_tokens", "stream", "stream_options", "temperature", "n", "user", "stop"}
+    allowed.update({"top_k", "top_p", "seed"})
     allowed.update({"messages", "max_completion_tokens"} if chat else {"prompt"})
     for key, value in body.items():
         if key not in allowed and value is not None:
@@ -113,6 +114,17 @@ def parse_completion(body, model, chat, tokenizer=None):
     temperature = body.get("temperature")
     if temperature is not None and (type(temperature) not in (int, float) or not 0 <= temperature <= 2):
         raise APIError("Expected a temperature between 0 and 2.", "temperature")
+    top_k = 0 if body.get("top_k") is None else body["top_k"]
+    top_p = 1.0 if body.get("top_p") is None else body["top_p"]
+    seed = body.get("seed")
+    invalid = invalid_sampling_field(top_k, top_p, seed)
+    if invalid:
+        raise APIError({"top_k": "Expected a nonnegative integer.",
+                        "top_p": "Expected a number in (0, 1].",
+                        "seed": "Expected a signed 64-bit integer."}[invalid], invalid)
+    if tokenizer is None and (top_k or top_p < 1 or seed is not None):
+        field = "top_k" if top_k else "top_p" if top_p < 1 else "seed"
+        raise APIError("Sampling controls require a local model.", field)
     stops = body.get("stop")
     if stops is None:
         stops = []
@@ -129,7 +141,7 @@ def parse_completion(body, model, chat, tokenizer=None):
         prompt, special = text(body.get("prompt"), "prompt"), True
     request = TextRequest(
         model.name, prompt, max_tokens=limit, temperature=temperature, stop=tuple(stops),
-        add_special_tokens=special,
+        add_special_tokens=special, top_k=top_k, top_p=top_p, seed=seed,
         request_id=("chatcmpl-" if chat else "cmpl-") + uuid4().hex,
     )
     return Completion(request, chat, stream, bool(options and options.get("include_usage")))
