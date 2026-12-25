@@ -20,3 +20,7 @@ class InferenceTimeoutError(ProviderError):
 
 class EngineBusyError(InferenceEngineError):
     """All active and waiting slots are occupied. No provider call was made."""
+
+
+class PromptLimitError(ValueError):
+    """Tokenized input and requested output exceed the serving budget."""
