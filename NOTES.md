@@ -1681,3 +1681,91 @@ alternating order. In each interleaved burst four promotions enabled
 deliberate cache pressure. The unique control showed little change.
 Longer generations, a larger cache or an empty queue leave less room
 for improvement. [Raw samples](benchmarks/schedule_smollm2_m4.json).
+
+## 23. Per-request sampling
+
+With a shared random generator, an unrelated request can consume the
+draw that would otherwise select your next token. This complicates
+experiments comparing prompts or scheduler changes. A seed now creates
+a private generator for each submitted job. Top-k and nucleus sampling
+also give callers explicit control over the tail of the distribution.
+
+The [vLLM sampling parameters](https://docs.vllm.ai/en/latest/api/vllm/sampling_params/)
+and [SGLang sampling controls](https://docs.sglang.io/docs/basic_usage/sampling_params)
+informed the interface. The local defaults preserve existing behavior.
+Use the [server quickstart](README.md#serve-the-model-locally) and try this
+with the same client.
+
+```python
+response = client.completions.create(
+    model="local", prompt="Once upon a time", max_tokens=24,
+    temperature=0.8, seed=42, top_p=0.9, extra_body={"top_k": 50},
+)
+print(response.choices[0].text)
+```
+
+Chat and text completions accept the same options, including streams.
+The SDK passes the local top-k extension through `extra_body`. In Python,
+use [TextRequest](src/inference_engine/text_generation.py) with the dynamic
+or continuous batch provider. These controls are scoped to the batched
+backend. Echo, standalone generation and speculative decoding have separate
+interfaces.
+
+### How one token is selected
+
+1. Zero or omitted temperature stays greedy, including when a seed is set.
+   For positive temperature the original temperature-only call still uses
+   the existing device sampler when all new options are inactive.
+2. [RowSampler](src/inference_engine/sampling.py) keeps the k highest logits.
+   Zero disables this cap. Values at least as large as the vocabulary retain
+   all tokens. Equal scores at a filtering boundary favor lower token IDs.
+3. Compute FP32 softmax after subtracting the maximum and dividing by
+   temperature. For top-p in (0, 1), retain the smallest descending prefix
+   whose cumulative probability reaches p, including the crossing token.
+   Renormalize before drawing. The default of 1 disables this step.
+4. For example, probabilities 0.4, 0.3, 0.2 and 0.1 with top-p 0.55 retain
+   two tokens. Apply top-k 2 first and the largest probability becomes
+   0.4 / 0.7, already above 0.55. Only one token remains. Changing k can
+   change the output distribution even when p stays fixed.
+
+The [provider](src/inference_engine/providers/batched.py) attaches the
+generator to the job's input row. [BatchDecoder](src/inference_engine/batch_decoder.py)
+keeps the same row when compacting or refilling a batch. Replaying KV
+history consumes no new draws until the next prediction. A signed 64-bit
+seed, including zero, initializes a CPU PyTorch generator. Without a seed,
+filtered sampling uses the shared CPU generator. Model computations still
+run on the selected device. A fully controlled batch copies logits to the
+host once per step.
+
+A seed isolates random draws. Floating-point changes from batch shapes,
+kernels, precision or library versions can still alter the distribution.
+Compare runs on a fixed configuration. Tests cover exact probability
+boundaries, RNG isolation, mixed greedy and sampled rows, forced preemption
+and validation on both HTTP endpoints.
+
+### Benchmark against temperature-only sampling
+
+```sh
+python examples/benchmark_sampling.py --offline --device mps --precision fp16 --attention metal-decode
+```
+
+The [benchmark](examples/benchmark_sampling.py) runs one resident SmolLM2-135M
+on Apple M4 through the paged continuous provider. Each wave generates
+24 tokens per request at temperature 0.8. The baseline uses the original
+temperature sampler. After a warm-up round, eight measured rounds rotate
+the mode order. Results are median aggregate output tokens per second.
+
+| Sampling mode | 1 request | 4 concurrent requests |
+| --- | ---: | ---: |
+| Original temperature only | 143.2 | 455.0 |
+| Seeded, full vocabulary | 134.1 | 374.6 |
+| Seeded, top-p 0.9 | 97.4 | 192.7 |
+| Seeded, top-k 50 then top-p 0.9 | 129.3 | 370.4 |
+
+At four requests, combined filtering was 18.6% slower than the original
+path. Full-vocabulary nucleus sampling sorts the entire vocabulary on
+the CPU. A top-k cap usually reduces that sort to a small subset, at
+the cost of changing the distribution. Host transfers and row-wise CPU
+sampling remain optimization targets. The benchmark verifies repeated
+text, usage and finish reasons within each seeded configuration. Different
+distributions can produce different text. [Raw measurements](benchmarks/sampling_smollm2_m4.json).
