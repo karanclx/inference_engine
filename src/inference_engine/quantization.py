@@ -1,0 +1,48 @@
+"""Symmetric, per-output-channel INT8 weights with FP16 activations."""
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+class Int8Linear(nn.Module):
+    """A bias-free inference projection. No persistent floating-point weight copy."""
+
+    def __init__(self, weight):
+        super().__init__()
+        w = weight.detach().float()
+        peak = w.abs().amax(dim=1)
+        if not torch.isfinite(peak).all() or peak.max() > torch.finfo(torch.float16).max:
+            raise ValueError("weights must be finite and fit FP16")
+        # Avoid dividing a zero channel by zero. Use the scale as actually stored.
+        scale = (peak / 127).clamp_min(2 ** -24).half()
+        scale[peak == 0] = 1
+        codes = (w / scale.float()[:, None]).round().clamp_(-127, 127).to(torch.int8)
+        self.register_buffer("codes", codes.contiguous())
+        self.register_buffer("scale", scale)
+
+    def forward(self, x):
+        out_features, in_features = self.codes.shape
+        if x.dtype != torch.float16 or x.size(-1) != in_features:
+            raise ValueError("INT8 projection expects matching FP16 input")
+        # The ATen packed matmul is optional and has backend alignment constraints.
+        op = getattr(torch, "_weight_int8pack_mm", None)
+        if (op is not None and x.device.type in ("mps", "cpu")
+                and in_features % 32 == 0 and out_features % 32 == 0):
+            try:
+                y = op(x.reshape(-1, in_features).contiguous(), self.codes, self.scale)
+                return y.view(*x.shape[:-1], out_features)
+            except NotImplementedError:
+                pass
+        return F.linear(x, self.codes.to(x.dtype) * self.scale[:, None])
+
+
+def quantize_projections(layers):
+    """Convert only the attention and MLP linears of a loaded scratch decoder."""
+    for layer in layers:
+        for block in (layer.self_attn, layer.mlp):
+            for name, projection in block.named_children():
+                if isinstance(projection, nn.Linear):
+                    if projection.bias is not None:
+                        raise ValueError("expected bias-free decoder projections")
+                    setattr(block, name, Int8Linear(projection.weight))
