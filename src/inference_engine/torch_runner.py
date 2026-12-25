@@ -58,15 +58,17 @@ class TorchRunner:
     @classmethod
     def load(
         cls, name: str, *, device="cpu", use_cache=True, local_files_only=False, scratch=False,
-        preallocate=False,
+        preallocate=False, precision="fp32",
     ):
         """Load once at startup. Never execute custom repository code."""
+        if precision not in ("fp32", "fp16", "int8") or (precision != "fp32" and not scratch):
+            raise ValueError("use fp32, or select the scratch backend for fp16 or int8")
         options = dict(local_files_only=local_files_only, trust_remote_code=False)
         tokenizer = AutoTokenizer.from_pretrained(name, use_fast=True, **options)
         if scratch:
             from inference_engine.llama_weights import load_llama
 
-            model = load_llama(name, local_files_only=local_files_only)
+            model = load_llama(name, local_files_only=local_files_only, precision=precision)
         else:
             from transformers import AutoModelForCausalLM
 
