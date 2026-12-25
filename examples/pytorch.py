@@ -15,6 +15,13 @@ async def main(args):
         use_cache=not args.no_cache, preallocate=args.preallocate,
         precision=args.precision, local_files_only=args.offline, scratch=args.scratch,
     )
+    if args.speculative_tokens:
+        from inference_engine.speculative import SpeculativeRunner
+
+        runner = await asyncio.to_thread(
+            SpeculativeRunner.from_target, runner, args.speculative_tokens,
+            draft_model=args.draft_model, precision=args.precision, local_files_only=args.offline,
+        )
     registry = ModelRegistry([ModelSpec("local", "torch", args.model, args.max_tokens)])
     engine = InferenceEngine(
         registry, {"torch": PyTorchProvider(runner)}, max_concurrency=1,
@@ -27,7 +34,7 @@ async def main(args):
             if event.done:
                 print(flush=True)
                 print(
-                    f"{args.device} | cache={runner.use_cache} | {event.finish_reason} | "
+                    f"{args.device} | cache={not args.no_cache} | {event.finish_reason} | "
                     f"{dict(event.usage)} | total {event.elapsed_ms:.1f} ms",
                     file=sys.stderr,
                 )
@@ -37,6 +44,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prompt")
     parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
+    parser.add_argument("--speculative-tokens", type=int, help="verify up to K draft tokens")
+    parser.add_argument("--draft-model", help="optional compatible scratch model instead of n-grams")
     parser.add_argument("--precision", choices=("fp32", "fp16", "int8"), default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--max-tokens", type=int, default=32)
@@ -46,6 +55,12 @@ if __name__ == "__main__":
     parser.add_argument("--preallocate", action="store_true", help="reserve scratch KV storage once")
     parser.add_argument("--no-cache", action="store_true", help="recompute each prefix")
     args = parser.parse_args()
+    if args.draft_model and not args.speculative_tokens:
+        parser.error("--draft-model requires --speculative-tokens")
+    if args.speculative_tokens is not None and (
+        args.speculative_tokens < 1 or not args.preallocate or not args.scratch
+    ):
+        parser.error("positive --speculative-tokens requires --scratch --preallocate")
     if args.precision != "fp32" and not args.scratch:
         parser.error("fp16 and int8 require --scratch")
     if args.preallocate and (not args.scratch or args.no_cache):
