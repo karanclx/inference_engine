@@ -13,7 +13,12 @@ dependencies = []
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[project.scripts]
+inference-serve = "inference_engine.server:main"
+
 [project.optional-dependencies]
+server = ["aiohttp>=3.11,<4"]
+client = ["openai>=1.60,<3"]
 ollama = ["httpx>=0.27,<1"]
 pytorch = [
     "torch>=2.6,<3",
