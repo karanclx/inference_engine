@@ -7,6 +7,7 @@ from inference_engine.batch_decoder import BatchDecoder
 from inference_engine.paged_cache import PagePool
 from inference_engine.providers.batched import DynamicBatchProvider
 from inference_engine.providers.chunked import run_budgeted
+from inference_engine.providers.prefix_policy import prioritize
 
 
 class ContinuousBatchProvider(DynamicBatchProvider):
@@ -19,13 +20,19 @@ class ContinuousBatchProvider(DynamicBatchProvider):
 
     def __init__(
         self, runner, *, page_size=None, prefix_cache=False, max_step_tokens=None,
-        preempt=False, attention="torch", **options
+        preempt=False, attention="torch", schedule_policy="fifo", **options
     ):
         super().__init__(runner, **options)
         if attention != "torch" and page_size is None:
             raise ValueError("Metal attention requires paging")
         if prefix_cache and page_size is None:
             raise ValueError("prefix caching requires a page size")
+        if schedule_policy not in ("fifo", "lpm"):
+            raise ValueError("schedule_policy must be fifo or lpm")
+        if schedule_policy == "lpm" and not prefix_cache:
+            raise ValueError("lpm scheduling requires prefix caching")
+        self.schedule_policy = schedule_policy
+        self.prefix_promotions = 0
         if max_step_tokens is not None:
             if page_size is None or type(max_step_tokens) is not int or max_step_tokens < 1:
                 raise ValueError("max_step_tokens requires paging and a positive integer")
@@ -53,6 +60,10 @@ class ContinuousBatchProvider(DynamicBatchProvider):
             return self.pool.pages(len(row.ids) + (0 if self.preempt else row.limit - 1))
 
         available = self.pool.count - sum(cost(row) for row in rows)
+        if self.schedule_policy == "lpm":
+            self.prefix_promotions += prioritize(
+                self._pending, self.max_batch_size - len(rows), available, cost, self.pool.prefix
+            )
         count = 0
         for job in self._pending:
             available -= cost(job.row)
