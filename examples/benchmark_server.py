@@ -1,4 +1,4 @@
-"""Compare direct streams with the OpenAI SDK over an ephemeral local TCP server."""
+"""Compare direct vs SDK streams, or SDK metrics off vs on with --enable-metrics."""
 
 import asyncio
 import json
@@ -70,6 +70,7 @@ async def main(args):
     if args.echo or args.max_tokens < 24:
         raise ValueError("use a real checkpoint and allow at least 24 output tokens")
     engine, model, tokenizer = build_engine(args)
+    collector = engine.metrics
     app = create_app(engine, model, tokenizer=tokenizer, api_key="benchmark")
     server = web.AppRunner(app, handler_cancellation=True, access_log=None)
     await server.setup()
@@ -83,11 +84,14 @@ async def main(args):
             if (await client.models.list()).data[0].id != model.name:
                 raise AssertionError("model alias mismatch")
             for level in (1, 4):
-                runs = {"direct": [], "http_sdk": []}
+                modes = ("metrics_off", "metrics_on") if collector else ("direct", "http_sdk")
+                runs = {mode: [] for mode in modes}
                 expected = None
-                for i in range(7):
+                for i in range(11 if collector else 7):
                     for mode in (list(runs) if i % 2 == 0 else list(reversed(runs))):
-                        outputs, metrics = await measure(engine, client, model, level, mode == "http_sdk")
+                        # Switch only between fully consumed waves on this private server.
+                        engine.metrics = collector if mode == "metrics_on" else None
+                        outputs, metrics = await measure(engine, client, model, level, mode != "direct")
                         if expected is None:
                             expected = outputs
                         if outputs != expected:
@@ -99,7 +103,23 @@ async def main(args):
                                 for k, rows in runs.items()},
                     "samples": runs,
                 }
+            if collector:
+                # Include warm-ups. Scrape outside timed intervals.
+                from prometheus_client.parser import text_string_to_metric_families
+
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(f"http://127.0.0.1:{port}/metrics",
+                                           headers={"Authorization": "Bearer benchmark"}) as res:
+                        res.raise_for_status()
+                        samples = text_string_to_metric_families(await res.text())
+                        totals = {s.name: s.value for family in samples for s in family.samples
+                                  if not s.labels}
+                if (totals["inference_generated_tokens_total"] != 55 * 24
+                        or totals["inference_first_text_seconds_count"] != 55
+                        or totals["inference_kv_available_pages"] != totals["inference_kv_pages"]):
+                    raise AssertionError("unexpected stream accounting or unreleased KV pages")
     finally:
+        engine.metrics = collector
         await server.cleanup()
     print(json.dumps(dict(config=vars(args), torch=torch.__version__, openai=openai.__version__,
                           aiohttp=aiohttp.__version__, results=results), indent=2))
