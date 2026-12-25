@@ -1769,3 +1769,77 @@ the cost of changing the distribution. Host transfers and row-wise CPU
 sampling remain optimization targets. The benchmark verifies repeated
 text, usage and finish reasons within each seeded configuration. Different
 distributions can produce different text. [Raw measurements](benchmarks/sampling_smollm2_m4.json).
+
+## 24. Lossless top-p sorting
+
+Section 23 showed that full-vocabulary nucleus sampling was expensive.
+A cap of 50 tokens made it faster but could exclude tokens inside the
+nucleus. This change keeps the full vocabulary and optimizes the sorting
+step. The server selects the path automatically.
+
+[vLLM's top-k/top-p sampler](https://docs.vllm.ai/en/latest/api/vllm/v1/worker/gpu/sample/topk_topp_sampler/)
+identifies sorting as a bottleneck and separates optimized implementations
+from a reference path. [SGLang's sampling parameters](https://docs.sglang.io/docs/basic_usage/sampling_params)
+describe the cumulative probability rule for nucleus selection. Our
+implementation targets the CPU sort after the existing device transfer.
+The probability cutoff, tie order and random generator stay unchanged.
+
+### How the keys work
+
+The [decoder](src/inference_engine/llama.py) casts projection logits to
+FP32. With FP16 projection outputs, widening leaves the low 13 mantissa
+bits zero. This creates an opportunity to rank the original scores using
+smaller keys. [stable_descending](src/inference_engine/logit_sort.py)
+checks the actual values because model precision alone cannot establish
+that a row is safe to convert.
+
+1. Keep the stable PyTorch sort for small rows (under 4,096 elements),
+   non-CPU or non-FP32 inputs, and tensors requiring gradients. On eligible
+   rows, a bitwise OR rejects any nonzero low mantissa bit.
+2. Convert to FP16 and back, then compare every FP32 bit. This catches
+   overflow and subnormal values that passed the first check. Any loss
+   or NaN sends the entire row to the original sort.
+3. View the half values as unsigned 16-bit words. Keep negative encodings
+   unchanged and map positive encodings to `0x8000 - bits`. Ascending
+   integer order now gives descending logit order. Both signed zeros map
+   to the same key. A stable NumPy integer argsort preserves token-ID
+   order within ties.
+4. Gather the original FP32 values by those indices. The existing
+   [sampler](src/inference_engine/sampling.py) handles temperature, softmax,
+   the cumulative threshold and the seeded draw. The same optimization
+   applies if a tie at the top-k boundary requires a full stable sort.
+
+The [equivalence tests](tests/test_logit_sort.py) check all 63,490
+non-NaN binary16 encodings, signed zero, tied and strided rows, FP32
+fallbacks, and exact filtered weights and token IDs.
+
+### Paired benchmark on Apple M4
+
+```sh
+python examples/benchmark_logit_sort.py --offline --device mps --precision fp16 --attention metal-decode
+python examples/benchmark_logit_sort.py --offline --device cpu --precision fp32
+```
+
+The [benchmark](examples/benchmark_logit_sort.py) swaps only the sort
+function between the PyTorch implementation from `de1c3fe` and the new
+automatic path. Both use the same resident SmolLM2-135M, paged continuous
+batching, temperature 0.8, top-p 0.9 and no top-k cap. Every request
+generates 24 tokens, using seeds starting at 42. The harness checks IDs
+by seed, including special tokens, plus text, usage and finish reasons.
+Timing includes token recording on both paths and excludes model loading
+and HTTP. Each result is median aggregate output tokens per second over
+eight alternating pairs after one warm-up pair.
+
+| Device | Requests | Previous sort | Automatic path | Change |
+| --- | ---: | ---: | ---: | ---: |
+| MPS FP16 | 1 | 98.5 | 138.7 | +40.8% |
+| MPS FP16 | 4 | 203.9 | 415.7 | +103.9% |
+| CPU FP32 | 1 | 69.5 | 70.8 | +1.8% |
+| CPU FP32 | 4 | 125.0 | 126.0 | +0.8% |
+
+In the [MPS samples](benchmarks/logit_sort_smollm2_m4.json) every measured
+four-request wave exceeded the fastest baseline wave. The
+[CPU control](benchmarks/logit_sort_smollm2_cpu_m4.json) had overlapping
+timings. Treat those small differences as noise. The benefit depends on
+the distribution of logit values and on the host's integer sort. Greedy
+decoding and temperature-only sampling skip this sort entirely.
