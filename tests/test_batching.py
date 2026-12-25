@@ -384,6 +384,53 @@ class PrefixBatchTests(ContinuousTests):
             ContinuousBatchProvider(self.runner, prefix_cache=True)
 
 
+class LongestPrefixTests(PrefixBatchTests):
+    """Run refill, cancellation, failure and cache checks with LPM enabled."""
+
+    def setUp(self):
+        super().setUp()
+        self.provider = ContinuousBatchProvider(
+            self.runner, max_batch_size=2, wait_ms=25, page_size=2, max_batch_tokens=64,
+            prefix_cache=True, schedule_policy="lpm",
+        )
+        self.engine = InferenceEngine(self.registry, {"local": self.provider})
+
+    def test_policy_requires_prefix_cache(self):
+        with self.assertRaisesRegex(ValueError, "prefix caching"):
+            ContinuousBatchProvider(self.runner, page_size=2, schedule_policy="lpm")
+        with self.assertRaisesRegex(ValueError, "schedule_policy"):
+            ContinuousBatchProvider(self.runner, schedule_policy="unknown")
+
+    async def test_queued_hit_runs_before_miss(self):
+        for budget, preempt in [(None, False), (3, False), (3, True)]:
+            provider = ContinuousBatchProvider(
+                self.runner, max_batch_size=1, wait_ms=0, page_size=2, max_batch_tokens=16,
+                prefix_cache=True, schedule_policy="lpm", max_step_tokens=budget, preempt=preempt,
+            )
+            engine = InferenceEngine(self.registry, {"local": provider})
+            warm = InferenceRequest("chat", "a b c a b", max_tokens=2)
+            cold = InferenceRequest("chat", "c c c a b", max_tokens=2)
+            expected = await engine.infer(warm)
+            # Hold the worker until both tokenizations complete in a known order.
+            await provider._worker
+            provider._worker = asyncio.current_task()
+            tasks = []
+            async with asyncio.timeout(3):
+                for request in (cold, warm):
+                    tasks.append(asyncio.create_task(engine.infer(request)))
+                    while len(provider._pending) < len(tasks):
+                        provider._changed.clear()
+                        await provider._changed.wait()
+                provider._worker = asyncio.create_task(provider._drain())
+                miss, hit = await asyncio.gather(*tasks)
+                await provider._worker
+            self.assertEqual(provider.prefix_promotions, 1)
+            self.assertEqual(provider.pool.prefix.hits, 1)
+            self.assertEqual(hit.output, expected.output)
+            self.assertEqual(miss.request_id, cold.request_id)
+            self.assertEqual(provider.pool.available, provider.pool.count)
+
+
 class ChunkedTests(ContinuousTests):
     def setUp(self):
         super().setUp()
