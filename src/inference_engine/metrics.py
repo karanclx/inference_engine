@@ -52,6 +52,8 @@ class _Scheduler:
                                   value=p.recomputed_tokens)
         prefix = pool.prefix
         if prefix is not None:
+            yield CounterMetricFamily("inference_prefix_promotions", "Jobs moved ahead for prefix reuse.",
+                                      value=p.prefix_promotions)
             yield CounterMetricFamily("inference_prefix_lookups", "Prefix lookups.", value=prefix.requests)
             yield CounterMetricFamily("inference_prefix_hits", "Lookups reusing at least one page.",
                                       value=prefix.hits)
