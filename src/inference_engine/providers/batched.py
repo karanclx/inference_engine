@@ -11,6 +11,7 @@ from inference_engine.errors import PromptLimitError
 from inference_engine.models import InferenceRequest, ModelSpec
 from inference_engine.provider import ProviderResult
 from inference_engine.providers.pytorch import PyTorchProvider
+from inference_engine.sampling import RowSampler
 from inference_engine.text_generation import StopBuffer, TextRequest
 from inference_engine.torch_runner import TorchRunner
 
@@ -69,10 +70,15 @@ class DynamicBatchProvider(PyTorchProvider):
         if len(ids) + limit - 1 > self.max_batch_tokens:
             raise PromptLimitError("request exceeds the batch KV budget")
 
+        sampler = None
+        if (isinstance(request, TextRequest) and request.temperature
+                and (request.seed is not None or request.top_k or request.top_p < 1)):
+            sampler = RowSampler(request.temperature, request.top_k, request.top_p, request.seed)
+
         # Each step produces at most one message per row. A slow reader can
         # buffer up to its requested limit without blocking unrelated streams.
         job = _Job(
-            BatchInput(ids, limit, request.temperature),
+            BatchInput(ids, limit, request.temperature, sampler),
             asyncio.get_running_loop().time() + self._wait,
             asyncio.Queue(maxsize=limit),
             stop=StopBuffer(request.stop) if isinstance(request, TextRequest) and request.stop else None,
