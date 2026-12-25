@@ -7,6 +7,7 @@ from tokenizers.decoders import DecodeStream
 
 from inference_engine.kv_cache import StaticKVCache
 from inference_engine.paged_cache import PagedKVCache
+from inference_engine.sampling import RowSampler
 from inference_engine.torch_runner import TokenStep, TorchRunner, select_token
 
 
@@ -15,6 +16,7 @@ class BatchInput:
     ids: list[int]
     limit: int
     temperature: float | None
+    sampler: RowSampler | None = None
 
 
 class BatchDecoder:
@@ -85,15 +87,22 @@ class BatchDecoder:
             self.inputs, use_cache=True, past_key_values=self.cache,
             logits_to_keep=1, left_padding=self.padding,
         ).logits[:, -1]
-        # Greedy rows share one device-to-host synchronization.
-        tokens = logits.argmax(dim=-1).tolist()
+        # Transfer a fully controlled batch once. Keep the compact argmax
+        # transfer for greedy and mixed batches, including inactive rows.
+        if all(row.sampler is not None for row in self.rows):
+            logits = logits.cpu()
+            tokens = [0] * len(self.rows)
+        else:
+            tokens = logits.argmax(dim=-1).tolist()
         results = []
         for i, row in enumerate(self.rows):
             if not active[i]:
                 results.append(None)
                 continue
             self.counts[i] += 1
-            if row.temperature:
+            if row.sampler is not None:
+                tokens[i] = row.sampler.draw(logits[i])
+            elif row.temperature:
                 tokens[i] = select_token(logits[i], row.temperature)
             token = tokens[i]
             if self.history is not None:
