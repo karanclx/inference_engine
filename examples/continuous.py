@@ -12,7 +12,8 @@ from inference_engine.torch_runner import TorchRunner
 
 async def main(args):
     runner = TorchRunner.load(
-        args.model, device=args.device, scratch=True, preallocate=True, local_files_only=args.offline
+        args.model, device=args.device, scratch=True, preallocate=True,
+        precision=args.precision, local_files_only=args.offline,
     )
     registry = ModelRegistry([ModelSpec("chat", "local", args.model, 48)])
     provider = ContinuousBatchProvider(
@@ -60,6 +61,7 @@ async def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
+    parser.add_argument("--precision", choices=("fp32", "fp16", "int8"), default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--attention", choices=("torch", "metal", "metal-decode"), default="torch")
