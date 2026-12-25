@@ -26,6 +26,28 @@ the decoder. Omit the flag to run the Hugging Face model instead. The custom
 loader supports dense, bias-free Llama checkpoints with standard RoPE and
 a single safetensors file.
 
+### Serve the model locally
+
+```sh
+python -m pip install -e '.[pytorch,server,client]'
+inference-serve --offline --device mps --precision fp16 --attention metal-decode
+```
+
+For CPU, run `inference-serve --offline`. In another terminal using the same
+environment, try streaming with the OpenAI Python client.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local")
+for chunk in client.completions.create(
+    model="local", prompt="The first five prime numbers are", max_tokens=24, stream=True
+):
+    print(chunk.choices[0].text, end="", flush=True)
+```
+
+[Chat, API limits and serving benchmarks](NOTES.md#20-openai-compatible-inference-server)
+
 ### Choose precision
 
 The scratch decoder defaults to FP32. Try `--precision fp16` on Apple
