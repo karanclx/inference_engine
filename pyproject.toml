@@ -17,7 +17,7 @@ where = ["src"]
 inference-serve = "inference_engine.server:main"
 
 [project.optional-dependencies]
-server = ["aiohttp>=3.11,<4"]
+server = ["aiohttp>=3.11,<4", "prometheus-client>=0.21,<1"]
 client = ["openai>=1.60,<3"]
 ollama = ["httpx>=0.27,<1"]
 pytorch = [
