@@ -7,9 +7,11 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
 from inference_engine.batch_decoder import BatchDecoder, BatchInput
+from inference_engine.errors import PromptLimitError
 from inference_engine.models import InferenceRequest, ModelSpec
 from inference_engine.provider import ProviderResult
 from inference_engine.providers.pytorch import PyTorchProvider
+from inference_engine.text_generation import StopBuffer, TextRequest
 from inference_engine.torch_runner import TorchRunner
 
 
@@ -19,6 +21,7 @@ class _Job:
     deadline: float
     output: asyncio.Queue[str | ProviderResult | Exception]
     active: bool = True
+    stop: StopBuffer | None = None
 
 
 class DynamicBatchProvider(PyTorchProvider):
@@ -56,13 +59,14 @@ class DynamicBatchProvider(PyTorchProvider):
         if model.upstream_model != self.runner.name:
             raise ValueError("requested model differs from the loaded checkpoint")
         ids = await asyncio.to_thread(
-            self.runner.tokenizer.encode, request.prompt, add_special_tokens=True
+            self.runner.tokenizer.encode, request.prompt,
+            add_special_tokens=not isinstance(request, TextRequest) or request.add_special_tokens,
         )
         limit = request.max_tokens or model.max_tokens
         if not ids or len(ids) + limit > self.runner.context:
-            raise ValueError("invalid token budget for this model's context window")
+            raise PromptLimitError("invalid token budget for this model's context window")
         if len(ids) + limit - 1 > self.max_batch_tokens:
-            raise ValueError("request exceeds the batch KV budget")
+            raise PromptLimitError("request exceeds the batch KV budget")
 
         # Each step produces at most one message per row. A slow reader can
         # buffer up to its requested limit without blocking unrelated streams.
@@ -70,6 +74,7 @@ class DynamicBatchProvider(PyTorchProvider):
             BatchInput(ids, limit, request.temperature),
             asyncio.get_running_loop().time() + self._wait,
             asyncio.Queue(maxsize=limit),
+            stop=StopBuffer(request.stop) if isinstance(request, TextRequest) and request.stop else None,
         )
         self._pending.append(job)
         self._changed.set()
@@ -139,12 +144,15 @@ class DynamicBatchProvider(PyTorchProvider):
         for job, step in zip(jobs, steps, strict=True):
             if not job.active or step is None:
                 continue
-            if step.finish_reason:
+            text, reason = step.text, step.finish_reason
+            if job.stop:
+                text, reason = job.stop.push(text, reason)
+            if reason:
                 job.active = False
                 job.output.put_nowait(ProviderResult(
-                    step.text, step.finish_reason,
+                    text, reason,
                     {"prompt_tokens": step.prompt_tokens,
                      "completion_tokens": step.completion_tokens},
                 ))
-            elif step.text:
-                job.output.put_nowait(step.text)
+            elif text:
+                job.output.put_nowait(text)
