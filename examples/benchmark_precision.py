@@ -1,0 +1,132 @@
+"""Compare resident tensor bytes, full-model speed and teacher-forced predictions."""
+
+import argparse
+import json
+from statistics import median
+from time import perf_counter
+
+import torch
+from torch.nn import functional as F
+
+from inference_engine.paged_cache import PagePool, PagedKVCache
+from inference_engine.torch_runner import TorchRunner
+
+
+# A small reproducible diagnostic, not a general language-model evaluation.
+TEXTS = (
+    "The observatory opened its dome just before sunset. A thin layer of cloud "
+    "covered the western sky, but by midnight the stars were clearly visible.",
+    "To compute a sample mean, add all observations and divide the sum by the "
+    "number of observations. The variance measures their spread around the mean.",
+    "def fibonacci(n):\n    a, b = 0, 1\n    for _ in range(n):\n"
+    "        a, b = b, a + b\n    return a\n",
+    "Question: What happens when water freezes?\nAnswer: Liquid water turns into "
+    "ice as the temperature falls below its freezing point at normal pressure.",
+)
+
+
+@torch.inference_mode()
+def quality(runners, tokenizer):
+    predictions, labels = {name: [] for name in runners}, []
+    for text in TEXTS:
+        ids = torch.tensor(tokenizer.encode(text))
+        labels.append(ids[1:])
+        for name, runner in runners.items():
+            logits = runner.model(ids[None, :-1].to(runner.device)).logits[0].cpu()
+            if not torch.isfinite(logits).all():
+                raise AssertionError(f"non-finite logits in {name}")
+            predictions[name].append(logits)
+    targets = torch.cat(labels)
+    ref = torch.cat(predictions["fp32"]).log_softmax(-1)
+    scores = {}
+    for name, rows in predictions.items():
+        logp = torch.cat(rows).log_softmax(-1)
+        scores[name] = dict(
+            positions=targets.numel(),
+            top1_agreement=(ref.argmax(-1) == logp.argmax(-1)).float().mean().item(),
+            mean_kl_nats=F.kl_div(logp, ref, log_target=True, reduction="batchmean").item(),
+            mean_nll_nats=F.nll_loss(logp, targets).item(),
+        )
+    return scores
+
+
+@torch.inference_mode()
+def measure(runner, pool, ids, steps):
+    cache = PagedKVCache(pool, [ids.size(1)] * ids.size(0))
+
+    def forward(inputs):
+        return runner.model(inputs, past_key_values=cache, use_cache=True, logits_to_keep=1).logits
+
+    def sync():
+        if runner.device.type == "mps":
+            torch.mps.synchronize()
+
+    try:
+        sync()
+        start = perf_counter()
+        logits = forward(ids)
+        sync()
+        first = perf_counter()
+        for _ in range(steps):
+            logits = forward(logits[:, -1].argmax(-1, keepdim=True))
+        sync()
+        end = perf_counter()
+        if not torch.isfinite(logits).all():
+            raise AssertionError("non-finite decode logits")
+        return dict(prefill_ms=1000 * (first - start),
+                    decode_tokens_per_second=steps * ids.size(0) / (end - first))
+    finally:
+        cache.close()
+
+
+def main(args):
+    modes = ["fp32", "fp16", "int8"]
+    runners = {name: TorchRunner.load(
+        args.model, device=args.device, scratch=True, preallocate=True,
+        local_files_only=args.offline, precision=name,
+    ) for name in modes}
+    tokenizer = runners["fp32"].tokenizer
+    results = dict(config=vars(args), torch=torch.__version__, quality=quality(runners, tokenizer))
+    results["model_bytes"] = {
+        name: sum(t.numel() * t.element_size() for t in
+                  (*runner.model.parameters(), *runner.model.buffers()))
+        for name, runner in runners.items()
+    }
+    tokens = tokenizer.encode(TEXTS[0])
+    prompt = (tokens * (1 + args.length // len(tokens)))[:args.length]
+    for batch in (1, 4):
+        ids = torch.tensor([prompt] * batch, device=args.device)
+        capacity = batch * ((args.length + args.steps + 15) // 16) * 16
+        pools = {name: PagePool(r.model, capacity, 16, attention=args.attention)
+                 for name, r in runners.items()}
+        runs = {name: [] for name in modes}
+        for i in range(args.repeats + 1):
+            offset = i % len(modes)
+            for name in modes[offset:] + modes[:offset]:
+                metrics = measure(runners[name], pools[name], ids, args.steps)
+                if i:
+                    runs[name].append(metrics)
+        results[f"batch_{batch}"] = {
+            "kv_bytes": {k: v.reserved_bytes for k, v in pools.items()},
+            "medians": {k: {m: median(r[m] for r in rows) for m in rows[0]}
+                        for k, rows in runs.items()},
+            "samples": runs,
+        }
+    print(json.dumps(results, indent=2, allow_nan=False))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
+    parser.add_argument("--device", choices=("cpu", "mps"), default="cpu")
+    parser.add_argument("--attention", choices=("torch", "metal", "metal-decode"), default="torch")
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--length", type=int, default=128)
+    parser.add_argument("--steps", type=int, default=24)
+    parser.add_argument("--repeats", type=int, default=6)
+    args = parser.parse_args()
+    if args.attention != "torch" and args.device != "mps":
+        parser.error("Metal requires MPS")
+    if min(args.length, args.steps, args.repeats) < 1:
+        parser.error("length, steps and repeats must be positive")
+    main(args)
