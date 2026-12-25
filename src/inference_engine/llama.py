@@ -131,6 +131,7 @@ class LlamaDecoder(nn.Module):
             padding_mask = padding_mask[:, None, None, :]
         tables = rotary_tables(positions, self.inv_freq)
         x = self.embed_tokens(input_ids)
+        tables = tuple(t.to(x.dtype) for t in tables)
         present = []
         for index, layer in enumerate(self.layers):
             x, kv = layer(x, tables, None if past is None else past[index], offset, padding_mask)
@@ -138,7 +139,7 @@ class LlamaDecoder(nn.Module):
                 present.append(kv)
         hidden = self.norm(x[:, -logits_to_keep:])
         weight = self.embed_tokens.weight if self.lm_head is None else self.lm_head.weight
-        logits = nn.functional.linear(hidden, weight)
+        logits = nn.functional.linear(hidden, weight).float()
         if storage is not None:
             storage.commit(end)
             return DecoderOutput(logits, storage)
