@@ -1301,3 +1301,116 @@ reference answer is correct. This small sample cannot establish general
 task quality. On this M4, start with FP16 for GPU inference, use INT8 when
 memory or batched decode throughput dominates, and keep FP32 for CPU
 workloads with substantial prompt processing. Recheck on your own prompts.
+
+## 19. Speculative decoding
+
+### When does it help?
+
+Ordinary greedy generation needs one target forward per output token.
+A cheap proposer can guess several future IDs. A causal target can check
+all those guesses in one forward because each position only sees its own
+prefix. If the guesses match, several outputs share the cost of reading
+the target's weights. Rejected guesses consume extra work.
+
+The [implementation](src/inference_engine/speculative.py) draws on
+[vLLM's proposer and rejection sampling options](https://docs.vllm.ai/en/latest/api/vllm/config/speculative/)
+and [SGLang's n-gram and model-based speculation](https://docs.sglang.io/docs/advanced_features/speculative_decoding).
+It follows a single chain of proposals per request. The normal preallocated
+scratch runner remains the baseline. Paged batch scheduling and fused Metal
+attention are separate execution paths. MPS tensor operations still work.
+
+### Follow a verification round
+
+Suppose the committed sequence ends in A. The cache holds the prefix
+through the token before A. The draft proposes B, C and D.
+
+1. Feed [A, B, C, D] to the target in one causal forward. Its four logits
+   rows predict the first guess, the next two guesses and a possible bonus.
+2. If the target predicts B, C and then X, emit B, C, X. The logits after D
+   are invalid because they assume D was accepted. The next input is X.
+3. [Truncate the cache](src/inference_engine/kv_cache.py) through C by
+   moving its logical length back. Rejected slots are overwritten on the
+   next append. This avoids a prefix copy and preserves the allocation.
+4. If all guesses match, use the last logits row to emit a bonus. Limit
+   proposals to remaining output slots minus one. Stop on EOS at any
+   position, including a correction or bonus. Only confirmed IDs reach
+   the streaming tokenizer and completion counts.
+
+The first target token is returned before drafting. An n-gram miss costs
+one ordinary decode forward. A separate model has its own cache. After
+full acceptance, it may still need to consume the last guess and the bonus.
+After a rejection, discard its invalid suffix too. Closing the generator
+or raising during verification releases both caches.
+
+### Proposals and sampling
+
+- **N-gram lookup.** Index committed IDs from this request alone. Match
+  the longest suffix of two through eight tokens and use the latest
+  occurrence. Overlapping matches can repeat a short period. No draft
+  weights are required. With temperature sampling, draw from the target
+  at each valid position. Continue only while the sampled IDs match.
+- **Draft model.** Use a second preallocated scratch runner with the same
+  device, vocabulary mapping and EOS IDs. The request must fit both context
+  windows. Greedy mode checks argmax IDs. For positive temperatures, let p
+  and q be the target and draft distributions at the same temperature.
+  For a proposal x drawn from q, accept with probability min(1, p(x)/q(x)).
+  On rejection sample once from the normalized positive part of p − q
+  and stop verifying. The accepted probability mass is min(p, q) and
+  the correction supplies the remainder. This preserves the target
+  distribution in exact arithmetic. The two algorithms consume randomness
+  differently, so seeded strings can differ. Near ties can also flip greedy
+  decisions when matrix shapes change floating-point rounding.
+
+### Run locally
+
+```python
+from inference_engine.speculative import SpeculationStats, SpeculativeRunner
+from inference_engine.torch_runner import TorchRunner
+
+target = TorchRunner.load(
+    "HuggingFaceTB/SmolLM2-135M", device="mps", scratch=True,
+    preallocate=True, local_files_only=True,
+)
+runner = SpeculativeRunner(target, lookahead=4)
+stats = SpeculationStats()
+for step in runner.tokens("Item 1: check the logs. Item 2: check the logs. Item", 48, stats=stats):
+    print(step.text, end="")
+print(stats)
+```
+
+Pass the runner to `PyTorchProvider` for async streaming. Requests have
+independent caches and histories. Concurrent clients share the provider's
+device lock. The CLI serving sweep accepts `--speculative-tokens 4` alongside
+`--torch-model`, `--scratch` and `--preallocate`. Omit `--batch-size`.
+Add `--draft-model PATH` for a compatible draft on the same device. A
+second model costs extra memory and sequential forward calls.
+
+### Apple M4 comparison
+
+```sh
+python examples/benchmark_speculative.py --offline --device cpu
+python examples/benchmark_speculative.py --offline --device mps
+```
+
+The [benchmark](examples/benchmark_speculative.py) compares ordinary
+preallocated decoding against request-local n-grams using the same resident
+FP32 SmolLM2-135M, four guesses per round and 48 output tokens per request.
+[Raw trials](benchmarks/speculative_smollm2_m4.json) include four measured
+pairs per prompt after a warmup pair, alternating order. Timing includes
+tokenization, allocation, prefill, verification and text decoding. All
+greedy token IDs, text fragments, counts and finish reasons matched.
+The speed measurements cover n-grams only. The smaller-model path was
+tested with local toy decoders.
+
+| Prompt | CPU tokens/s, ordinary → speculative | MPS tokens/s, ordinary → speculative | Accepted / proposed | Target forwards |
+| --- | ---: | ---: | ---: | ---: |
+| Repeated colors | 88.0 → 66.0 | 101.9 → 90.5 | 0 / 67 | 48 → 48 |
+| Numbered items | 86.3 → 120.2 | 103.3 → 179.9 | 24 / 56 | 48 → 24 |
+| Story opening | 87.8 → 96.3 | 101.9 → 110.9 | 4 / 8 | 48 → 44 |
+
+Count all proposed positions, including the unused tail after rejection.
+Acceptance alone can mislead. The story had 50% acceptance but only eight
+proposals. The numbered list accepted a smaller fraction and still saved
+24 forwards. Repeated colors triggered many matches without useful guesses.
+These three short prompts illustrate workload sensitivity rather than a
+general speed guarantee.
