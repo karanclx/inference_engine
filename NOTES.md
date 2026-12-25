@@ -1603,3 +1603,81 @@ At four streams the observed difference was 1.1% lower throughput.
 The [raw samples](benchmarks/metrics_smollm2_m4.json) cover short bursts
 on one machine. Timing noise can affect small differences. Scraping took
 place outside the timed intervals, so these numbers exclude scrape cost.
+
+## 22. Cache-aware scheduling
+
+Suppose the KV pool holds documents A and B. The pending queue starts
+with C, D, A, B. FIFO may evict A and B while computing C and D, then
+immediately recompute A and B. The engine already knows how to reuse pages.
+Scheduling determines whether those pages survive long enough to be used.
+
+The [SGLang paper](https://arxiv.org/pdf/2312.07104) describes longest
+shared prefix first scheduling. [vLLM's automatic prefix caching](https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/)
+illustrates how a cached document saves prefill computation. Here the new
+policy ranks pending requests by their exact reusable token count. Both
+policies use the same existing paged cache and decoder.
+
+### How admission works
+
+1. [PrefixCache.match_tokens](src/inference_engine/prefix_cache.py) walks
+   the same complete pages as a real lookup. The last prompt token still
+   needs a forward pass to produce logits. Probing leaves reference counts,
+   eviction order and hit statistics untouched.
+2. [ContinuousBatchProvider](src/inference_engine/providers/continuous.py)
+   computes remaining slots and pages at initial admission and refill.
+   Only tokenized requests in the provider queue participate. The engine's
+   semaphore queue and active decode rows retain their order.
+3. The [LPM policy](src/inference_engine/providers/prefix_policy.py) examines
+   up to 16 queued jobs and skips ranking if the window fits. For each slot
+   it prefers the longest hit that fits and costs no more pages than the
+   current head. Equal scores preserve arrival order. A cold request can
+   be overtaken by at most four younger requests. This bounds overtakes,
+   without promising a wall-clock deadline.
+4. Prefill acquires pages normally. A probe is only a hint, since a chunked
+   prefill may see different cache contents later. The original reservation
+   checks still apply. A prefix hit saves computation without increasing the
+   configured batch size or memory limit.
+
+Use `schedule_policy="lpm"` together with `prefix_cache=True` and a page size
+in Python. To try the local server with a small pool and room for a backlog,
+run the following on Apple Silicon after caching the checkpoint.
+
+```sh
+inference-serve --offline --device mps --precision fp16 --attention metal-decode \
+  --prefix-cache --schedule-policy lpm --batch-size 2 --slots 12 \
+  --batch-tokens 576 --enable-metrics
+```
+
+Watch `inference_prefix_promotions_total` alongside
+`inference_prefix_reused_tokens_total` at `/metrics`. One promotion counts
+one request moved forward, even if it passes several others. FIFO remains
+the default. Choose it when arrival order matters. LPM can delay cold
+requests, and a cache shared between clients requires a common trust boundary.
+
+### Benchmark against FIFO
+
+```sh
+python examples/benchmark_schedule.py --offline --device mps --precision fp16 --attention metal-decode
+```
+
+The [benchmark](examples/benchmark_schedule.py) uses one resident SmolLM2-135M
+on Apple M4, with a fresh cache for each burst. Both policies enable prefix
+caching. Twelve simultaneous requests compete for two rows and 576 KV slots
+in 16-token pages. The first workload rotates four document IDs three times.
+The control gives each request a distinct ID near the beginning. Each
+request generates four greedy tokens. A single executor thread preserves
+submission order. The benchmark checks text, usage and finish reason by
+input position and verifies that all pages are reclaimable after each burst.
+
+| Workload | Output tok/s FIFO → LPM | Median request ms FIFO → LPM | Hits FIFO → LPM |
+| --- | ---: | ---: | ---: |
+| Interleaved documents | 89.0 → 142.6 | 316.6 → 214.9 | 0 → 8 |
+| Unique documents | 91.0 → 91.2 | 309.1 → 308.4 | 0 → 0 |
+
+These are medians over six measured pairs after one warm-up pair, with
+alternating order. In each interleaved burst four promotions enabled
+2,048 tokens of reuse and reduced page evictions from 170 to 42. The
+60.2% throughput increase applies to this prefill-heavy workload under
+deliberate cache pressure. The unique control showed little change.
+Longer generations, a larger cache or an empty queue leave less room
+for improvement. [Raw samples](benchmarks/schedule_smollm2_m4.json).
