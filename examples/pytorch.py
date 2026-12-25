@@ -13,7 +13,7 @@ async def main(args):
     runner = await asyncio.to_thread(
         TorchRunner.load, args.model, device=args.device,
         use_cache=not args.no_cache, preallocate=args.preallocate,
-        local_files_only=args.offline, scratch=args.scratch,
+        precision=args.precision, local_files_only=args.offline, scratch=args.scratch,
     )
     registry = ModelRegistry([ModelSpec("local", "torch", args.model, args.max_tokens)])
     engine = InferenceEngine(
@@ -37,6 +37,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prompt")
     parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
+    parser.add_argument("--precision", choices=("fp32", "fp16", "int8"), default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--max-tokens", type=int, default=32)
     parser.add_argument("--temperature", type=float, default=0)
@@ -45,6 +46,8 @@ if __name__ == "__main__":
     parser.add_argument("--preallocate", action="store_true", help="reserve scratch KV storage once")
     parser.add_argument("--no-cache", action="store_true", help="recompute each prefix")
     args = parser.parse_args()
+    if args.precision != "fp32" and not args.scratch:
+        parser.error("fp16 and int8 require --scratch")
     if args.preallocate and (not args.scratch or args.no_cache):
         parser.error("--preallocate requires --scratch and caching")
     asyncio.run(main(args))
