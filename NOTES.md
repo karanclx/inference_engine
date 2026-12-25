@@ -1527,3 +1527,79 @@ informed the separation of chat formatting and streaming from scheduling.
 The response envelopes follow the OpenAI [chat](https://platform.openai.com/docs/api-reference/chat/create)
 and [completion](https://platform.openai.com/docs/api-reference/completions/create)
 references. The CLI enables [aiohttp handler cancellation](https://docs.aiohttp.org/en/stable/web_advanced.html#web-handler-cancellation).
+
+## 21. Serving metrics
+
+When a client slows down, measure where requests spend time before changing
+batch size or the KV budget. Following [vLLM's production metrics](https://docs.vllm.ai/en/latest/usage/metrics/)
+and [SGLang's opt-in monitoring](https://docs.sglang.io/docs/advanced_features/observability),
+the server exposes Prometheus text on the same loopback port as inference.
+
+```sh
+python -m pip install -e '.[pytorch,server,client]'
+inference-serve --offline --device mps --precision fp16 --attention metal-decode --enable-metrics
+```
+
+Send a few requests using the [quickstart](README.md#serve-the-model-locally).
+In another terminal run `curl -s http://127.0.0.1:8000/metrics`. If you set
+`INFERENCE_API_KEY`, pass `-H "Authorization: Bearer $INFERENCE_API_KEY"`.
+To keep history, configure a Prometheus scraper for that endpoint. The
+[registry](src/inference_engine/metrics.py) belongs to one engine and resets
+on restart. Its only application label is a fixed set of request outcomes.
+Prompts, IDs, checkpoint names and credentials stay out of the series.
+
+### Reading a slowdown
+
+- **Admission.** `inference_requests_waiting` measures callers waiting for a
+  semaphore slot. `inference_requests_active` includes callers holding slots
+  while waiting for the scheduler. The queue histogram ends at slot acquisition.
+  If waiting grows, inspect the active count and busy rejections together.
+- **First text.** The [stream producer](src/inference_engine/engine.py) records
+  the first nonempty delta once, including admission, tokenization, scheduling
+  and prefill. Stop matching can delay visible text. Buffered requests have
+  no first-text sample. A late stream failure retains the first-text sample
+  even though the client already received HTTP 200.
+- **Outcomes.** Each engine admission attempt ends in success, busy, timeout,
+  cancelled, invalid token budget or provider error. Earlier HTTP validation
+  failures are excluded. Successful engine completions contribute latency and
+  provider-reported token counts, including sampled stop delimiters. A slow
+  consumer can delay the producer when its event queue fills.
+- **KV pressure.** The collector reads host counters at scrape time. Available
+  pages include idle, evictable prefixes. If available pages approach zero
+  and preemptions rise, check recomputed tokens to quantify replay work.
+  Prefix hits count lookups that reused at least one page. Reused tokens
+  distinguish a short match from a long one. These snapshots can miss short
+  peaks between scrapes.
+
+Useful PromQL expressions for a single server follow.
+
+| Question | Query |
+| --- | --- |
+| Completed output tokens per second | `rate(inference_generated_tokens_total[5m])` |
+| p95 seconds to first text | `histogram_quantile(0.95, rate(inference_first_text_seconds_bucket[5m]))` |
+| Fraction of KV pages pinned | `1 - inference_kv_available_pages / inference_kv_pages` |
+| Rejections per second | `rate(inference_requests_total{outcome="busy"}[5m])` |
+
+### Cost of instrumentation
+
+```sh
+python examples/benchmark_server.py --enable-metrics --offline --device mps --precision fp16 --attention metal-decode
+```
+
+With this flag the [benchmark](examples/benchmark_server.py) compares two
+OpenAI SDK paths on the same resident Apple M4 SmolLM2-135M engine. It
+alternates collection off and on between completed waves. Each concurrency
+level gets a warm-up pair and ten measured pairs of 24-token streams.
+Every output, token count and finish reason must match. An authenticated
+scrape verifies all 55 instrumented streams including warm-ups, 1,320
+generated tokens and full KV availability.
+
+| Streams | Median tok/s off → on | Median client first text in ms off → on |
+| ---: | ---: | ---: |
+| 1 | 153.2 → 151.3 | 13.39 → 14.10 |
+| 4 | 495.0 → 489.6 | 19.04 → 20.56 |
+
+At four streams the observed difference was 1.1% lower throughput.
+The [raw samples](benchmarks/metrics_smollm2_m4.json) cover short bursts
+on one machine. Timing noise can affect small differences. Scraping took
+place outside the timed intervals, so these numbers exclude scrape cost.
