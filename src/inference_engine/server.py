@@ -16,6 +16,7 @@ def arguments(argv=None):
     source.add_argument("--echo", action="store_true", help="offline transport check without weights")
     parser.add_argument("--served-model-name", default="local")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--enable-metrics", action="store_true", help="serve Prometheus at /metrics")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--precision", choices=("fp32", "fp16", "int8"), default="fp32")
@@ -62,9 +63,14 @@ def build_engine(args):
         )
     model = ModelSpec(args.served_model_name, "local", "echo" if args.echo else args.model,
                       args.max_tokens)
+    metrics = None
+    if args.enable_metrics:
+        from inference_engine.metrics import ServingMetrics
+
+        metrics = ServingMetrics(provider)
     engine = InferenceEngine(
         ModelRegistry([model]), {"local": provider}, max_concurrency=args.slots,
-        max_queue_size=args.queue, timeout_seconds=args.timeout,
+        max_queue_size=args.queue, timeout_seconds=args.timeout, metrics=metrics,
     )
     return engine, model, tokenizer
 
