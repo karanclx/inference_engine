@@ -6,13 +6,14 @@ from contextlib import aclosing
 
 from inference_engine.models import InferenceRequest, ModelSpec
 from inference_engine.provider import ProviderResult
+from inference_engine.speculative import SpeculativeRunner
 from inference_engine.torch_runner import TokenStep, TorchRunner
 
 
 class PyTorchProvider:
     """Share one model per provider. Serialize forwards, interleave requests."""
 
-    def __init__(self, runner: TorchRunner):
+    def __init__(self, runner: TorchRunner | SpeculativeRunner):
         self.runner = runner
         self._device = asyncio.Lock()
 
