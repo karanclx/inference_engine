@@ -115,4 +115,13 @@ def create_app(engine, model, *, tokenizer=None, api_key=None):
         web.post("/v1/completions", complete),
         web.post("/v1/chat/completions", complete),
     ])
+    if engine.metrics is not None:
+        from prometheus_client import CONTENT_TYPE_LATEST
+
+        registry = engine.metrics
+
+        async def metrics(request):
+            return web.Response(body=registry.render(), headers={"Content-Type": CONTENT_TYPE_LATEST})
+
+        app.router.add_get("/metrics", metrics)
     return app
