@@ -46,6 +46,10 @@ for chunk in client.completions.create(
     print(chunk.choices[0].text, end="", flush=True)
 ```
 
+For repeatable sampling, pass `temperature=0.8, seed=42, top_p=0.9` and
+optionally `extra_body={"top_k": 50}` to the client call.
+[Sampling order and performance](NOTES.md#23-per-request-sampling).
+
 Add `--enable-metrics` to expose queue, latency, token and KV cache metrics
 at `http://127.0.0.1:8000/metrics`. [Prometheus queries and overhead](NOTES.md#21-serving-metrics).
 
