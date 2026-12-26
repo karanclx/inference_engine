@@ -13,7 +13,7 @@ if find_spec("aiohttp") is None:
 from aiohttp.test_utils import TestClient, TestServer
 
 from inference_engine import InferenceEngine, ModelRegistry, ModelSpec
-from inference_engine.errors import ChoiceError, PromptLimitError
+from inference_engine.errors import ChoiceError, InvalidSchemaError, PromptLimitError
 from inference_engine.http_api import create_app
 from inference_engine.provider import ProviderResult
 from inference_engine.server import arguments, build_engine
@@ -35,6 +35,8 @@ class Local:
 
     async def stream(self, request, model):
         try:
+            if request.prompt == "bad-schema":
+                raise InvalidSchemaError("private schema detail")
             if request.prompt == "fail":
                 raise RuntimeError("secret")
             if request.prompt == "timeout":
@@ -127,6 +129,31 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         for messages in ([], [{"role": "tool", "content": "abc"}], [{"role": "user"}]):
             res = await client.post("/v1/chat/completions", json=dict(model="local", messages=messages))
             self.assertEqual(res.status, 400)
+
+    async def test_json_schema_formats_and_invalid_combinations(self):
+        client = await self.serve(tokenizer=Mock(chat_template=None))
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+        fmt = {"type": "json_schema", "json_schema": {
+            "name": "result", "schema": schema, "strict": True,
+        }}
+        chat = dict(model="local", messages=[{"role": "user", "content": "hi"}])
+        res = await client.post("/v1/chat/completions", json=dict(chat, response_format=fmt))
+        self.assertEqual(res.status, 200)
+        self.assertEqual(self.provider.last_request.json_schema, schema)
+        body = dict(model="local", prompt="hi", structured_outputs={"json": schema})
+        res = await client.post("/v1/completions", json=body)
+        self.assertEqual(res.status, 200)
+        self.assertEqual(self.provider.last_request.json_schema, schema)
+        for change in ({"response_format": fmt}, {"stop": "}"},
+                       {"structured_outputs": {"choice": ["a"], "json": schema}},
+                       {"structured_outputs": {"json": None}},
+                       {"structured_outputs": None, "response_format": {"type": "json_schema"}}):
+            res = await client.post("/v1/completions", json={**body, **change})
+            self.assertEqual(res.status, 400)
+        res = await client.post("/v1/completions", json=dict(body, prompt="bad-schema", stream=True))
+        self.assertEqual(res.status, 400)
+        self.assertEqual((await res.json())["error"]["code"], "invalid_json_schema")
+        self.assertNotIn("private", await res.text())
 
     async def test_choice_validation_and_errors(self):
         client = await self.serve(tokenizer=Mock(chat_template=None))
