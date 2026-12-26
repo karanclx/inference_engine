@@ -9,12 +9,13 @@ from safetensors import safe_open
 
 from inference_engine.architectures import parse_architecture
 from inference_engine.llama import TransformerDecoder
+from inference_engine.precision import PRECISIONS
 from inference_engine.quantization import quantize_projections
 
 
 def load_decoder(name: str, *, local_files_only: bool = False, precision="fp32") -> TransformerDecoder:
-    if precision not in ("fp32", "fp16", "int8"):
-        raise ValueError("precision must be fp32, fp16 or int8")
+    if precision not in PRECISIONS:
+        raise ValueError("precision must be fp32, fp16, int8 or int4")
 
     def resolve(filename):
         if Path(name).is_dir():
@@ -40,8 +41,8 @@ def load_decoder(name: str, *, local_files_only: bool = False, precision="fp32")
     decoder.load_state_dict(state, strict=True, assign=True)
     state.clear()
     decoder.requires_grad_(False)
-    if precision == "int8":
-        quantize_projections(decoder.layers)
+    if precision in ("int8", "int4"):
+        quantize_projections(decoder.layers, precision)
     # Keep the original rotary frequencies in FP32, including on long contexts.
     dtype = torch.float32 if precision == "fp32" else torch.float16
     for child in decoder.children():
