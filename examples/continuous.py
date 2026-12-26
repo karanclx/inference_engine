@@ -5,6 +5,7 @@ import asyncio
 from time import perf_counter
 
 from inference_engine import InferenceEngine, InferenceRequest, ModelRegistry, ModelSpec
+from inference_engine.precision import PRECISIONS
 from inference_engine.providers.continuous import ContinuousBatchProvider
 from inference_engine.providers.pytorch import PyTorchProvider
 from inference_engine.torch_runner import TorchRunner
@@ -61,7 +62,7 @@ async def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
-    parser.add_argument("--precision", choices=("fp32", "fp16", "int8"), default="fp32")
+    parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--attention", choices=("torch", "metal", "metal-decode"), default="torch")
