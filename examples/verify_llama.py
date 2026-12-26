@@ -1,9 +1,11 @@
-"""Verify the in-repo Llama decoder against an independent Transformers model."""
+"""Verify the in-repo Llama or Qwen2 decoder against an independent Transformers model."""
 
 import argparse
+import json
 from contextlib import ExitStack
 
 import torch
+import transformers
 
 from inference_engine.kv_cache import StaticKVCache
 from inference_engine.torch_runner import TorchRunner
@@ -24,7 +26,7 @@ def capture(model, layers, inputs):
 
 
 @torch.inference_mode()
-def verify(native, reference, prompt, count):
+def verify(native, reference, prompt, count, *, verbose=True):
     ids = native.tokenizer.encode(prompt)
     inputs = torch.tensor([ids], device=native.device)
     actual, logits = capture(native.model, native.model.layers, inputs)
@@ -42,7 +44,8 @@ def verify(native, reference, prompt, count):
 
     reference_ids = reference.model.generate(
         inputs, attention_mask=torch.ones_like(inputs), use_cache=False,
-        max_new_tokens=count, do_sample=False, pad_token_id=reference.tokenizer.eos_token_id,
+        max_new_tokens=count, do_sample=False, repetition_penalty=1.0,
+        temperature=1.0, top_p=1.0, top_k=50, pad_token_id=reference.tokenizer.eos_token_id,
     )[0, len(ids):].tolist()
     steps = list(native.tokens(prompt, count, 0))
     if [s.token_id for s in steps] != reference_ids:
@@ -63,10 +66,13 @@ def verify(native, reference, prompt, count):
         torch.testing.assert_close(row, baseline, atol=1e-3, rtol=1e-4)
         worst = max(worst, (row - baseline).abs().max().item())
         ids.append(token)
-    print(f"{native.device} | {len(errors)} blocks | {len(steps)} greedy IDs and text matched")
-    print(f"max absolute error: blocks={max(errors):.6g} prefill={prefill_error:.6g} "
-          f"cached={worst:.6g}")
-    print(f"{prompt!r} -> {text!r}")
+    if verbose:
+        print(f"{native.device} | {len(errors)} blocks | {len(steps)} greedy IDs and text matched")
+        print(f"max absolute error: blocks={max(errors):.6g} prefill={prefill_error:.6g} "
+              f"cached={worst:.6g}")
+        print(f"{prompt!r} -> {text!r}")
+    return dict(prompt=prompt, greedy_ids=reference_ids, text=text, layer_max_abs=errors,
+                prefill_max_abs=prefill_error, cached_max_abs=worst)
 
 
 if __name__ == "__main__":
@@ -74,6 +80,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
     parser.add_argument("--device", default="cpu", choices=("cpu", "mps", "cuda"))
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--json", action="store_true", help="emit per-layer parity data")
     parser.add_argument("--max-tokens", type=int, default=16)
     parser.add_argument("--prompt", action="append", help="can be supplied multiple times")
     parser.add_argument("--preallocate", action="store_true")
@@ -81,9 +88,14 @@ if __name__ == "__main__":
     options = dict(device=args.device, local_files_only=args.offline)
     native = TorchRunner.load(args.model, scratch=True, preallocate=args.preallocate, **options)
     reference = TorchRunner.load(args.model, use_cache=False, **options)
+    reports = []
     for prompt in args.prompt or [
         "The capital of France is",
         "The sequence of prime numbers begins with 2, 3, 5,",
         "In a transformer, attention computes",
     ]:
-        verify(native, reference, prompt, args.max_tokens)
+        reports.append(verify(native, reference, prompt, args.max_tokens, verbose=not args.json))
+    if args.json:
+        print(json.dumps(dict(config=vars(args), torch=torch.__version__,
+                              transformers=transformers.__version__, reports=reports),
+                         indent=2, allow_nan=False))
