@@ -13,21 +13,27 @@ from inference_engine.precision import PRECISIONS
 from inference_engine.quantization import quantize_projections
 
 
-def load_decoder(name: str, *, local_files_only: bool = False, precision="fp32") -> TransformerDecoder:
+def load_decoder(name: str, *, local_files_only: bool = False,
+                 precision="fp32", awq_scales=None) -> TransformerDecoder:
     if precision not in PRECISIONS:
         raise ValueError("precision must be fp32, fp16, int8 or int4")
+
+    if awq_scales is not None and precision != "int4":
+        raise ValueError("AWQ scales require int4 precision")
 
     def resolve(filename):
         if Path(name).is_dir():
             return Path(name) / filename
         return Path(hf_hub_download(name, filename, local_files_only=local_files_only))
 
-    spec = parse_architecture(json.loads(resolve("config.json").read_text()))
+    config = resolve("config.json")
+    spec = parse_architecture(json.loads(config.read_text()))
+    weights = resolve("model.safetensors")
     # Build shapes only. Avoid allocating a second, random set of weights.
     with torch.device("meta"):
         decoder = TransformerDecoder(spec)
     state = {}
-    with safe_open(resolve("model.safetensors"), framework="pt", device="cpu") as source:
+    with safe_open(weights, framework="pt", device="cpu") as source:
         for key in source.keys():
             target = key.removeprefix("model.")
             if target in state:
@@ -41,7 +47,13 @@ def load_decoder(name: str, *, local_files_only: bool = False, precision="fp32")
     decoder.load_state_dict(state, strict=True, assign=True)
     state.clear()
     decoder.requires_grad_(False)
-    if precision in ("int8", "int4"):
+    if awq_scales is not None:
+        from inference_engine.awq import fold_scales
+        from inference_engine.awq_file import load_scales
+
+        scales = load_scales(awq_scales, config, weights)
+        fold_scales(decoder, scales, pack=True)
+    elif precision in ("int8", "int4"):
         quantize_projections(decoder.layers, precision)
     # Keep the original rotary frequencies in FP32, including on long contexts.
     dtype = torch.float32 if precision == "fp32" else torch.float16
