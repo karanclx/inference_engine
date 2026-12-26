@@ -1,0 +1,426 @@
+{
+  "baseline": "20e7d49",
+  "config": {
+    "model": "HuggingFaceTB/SmolLM2-135M",
+    "echo": false,
+    "served_model_name": "local",
+    "port": 8000,
+    "enable_metrics": false,
+    "offline": true,
+    "device": "mps",
+    "precision": "fp16",
+    "attention": "metal-decode",
+    "batch_size": 4,
+    "batch_tokens": 4096,
+    "page_size": 16,
+    "step_tokens": null,
+    "preempt": false,
+    "schedule_policy": "fifo",
+    "prefix_cache": false,
+    "max_tokens": 512,
+    "slots": 8,
+    "queue": 32,
+    "timeout": 120
+  },
+  "sdk": "2.54.0",
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "airport_lookup",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "SFO",
+                "JFK"
+              ]
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "stock_quote",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "IBM",
+                "AMD"
+              ]
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "additionalProperties": false
+        }
+      }
+    }
+  ],
+  "results": {
+    "1": {
+      "summary": {
+        "shared_json": {
+          "requests": 8,
+          "median_wave_ms": 136.62481249775738,
+          "tokens": 142,
+          "valid": 4,
+          "correct": 2
+        },
+        "tools": {
+          "requests": 8,
+          "median_wave_ms": 137.88370849215426,
+          "tokens": 142,
+          "valid": 8,
+          "correct": 2
+        }
+      },
+      "last_wave": {
+        "tools": [
+          {
+            "valid": true,
+            "correct": true,
+            "tokens": 18,
+            "prompt": 140,
+            "selected": "airport_lookup",
+            "arguments": {
+              "code": "SFO"
+            }
+          }
+        ],
+        "shared_json": [
+          {
+            "valid": true,
+            "correct": true,
+            "tokens": 18,
+            "prompt": 140,
+            "selected": "airport_lookup",
+            "arguments": {
+              "code": "SFO"
+            }
+          }
+        ]
+      },
+      "samples": {
+        "shared_json": [
+          {
+            "wave_ms": 142.08145899465308,
+            "tokens": 18,
+            "valid": 0,
+            "correct": 0
+          },
+          {
+            "wave_ms": 150.65287501784042,
+            "tokens": 18,
+            "valid": 0,
+            "correct": 0
+          },
+          {
+            "wave_ms": 129.91308301570825,
+            "tokens": 17,
+            "valid": 1,
+            "correct": 0
+          },
+          {
+            "wave_ms": 142.024583008606,
+            "tokens": 18,
+            "valid": 1,
+            "correct": 1
+          },
+          {
+            "wave_ms": 139.08995801466517,
+            "tokens": 18,
+            "valid": 0,
+            "correct": 0
+          },
+          {
+            "wave_ms": 133.77470898558386,
+            "tokens": 18,
+            "valid": 0,
+            "correct": 0
+          },
+          {
+            "wave_ms": 130.37137500941753,
+            "tokens": 17,
+            "valid": 1,
+            "correct": 0
+          },
+          {
+            "wave_ms": 134.15966698084958,
+            "tokens": 18,
+            "valid": 1,
+            "correct": 1
+          }
+        ],
+        "tools": [
+          {
+            "wave_ms": 152.9622089874465,
+            "tokens": 18,
+            "valid": 1,
+            "correct": 0
+          },
+          {
+            "wave_ms": 140.74833298218437,
+            "tokens": 18,
+            "valid": 1,
+            "correct": 0
+          },
+          {
+            "wave_ms": 131.55349998851307,
+            "tokens": 17,
+            "valid": 1,
+            "correct": 0
+          },
+          {
+            "wave_ms": 141.2640829803422,
+            "tokens": 18,
+            "valid": 1,
+            "correct": 1
+          },
+          {
+            "wave_ms": 140.2182079909835,
+            "tokens": 18,
+            "valid": 1,
+            "correct": 0
+          },
+          {
+            "wave_ms": 135.549208993325,
+            "tokens": 18,
+            "valid": 1,
+            "correct": 0
+          },
+          {
+            "wave_ms": 128.67254100274295,
+            "tokens": 17,
+            "valid": 1,
+            "correct": 0
+          },
+          {
+            "wave_ms": 134.2326250160113,
+            "tokens": 18,
+            "valid": 1,
+            "correct": 1
+          }
+        ]
+      }
+    },
+    "4": {
+      "summary": {
+        "shared_json": {
+          "requests": 32,
+          "median_wave_ms": 223.83681249630172,
+          "tokens": 568,
+          "valid": 16,
+          "correct": 8
+        },
+        "tools": {
+          "requests": 32,
+          "median_wave_ms": 219.55500049807597,
+          "tokens": 568,
+          "valid": 32,
+          "correct": 8
+        }
+      },
+      "last_wave": {
+        "tools": [
+          {
+            "valid": true,
+            "correct": true,
+            "tokens": 18,
+            "prompt": 140,
+            "selected": "airport_lookup",
+            "arguments": {
+              "code": "SFO"
+            }
+          },
+          {
+            "valid": true,
+            "correct": false,
+            "tokens": 18,
+            "prompt": 139,
+            "selected": "airport_lookup",
+            "arguments": {
+              "code": "SFO"
+            }
+          },
+          {
+            "valid": true,
+            "correct": false,
+            "tokens": 18,
+            "prompt": 139,
+            "selected": "airport_lookup",
+            "arguments": {
+              "code": "SFO"
+            }
+          },
+          {
+            "valid": true,
+            "correct": false,
+            "tokens": 17,
+            "prompt": 139,
+            "selected": "stock_quote",
+            "arguments": {
+              "code": "IBM"
+            }
+          }
+        ],
+        "shared_json": [
+          {
+            "valid": true,
+            "correct": true,
+            "tokens": 18,
+            "prompt": 140,
+            "selected": "airport_lookup",
+            "arguments": {
+              "code": "SFO"
+            }
+          },
+          {
+            "valid": false,
+            "correct": false,
+            "tokens": 18,
+            "prompt": 139,
+            "selected": "airport_lookup",
+            "arguments": {
+              "code": "IBM"
+            }
+          },
+          {
+            "valid": false,
+            "correct": false,
+            "tokens": 18,
+            "prompt": 139,
+            "selected": "airport_lookup",
+            "arguments": {
+              "code": "IBM"
+            }
+          },
+          {
+            "valid": true,
+            "correct": false,
+            "tokens": 17,
+            "prompt": 139,
+            "selected": "stock_quote",
+            "arguments": {
+              "code": "IBM"
+            }
+          }
+        ]
+      },
+      "samples": {
+        "shared_json": [
+          {
+            "wave_ms": 223.4777919948101,
+            "tokens": 71,
+            "valid": 2,
+            "correct": 1
+          },
+          {
+            "wave_ms": 232.984124973882,
+            "tokens": 71,
+            "valid": 2,
+            "correct": 1
+          },
+          {
+            "wave_ms": 218.57354100211523,
+            "tokens": 71,
+            "valid": 2,
+            "correct": 1
+          },
+          {
+            "wave_ms": 218.91658401000313,
+            "tokens": 71,
+            "valid": 2,
+            "correct": 1
+          },
+          {
+            "wave_ms": 247.31358300778084,
+            "tokens": 71,
+            "valid": 2,
+            "correct": 1
+          },
+          {
+            "wave_ms": 219.9079999991227,
+            "tokens": 71,
+            "valid": 2,
+            "correct": 1
+          },
+          {
+            "wave_ms": 224.19583299779333,
+            "tokens": 71,
+            "valid": 2,
+            "correct": 1
+          },
+          {
+            "wave_ms": 227.21083401120268,
+            "tokens": 71,
+            "valid": 2,
+            "correct": 1
+          }
+        ],
+        "tools": [
+          {
+            "wave_ms": 225.7216250000056,
+            "tokens": 71,
+            "valid": 4,
+            "correct": 1
+          },
+          {
+            "wave_ms": 224.6865410124883,
+            "tokens": 71,
+            "valid": 4,
+            "correct": 1
+          },
+          {
+            "wave_ms": 212.5054999778513,
+            "tokens": 71,
+            "valid": 4,
+            "correct": 1
+          },
+          {
+            "wave_ms": 215.3881250123959,
+            "tokens": 71,
+            "valid": 4,
+            "correct": 1
+          },
+          {
+            "wave_ms": 221.79595899069682,
+            "tokens": 71,
+            "valid": 4,
+            "correct": 1
+          },
+          {
+            "wave_ms": 217.3137920035515,
+            "tokens": 71,
+            "valid": 4,
+            "correct": 1
+          },
+          {
+            "wave_ms": 217.31404200545512,
+            "tokens": 71,
+            "valid": 4,
+            "correct": 1
+          },
+          {
+            "wave_ms": 224.31020802468993,
+            "tokens": 71,
+            "valid": 4,
+            "correct": 1
+          }
+        ]
+      }
+    }
+  }
+}
