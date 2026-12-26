@@ -1,10 +1,11 @@
-"""Text-only OpenAI request validation and response shapes, independent of HTTP."""
+"""OpenAI request validation and response shapes, independent of HTTP."""
 
 import time
 from dataclasses import dataclass, field
 from uuid import uuid4
 
 from inference_engine.text_generation import TextRequest, invalid_sampling_field, validate_choices
+from inference_engine.tool_calling import ToolError, parse_tools, tool_messages
 
 
 class APIError(Exception):
@@ -57,7 +58,7 @@ class Completion:
     include_usage: bool
     created: int = field(default_factory=lambda: int(time.time()))
 
-    def response(self, content="", reason=None, counts=None, *, role=False, usage_only=False):
+    def response(self, content="", reason=None, counts=None, *, role=False, usage_only=False, tool=None):
         result = dict(id=self.request.request_id, created=self.created, model=self.request.model,
                       object="text_completion", choices=[])
         choice = dict(index=0, finish_reason=reason, logprobs=None)
@@ -72,6 +73,11 @@ class Completion:
                 choice["message"] = {"role": "assistant", "content": content}
         else:
             choice["text"] = content
+        if tool:
+            if self.stream:
+                choice["delta"] = {"tool_calls": [dict(index=0, **tool)]}
+            else:
+                choice["message"] = {"role": "assistant", "content": None, "tool_calls": [tool]}
         if not usage_only:
             result["choices"].append(choice)
         if not self.stream or self.include_usage:
@@ -88,6 +94,8 @@ def parse_completion(body, model, chat, tokenizer=None):
     allowed = {"model", "max_tokens", "stream", "stream_options", "temperature", "n", "user", "stop"}
     allowed.update({"top_k", "top_p", "seed", "structured_outputs", "response_format"})
     allowed.update({"messages", "max_completion_tokens"} if chat else {"prompt"})
+    if chat:
+        allowed.update({"tools", "tool_choice", "parallel_tool_calls"})
     for key, value in body.items():
         if key not in allowed and value is not None:
             raise APIError("Unsupported parameter.", key, code="unsupported_parameter")
@@ -136,14 +144,22 @@ def parse_completion(body, model, chat, tokenizer=None):
     if stops and tokenizer is None:
         raise APIError("Stop strings require a local model.", "stop")
     choices, schema = output_constraints(body, stops, tokenizer)
+    plan = None
     if chat:
-        prompt, special = chat_prompt(body.get("messages"), tokenizer)
+        try:
+            plan = parse_tools(body)
+            messages = tool_messages(body.get("messages"), plan)
+        except ToolError as exc:
+            raise APIError(str(exc), exc.param) from None
+        if plan and (tokenizer is None or stops or schema is not None or choices is not None):
+            raise APIError("Use tools with a local model and no stop or output constraints.", "tools")
+        prompt, special = chat_prompt(messages, tokenizer)
     else:
         prompt, special = text(body.get("prompt"), "prompt"), True
     request = TextRequest(
         model.name, prompt, max_tokens=limit, temperature=temperature, stop=tuple(stops),
         add_special_tokens=special, top_k=top_k, top_p=top_p, seed=seed, choices=choices,
-        json_schema=schema,
+        json_schema=schema, tool_plan=plan,
         request_id=("chatcmpl-" if chat else "cmpl-") + uuid4().hex,
     )
     return Completion(request, chat, stream, bool(options and options.get("include_usage")))
