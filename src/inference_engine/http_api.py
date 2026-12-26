@@ -42,6 +42,8 @@ async def stream_response(http, engine, call):
     async def send(data):
         await response.write(("data: " + json.dumps(data, allow_nan=False) + "\n\n").encode())
 
+    plan = call.request.tool_plan
+    fragments = []
     async with engine.stream(call.request) as events:
         # Admission and first-forward failures must still be ordinary HTTP errors.
         event = await anext(events)
@@ -50,10 +52,18 @@ async def stream_response(http, engine, call):
             if call.chat:
                 await send(call.response(role=True))
             while True:
-                if event.delta:
+                if plan:
+                    # Hold the private envelope until the provider validates the final JSON.
+                    fragments.append(event.delta)
+                elif event.delta:
                     await send(call.response(event.delta))
                 if event.done:
-                    await send(call.response(reason=event.finish_reason))
+                    reason = event.finish_reason
+                    if plan:
+                        content, tool, reason = plan.unpack("".join(fragments), reason)
+                        if tool or content:
+                            await send(call.response(content, tool=tool))
+                    await send(call.response(reason=reason))
                     if call.include_usage:
                         await send(call.response(counts=event.usage, usage_only=True))
                     break
@@ -109,7 +119,10 @@ def create_app(engine, model, *, tokenizer=None, api_key=None):
         if call.stream:
             return await stream_response(request, engine, call)
         result = await engine.infer(call.request)
-        return web.json_response(call.response(result.output, result.finish_reason, result.usage),
+        content, tool, reason = result.output, None, result.finish_reason
+        if call.request.tool_plan:
+            content, tool, reason = call.request.tool_plan.unpack(content, reason)
+        return web.json_response(call.response(content, reason, result.usage, tool=tool),
                                  headers={"X-Request-ID": result.request_id})
 
     app = web.Application(middlewares=[guard], client_max_size=1024 * 1024)
