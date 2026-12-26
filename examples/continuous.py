@@ -14,6 +14,7 @@ from inference_engine.torch_runner import TorchRunner
 async def main(args):
     runner = TorchRunner.load(
         args.model, device=args.device, scratch=True, preallocate=True,
+        awq_scales=args.awq_scales,
         precision=args.precision, local_files_only=args.offline,
     )
     registry = ModelRegistry([ModelSpec("chat", "local", args.model, 48)])
@@ -62,6 +63,7 @@ async def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
+    parser.add_argument("--awq-scales", help="calibrated scale file for the INT4 target")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--offline", action="store_true")
