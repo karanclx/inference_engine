@@ -1853,9 +1853,9 @@ It still takes a capable model to select the right label.
 
 The API follows [vLLM's structured choice example](https://docs.vllm.ai/en/latest/examples/features/structured_outputs/).
 [SGLang's frontend](https://docs.sglang.io/docs/references/frontend/frontend_tutorial)
-also exposes a choice list for tasks such as tool selection. This engine
-uses token-level filtering and supports finite strings only. General regex,
-JSON Schema and tool execution remain outside this implementation.
+also exposes a choice list for tasks such as tool selection. The choice
+decoder handles finite strings. For nested data, see [JSON Schema
+decoding](#26-json-schema-constrained-decoding).
 
 ### Try it
 
@@ -1937,3 +1937,123 @@ route. The final four-request wave returned `route_0` for all four questions.
 The workload repeats four simple prompts on a base model. It measures format
 compliance and overhead, with too few distinct examples to estimate general
 classification quality. [Raw results](benchmarks/choices_smollm2_m4.json).
+
+## 26. JSON Schema constrained decoding
+
+A finite choice trie can represent three category names cheaply. Enumerating
+every combination of those categories, a free-form note and a variable-length
+list is impractical. A grammar instead tracks which continuations are legal
+after each token. This lets the model generate new content inside a specified
+structure.
+
+The API draws on [vLLM structured outputs](https://docs.vllm.ai/en/latest/features/structured_outputs/)
+and [SGLang's schema sampling parameter](https://docs.sglang.io/docs/basic_usage/sampling_params).
+We use [XGrammar's matcher](https://xgrammar.mlc.ai/docs/latest/api/python/grammar_matcher.html)
+for token masks and a separate Draft 2020-12 validator for the emitted text.
+
+### Try it locally
+
+Refresh the optional dependencies with `python -m pip install -e '.[pytorch,server,client]'`.
+Start the [local server](README.md#serve-the-model-locally). In a second terminal
+using the same environment, run the following Python code.
+
+```python
+import json
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local")
+schema = {
+    "type": "object",
+    "properties": {
+        "topic": {"type": "string", "enum": ["billing", "shipping"]},
+        "urgent": {"type": "boolean"},
+    },
+    "required": ["topic", "urgent"],
+    "additionalProperties": False,
+}
+answer = client.chat.completions.create(
+    model="local", temperature=0, max_completion_tokens=64,
+    messages=[{"role": "user", "content": "Extract topic and urgency. My card was charged twice!"}],
+    response_format={
+        "type": "json_schema",
+        "json_schema": {"name": "ticket", "strict": True, "schema": schema},
+    },
+)
+choice = answer.choices[0]
+if choice.finish_reason != "stop":
+    raise RuntimeError("Incomplete document. Check the token budget.")
+print(json.loads(choice.message.content))
+```
+
+Both HTTP endpoints also accept `extra_body={"structured_outputs": {"json": schema}}`
+in place of `response_format`. Direct callers can pass
+`TextRequest("local", prompt, json_schema=schema)` to a dynamic or continuous
+batch provider. Include the task and field meanings in the prompt. The grammar
+restricts output tokens without adding instructions to the prompt.
+
+### Supported schema profile
+
+- The root must be an object or array. Every node needs a single explicit
+  type. Nest objects and arrays, with string, integer, number, boolean or
+  null values. String enums accept up to 128 values.
+- Use `properties`, `required` and optionally `additionalProperties: false`.
+  The compiler uses compact JSON, schema property order and declared fields
+  only, even when `additionalProperties` is omitted. Arrays need `items` and
+  can specify `minItems` and `maxItems` in the range 0–256.
+- `title` and `description` are accepted annotations. The engine always
+  constrains decoding, even if the wrapper's optional `strict` flag is false.
+  Schema size is capped at 16 KiB after serialization, eight levels and
+  128 nodes. References, combinators, regex patterns, numeric bounds and
+  other unsupported keywords return HTTP 400. Stop strings and simultaneous
+  constraints are rejected.
+- Streams contain partial fragments. Wait for a successful terminal
+  `stop` before consuming the assembled document. A token budget exhausted
+  mid-document yields `length` and may leave incomplete JSON. Discard
+  partial output after errors or disconnects.
+
+### Follow a token
+
+1. The [provider](src/inference_engine/providers/batched.py) lazily creates
+   one compiler per resident tokenizer. Validation and compilation run off
+   the event loop. The compiler caches up to 32 MiB of compiled grammars.
+   Every request gets a fresh matcher and mask.
+2. The [schema cursor](src/inference_engine/json_schema.py) asks for one bit
+   per vocabulary entry. It removes special tokens and gathers legal IDs
+   in ascending order. At a branch the existing greedy or seeded sampler
+   sees only legal logits. A forced continuation consumes no random draw.
+3. The [batch decoder](src/inference_engine/batch_decoder.py) advances the
+   matcher once per new token. The cursor stays on the input row through
+   compaction, pause and replay. A failed matcher retires its own row.
+   Once the root closes, generation ends without an extra EOS token.
+4. Before reporting success the provider parses and validates the actual
+   decoded text. This checks the boundary between token masks and the
+   incremental text decoder. [Offline tests](tests/test_json_schema.py)
+   exercise this with a byte tokenizer and tiny Llama, including cancellation
+   and forced KV recomputation.
+
+### Prompt-only comparison on Apple M4
+
+```sh
+HF_HUB_OFFLINE=1 python -m unittest discover -s tests
+python examples/benchmark_json_schema.py --offline --device mps --precision fp16 --attention metal-decode
+```
+
+The [benchmark](examples/benchmark_json_schema.py) compares the existing
+unconstrained path from `98fd866` with the new grammar on one resident
+SmolLM2-135M. Both modes use the same prompt, greedy decoding and a 24-token
+cap. Each concurrency level gets a warm-up pair and eight alternating
+measured pairs. Timings include provider validation and exclude model load,
+first compilation, HTTP and the benchmark's independent scoring.
+
+| Concurrent requests | Valid JSON matching schema, prompt → grammar | Both fields correct | Median wave ms | Aggregate output tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 0/8 → 8/8 | 0/8 → 2/8 | 149.8 → 98.2 | 160.2 → 152.8 |
+| 4 | 0/32 → 32/32 | 0/32 → 8/32 | 180.6 → 131.1 | 531.6 → 457.5 |
+
+Constrained outputs averaged 15 tokens versus 24 for prompt-only generation.
+This explains how waves finished sooner despite lower throughput. Different
+output lengths prevent isolating the per-token cost of masking in this test.
+The final constrained wave labeled all four tickets as urgent billing issues.
+Only 10 of 40 outputs had both fields correct. These four repeated prompts
+demonstrate format compliance, with too little variety to estimate general
+extraction accuracy. [Raw measurements](benchmarks/json_schema_smollm2_m4.json).
