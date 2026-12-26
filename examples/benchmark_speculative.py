@@ -8,6 +8,7 @@ from time import perf_counter
 
 import torch
 
+from inference_engine.precision import PRECISIONS
 from inference_engine.speculative import SpeculationStats, SpeculativeRunner
 from inference_engine.torch_runner import TorchRunner
 
@@ -72,7 +73,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
     parser.add_argument("--draft-model")
-    parser.add_argument("--precision", choices=("fp32", "fp16", "int8"), default="fp32")
+    parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--lookahead", type=int, default=4)
