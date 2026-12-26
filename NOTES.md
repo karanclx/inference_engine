@@ -2166,3 +2166,134 @@ The small timing differences give little evidence of a speed change.
 Schema compliance rose from 50% to 100%, while exact task accuracy stayed
 at 25% on four repeated prompts. A schema-valid call can still select the
 wrong operation. [Raw samples](benchmarks/tools_smollm2_m4.json).
+
+## 28. Native Qwen2 and Qwen2.5
+
+Before this change, Qwen could run through the Hugging Face fallback.
+The local paged scheduler, chunked prefill and Metal decode path require
+the engine's own decoder. Qwen2.5 uses the `qwen2` model type, so one
+architecture adapter covers both generations of dense text checkpoints.
+
+### Try an instruction-tuned model
+
+From the repository root with the environment activated, run the following
+on Apple Silicon. Add `--offline` after downloading the weights. The CPU
+version uses the same command without the device, precision and attention
+options.
+
+```sh
+inference-serve --model Qwen/Qwen2.5-0.5B-Instruct \
+  --device mps --precision fp16 --attention metal-decode --prefix-cache
+```
+
+Use the default alias `local` in a second terminal. The server applies the
+tokenizer's chat template and avoids inserting special tokens twice.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local")
+reply = client.chat.completions.create(
+    model="local", temperature=0, max_tokens=24,
+    messages=[{"role": "user", "content": "What is the capital of France? Give only the city name."}],
+)
+print(reply.choices[0].message.content)
+```
+
+On the test machine, both FP16 and INT8 returned Paris and stopped. Both
+also summarized the [local airport lookup](examples/tool_calling.py) correctly
+after receiving its result. Each server process still hosts one checkpoint.
+
+### What changes between model families
+
+[Architecture dispatch](src/inference_engine/architectures.py) reads the
+checkpoint's `model_type` and validates it before allocating layers. The
+[loader](src/inference_engine/llama_weights.py) constructs the selected
+shapes on the meta device, then strictly assigns checkpoint tensors.
+A missing bias or an incompatible output head fails at load time.
+Existing imports of `LlamaDecoder`, `LlamaSpec` and `load_llama` still work.
+
+[vLLM's Qwen2 implementation](https://docs.vllm.ai/en/v0.10.2/api/vllm/model_executor/models/qwen2.html)
+and [SGLang's Qwen2 implementation](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/qwen2.py)
+use biased QKV projections and a bias-free output projection. We retain
+the separate Q, K and V matrices from the checkpoint. The shared
+[attention layer](src/inference_engine/llama_layers.py) computes each
+projection as `x @ W.T + b` for Qwen2. Dropping the query or key bias
+changes the vectors before rotary embedding and therefore the attention
+scores. Llama keeps its original bias-free projections. Both share
+RMSNorm, SwiGLU, grouped attention, rotary tables and cache management.
+
+[INT8 conversion](src/inference_engine/quantization.py) keeps the biases
+in FP16 and adds them once after the packed matmul. The fallback uses
+the bias argument of the linear operator. The embedding and output head
+keep the checkpoint's tying convention.
+
+The [tested configuration](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)
+has 24 layers, 14 query heads, two KV heads and a head dimension of 64.
+Each KV head serves seven query heads. FP16 KV storage per token is
+`24 × 2 × 2 × 64 × 2 = 12,288` bytes. Its rotary base is 1,000,000.
+A window size is present but windowing is explicitly disabled.
+The [runner](src/inference_engine/torch_runner.py) reads the optional
+generation configuration for stop IDs, including both 151645 and 151643
+on this checkpoint. Sampling settings remain controlled by each request.
+
+Supported checkpoints use dense full attention, standard split-half RoPE,
+SiLU and one floating-point `model.safetensors` file. Active sliding windows,
+scaled RoPE, MoE, Qwen3, multimodal variants and sharded checkpoints remain
+outside this loader. Metal attention requires 64-wide heads. Use PyTorch
+attention for other supported head dimensions.
+
+### Correctness
+
+```sh
+HF_HUB_OFFLINE=1 python -m unittest discover -s tests
+python examples/verify_llama.py --model Qwen/Qwen2.5-0.5B-Instruct --offline --preallocate --max-tokens 12 --json
+```
+
+[Offline tests](tests/test_qwen2.py) use small independent Transformers
+models with deliberately nonzero biases, tied and untied heads, static and
+paged KV, compact precision and unsupported configuration checks.
+The [pretrained verification](benchmarks/qwen2_parity_m4.json) used revision
+`7ae557604adf67be50417f59c2c2f167def9a775` on CPU in FP32. It compares
+every block and logit tensor on three prompts, then cached native logits
+against full-prefix Hugging Face recomputation. The reference uses greedy
+decoding with repetition penalty 1.0 so both sides select raw argmax.
+
+All 36 token IDs and decoded text matched. Maximum absolute differences
+were 0.0000878 across block outputs, 0.0000693 on prefill logits and
+0.000167 on cached logits. The original SmolLM2 verifier also passed
+on three prompts with six greedy steps each.
+
+### Performance on Apple M4
+
+```sh
+python examples/benchmark_architectures.py --offline --device cpu
+python examples/benchmark_architectures.py --offline --device mps
+python examples/benchmark_tools.py --offline --model Qwen/Qwen2.5-0.5B-Instruct --device mps --precision fp16 --attention metal-decode
+```
+
+The [benchmark](examples/benchmark_architectures.py) measures a 64-token
+prefill followed by 16 greedy decode steps. It alternates execution order
+over six measured pairs after a warm-up pair. Rates below are medians for
+the entire batch, excluding loading, tokenization and HTTP.
+
+| Device and path | Batch 1 prefill ms | Batch 1 tok/s | Batch 4 prefill ms | Batch 4 tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| CPU FP32, Hugging Face Qwen | 78.7 | 29.7 | 169.7 | 68.1 |
+| CPU FP32, native Qwen | 79.3 | 29.1 | 174.3 | 66.5 |
+| MPS FP16, native SmolLM2-135M | 12.3 | 162.8 | 31.2 | 571.3 |
+| MPS FP16, native Qwen2.5-0.5B-Instruct | 27.3 | 73.1 | 77.9 | 271.6 |
+
+The [CPU comparison](benchmarks/qwen2_cpu_m4.json) uses identical Qwen
+weights and verifies the same generated IDs. The native paged path was
+about 2.3% slower at batch four than the existing Transformers cache path.
+The [MPS comparison](benchmarks/qwen2_mps_m4.json) holds the native paged
+Metal decode path constant and changes models. The checkpoints differ in
+size, vocabulary and tokenizer, so the gap cannot isolate architectural cost.
+
+On the previous four repeated [tool tasks](examples/benchmark_tools.py),
+[Qwen](benchmarks/tools_qwen2_m4.json) matched the requested name and code
+40/40 times versus 10/40 for [SmolLM2](benchmarks/tools_smollm2_m4.json).
+Both returned 40 schema-valid calls. Median four-request SDK latency
+increased from 219.6 to 360.7 ms. This is a small instruction-following
+check. Model size, training, chat formatting and token counts all changed.
