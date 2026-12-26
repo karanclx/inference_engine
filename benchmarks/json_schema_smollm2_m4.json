@@ -1,0 +1,347 @@
+{
+  "baseline": "98fd866",
+  "config": {
+    "model": "HuggingFaceTB/SmolLM2-135M",
+    "echo": false,
+    "served_model_name": "local",
+    "port": 8000,
+    "enable_metrics": false,
+    "offline": true,
+    "device": "mps",
+    "precision": "fp16",
+    "attention": "metal-decode",
+    "batch_size": 4,
+    "batch_tokens": 4096,
+    "page_size": 16,
+    "step_tokens": null,
+    "preempt": false,
+    "schedule_policy": "fifo",
+    "prefix_cache": false,
+    "max_tokens": 512,
+    "slots": 8,
+    "queue": 32,
+    "timeout": 120
+  },
+  "torch": "2.16.0",
+  "xgrammar": "0.2.9",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "topic": {
+        "type": "string",
+        "enum": [
+          "billing",
+          "shipping"
+        ]
+      },
+      "urgent": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "topic",
+      "urgent"
+    ],
+    "additionalProperties": false
+  },
+  "results": {
+    "1": {
+      "summary": {
+        "prompt_only": {
+          "requests": 8,
+          "valid": 0,
+          "correct": 0,
+          "tokens": 192,
+          "median_wave_ms": 149.83533299528062,
+          "median_tokens_per_second": 160.18062406952424
+        },
+        "schema": {
+          "requests": 8,
+          "valid": 8,
+          "correct": 2,
+          "tokens": 120,
+          "median_wave_ms": 98.18397849448957,
+          "median_tokens_per_second": 152.78585200639714
+        }
+      },
+      "last_outputs": {
+        "schema": [
+          "{\"topic\":\"billing\",\"urgent\":true}"
+        ],
+        "prompt_only": [
+          "1234567890\n\nThe JSON is a string that contains the data.\n\n"
+        ]
+      },
+      "samples": {
+        "prompt_only": [
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 24,
+            "wave_ms": 154.16045900201425,
+            "tokens_per_second": 155.68194435439776
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 24,
+            "wave_ms": 157.14595900499262,
+            "tokens_per_second": 152.72425808440613
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 24,
+            "wave_ms": 151.8156249949243,
+            "tokens_per_second": 158.08649472544346
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 24,
+            "wave_ms": 150.65437500015832,
+            "tokens_per_second": 159.30503179861043
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 24,
+            "wave_ms": 146.09887500409968,
+            "tokens_per_second": 164.27231215385154
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 24,
+            "wave_ms": 148.06249999674037,
+            "tokens_per_second": 162.09371042990875
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 24,
+            "wave_ms": 149.01629099040292,
+            "tokens_per_second": 161.05621634043803
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 24,
+            "wave_ms": 147.54412497859448,
+            "tokens_per_second": 162.66320331956214
+          }
+        ],
+        "schema": [
+          {
+            "valid": 1,
+            "correct": 0,
+            "tokens": 15,
+            "wave_ms": 102.13529100292362,
+            "tokens_per_second": 146.8640256732673
+          },
+          {
+            "valid": 1,
+            "correct": 0,
+            "tokens": 15,
+            "wave_ms": 97.33454100205563,
+            "tokens_per_second": 154.1076769415619
+          },
+          {
+            "valid": 1,
+            "correct": 0,
+            "tokens": 15,
+            "wave_ms": 99.56499998224899,
+            "tokens_per_second": 150.65535080273474
+          },
+          {
+            "valid": 1,
+            "correct": 1,
+            "tokens": 15,
+            "wave_ms": 99.0334159869235,
+            "tokens_per_second": 151.46402707123238
+          },
+          {
+            "valid": 1,
+            "correct": 0,
+            "tokens": 15,
+            "wave_ms": 97.22362499451265,
+            "tokens_per_second": 154.28348820409246
+          },
+          {
+            "valid": 1,
+            "correct": 0,
+            "tokens": 15,
+            "wave_ms": 95.6691250030417,
+            "tokens_per_second": 156.79039606062133
+          },
+          {
+            "valid": 1,
+            "correct": 0,
+            "tokens": 15,
+            "wave_ms": 94.25354198901914,
+            "tokens_per_second": 159.14521283186951
+          },
+          {
+            "valid": 1,
+            "correct": 1,
+            "tokens": 15,
+            "wave_ms": 102.7505419915542,
+            "tokens_per_second": 145.98463141180275
+          }
+        ]
+      }
+    },
+    "4": {
+      "summary": {
+        "prompt_only": {
+          "requests": 32,
+          "valid": 0,
+          "correct": 0,
+          "tokens": 768,
+          "median_wave_ms": 180.57772901374847,
+          "median_tokens_per_second": 531.62835750838
+        },
+        "schema": {
+          "requests": 32,
+          "valid": 32,
+          "correct": 8,
+          "tokens": 480,
+          "median_wave_ms": 131.1351459880825,
+          "median_tokens_per_second": 457.5494146008739
+        }
+      },
+      "last_outputs": {
+        "schema": [
+          "{\"topic\":\"billing\",\"urgent\":true}",
+          "{\"topic\":\"billing\",\"urgent\":true}",
+          "{\"topic\":\"billing\",\"urgent\":true}",
+          "{\"topic\":\"billing\",\"urgent\":true}"
+        ],
+        "prompt_only": [
+          "1234567890\n\nThe JSON is a string that contains the data.\n\n",
+          "2018-01-01 00:00:00\nTicket: When",
+          "1234567890\n\nThe JSON is a string with a lot of information.\n",
+          "1234567890\n\nThe JSON is sent to the server, and the server sends"
+        ]
+      },
+      "samples": {
+        "prompt_only": [
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 96,
+            "wave_ms": 194.77316699340008,
+            "tokens_per_second": 492.8810342918179
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 96,
+            "wave_ms": 194.19262500014156,
+            "tokens_per_second": 494.3545101155619
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 96,
+            "wave_ms": 183.95412500831299,
+            "tokens_per_second": 521.869243191267
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 96,
+            "wave_ms": 180.22416598978452,
+            "tokens_per_second": 532.6699639461307
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 96,
+            "wave_ms": 180.8641250245273,
+            "tokens_per_second": 530.7851957207172
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 96,
+            "wave_ms": 180.26399999507703,
+            "tokens_per_second": 532.5522567047316
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 96,
+            "wave_ms": 180.29133300296962,
+            "tokens_per_second": 532.4715192960427
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 96,
+            "wave_ms": 178.6307919828687,
+            "tokens_per_second": 537.4213422801525
+          }
+        ],
+        "schema": [
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 60,
+            "wave_ms": 142.40445900941268,
+            "tokens_per_second": 421.3351212270264
+          },
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 60,
+            "wave_ms": 135.70495901512913,
+            "tokens_per_second": 442.1356480665594
+          },
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 60,
+            "wave_ms": 139.78454199968837,
+            "tokens_per_second": 429.2320105046648
+          },
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 60,
+            "wave_ms": 130.65354200080037,
+            "tokens_per_second": 459.22980028840277
+          },
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 60,
+            "wave_ms": 131.61674997536466,
+            "tokens_per_second": 455.86902891334495
+          },
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 60,
+            "wave_ms": 128.6337920173537,
+            "tokens_per_second": 466.4404201961607
+          },
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 60,
+            "wave_ms": 128.80420801229775,
+            "tokens_per_second": 465.82329044926405
+          },
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 60,
+            "wave_ms": 129.4292919919826,
+            "tokens_per_second": 463.573578102526
+          }
+        ]
+      }
+    }
+  }
+}
