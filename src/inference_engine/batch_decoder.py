@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import torch
 from tokenizers.decoders import DecodeStream
 
+from inference_engine.choices import ChoiceCursor
 from inference_engine.kv_cache import StaticKVCache
 from inference_engine.paged_cache import PagedKVCache
 from inference_engine.sampling import RowSampler
@@ -17,6 +18,7 @@ class BatchInput:
     limit: int
     temperature: float | None
     sampler: RowSampler | None = None
+    choice: ChoiceCursor | None = None
 
 
 class BatchDecoder:
@@ -89,7 +91,10 @@ class BatchDecoder:
         ).logits[:, -1]
         # Transfer a fully controlled batch once. Keep the compact argmax
         # transfer for greedy and mixed batches, including inactive rows.
-        if all(row.sampler is not None for row in self.rows):
+        if all(row.choice is not None for row in self.rows):
+            # Forced edges need no scores. Only branching rows read logits.
+            tokens = [0] * len(self.rows)
+        elif all(row.sampler is not None for row in self.rows):
             logits = logits.cpu()
             tokens = [0] * len(self.rows)
         else:
@@ -100,7 +105,10 @@ class BatchDecoder:
                 results.append(None)
                 continue
             self.counts[i] += 1
-            if row.sampler is not None:
+            complete = False
+            if row.choice is not None:
+                tokens[i], complete = row.choice.advance(logits[i], row.sampler)
+            elif row.sampler is not None:
                 tokens[i] = row.sampler.draw(logits[i])
             elif row.temperature:
                 tokens[i] = select_token(logits[i], row.temperature)
@@ -112,6 +120,8 @@ class BatchDecoder:
             else:
                 text = self.decoders[i].step(self.runner.tokenizer.backend_tokenizer, token) or ""
                 reason = "length" if self.counts[i] == row.limit else None
+                if complete:
+                    reason = "stop"
             results.append(TokenStep(token, text, len(row.ids), self.counts[i], reason))
         self.inputs = torch.tensor(tokens, device=self.runner.device).unsqueeze(1)
         return results
