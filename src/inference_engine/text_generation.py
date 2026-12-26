@@ -15,6 +15,21 @@ def invalid_sampling_field(top_k, top_p, seed):
     return None
 
 
+def validate_choices(labels):
+    if not isinstance(labels, (tuple, list)) or not 1 <= len(labels) <= 64:
+        raise ValueError("Expected 1 to 64 choices.")
+    if any(not isinstance(s, str) or not 1 <= len(s) <= 256 for s in labels):
+        raise ValueError("Each choice must be a string of 1 to 256 characters.")
+    if len(set(labels)) != len(labels):
+        raise ValueError("Choices must be distinct.")
+    for label in labels:
+        try:
+            label.encode("utf-8")
+        except UnicodeError:
+            raise ValueError("Invalid Unicode in choice.") from None
+    return tuple(labels)
+
+
 @dataclass(frozen=True, slots=True)
 class TextRequest(InferenceRequest):
     add_special_tokens: bool = True
@@ -22,9 +37,14 @@ class TextRequest(InferenceRequest):
     top_k: int = 0
     top_p: float = 1.0
     seed: int | None = None
+    choices: tuple[str, ...] | None = None
 
     def __post_init__(self):
         InferenceRequest.__post_init__(self)
+        if self.choices is not None:
+            if self.stop:
+                raise ValueError("Stop strings could truncate a choice.")
+            object.__setattr__(self, "choices", validate_choices(self.choices))
         field = invalid_sampling_field(self.top_k, self.top_p, self.seed)
         if field:
             raise ValueError(f"invalid {field}")
