@@ -1843,3 +1843,97 @@ four-request wave exceeded the fastest baseline wave. The
 timings. Treat those small differences as noise. The benefit depends on
 the distribution of logit values and on the host's integer sort. Greedy
 decoding and temperature-only sampling skip this sort entirely.
+
+## 25. Constrained choice decoding
+
+A router expecting `route_0` or `route_1` can fail when the model emits
+an explanation, punctuation or another label. Constrained decoding makes
+membership in a finite set a property of every successful completion.
+It still takes a capable model to select the right label.
+
+The API follows [vLLM's structured choice example](https://docs.vllm.ai/en/latest/examples/features/structured_outputs/).
+[SGLang's frontend](https://docs.sglang.io/docs/references/frontend/frontend_tutorial)
+also exposes a choice list for tasks such as tool selection. This engine
+uses token-level filtering and supports finite strings only. General regex,
+JSON Schema and tool execution remain outside this implementation.
+
+### Try it
+
+With the [local OpenAI client](README.md#serve-the-model-locally), send the
+following request. The same extension works on text completions and streams.
+
+```python
+labels = ["shipping", "refund", "account", "other"]
+response = client.chat.completions.create(
+    model="local",
+    messages=[{"role": "user", "content": "Classify this ticket. I need a refund."}],
+    max_completion_tokens=16,
+    temperature=0,
+    extra_body={"structured_outputs": {"choice": labels}},
+)
+label = response.choices[0].message.content
+assert label in labels
+print(label)
+```
+
+For direct use, pass `TextRequest("local", prompt, choices=tuple(labels))`
+from [text_generation.py](src/inference_engine/text_generation.py) to a
+dynamic or continuous batching engine with the matching model alias.
+
+- Supply 1–64 distinct strings of 1–256 characters each. Case and whitespace
+  count. Each label must fit the output limit and decode exactly without
+  special tokens. Choose a budget large enough for the longest label.
+- Stop strings could truncate a label, so the server rejects that combination.
+  Invalid choices return HTTP 400 before streaming begins. Echo mode cannot
+  enforce choices.
+- A successful stream ends with `finish_reason="stop"`. Accumulate all text
+  deltas before consuming the result. A disconnected stream may be incomplete.
+
+### Inside the decoder
+
+1. The [batch provider](src/inference_engine/providers/batched.py) builds a
+   [token trie](src/inference_engine/choices.py) off the event loop. Each
+   path spells the tokenizer's canonical encoding of one label. Compilation
+   checks incremental detokenization using the same decoder as generation.
+   The scheduler reserves output space for the longest path, even if the
+   caller specified a larger maximum.
+2. Each job carries a cursor. At a branch, the
+   [decoder](src/inference_engine/batch_decoder.py) gathers legal logits
+   in token-ID order, applies greedy selection or the existing temperature,
+   top-k and top-p sampler, then maps back to a vocabulary ID. This restricts
+   the distribution before sampling. Greedy local choices need not maximize
+   the joint likelihood of the whole label.
+3. A single legal continuation consumes no random draw. Each step still
+   runs a model forward to advance KV state. At a leaf the decoder finishes
+   immediately. If a label is also a token prefix of another, EOS becomes
+   legal alongside the next edges. Selecting EOS counts one generated
+   token without emitting text.
+4. Each cursor stays attached to its request during batch compaction and
+   preemption. KV replay rebuilds past activations without advancing the
+   cursor again. Unconstrained jobs can occupy other rows in the same batch.
+
+### Comparison with prompt-only generation
+
+```sh
+python examples/benchmark_choices.py --offline --device mps --precision fp16 --attention metal-decode
+```
+
+The [benchmark](examples/benchmark_choices.py) compares the existing greedy
+path from `d15090b` with constrained generation on the same resident
+SmolLM2-135M, Apple M4 and paged scheduler. Both receive the same prompt
+listing four routes and the same three-token budget. The harness verifies
+equal token counts, measures the whole wave including trie construction,
+and excludes startup and HTTP. Each concurrency level gets a warm-up pair
+and eight measured pairs with alternating order.
+
+| Concurrent requests | Median wave ms, free → choice | Exact label, free → choice | Correct route, free → choice |
+| --- | ---: | ---: | ---: |
+| 1 | 25.82 → 26.45 | 0/8 → 8/8 | 0/8 → 2/8 |
+| 4 | 40.15 → 41.48 | 0/32 → 32/32 | 0/32 → 8/32 |
+
+At four concurrent requests the median wave took about 1.32 ms longer.
+All 40 constrained responses were legal, yet just 10 matched the intended
+route. The final four-request wave returned `route_0` for all four questions.
+The workload repeats four simple prompts on a base model. It measures format
+compliance and overhead, with too few distinct examples to estimate general
+classification quality. [Raw results](benchmarks/choices_smollm2_m4.json).
