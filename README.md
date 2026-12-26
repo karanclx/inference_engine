@@ -89,7 +89,9 @@ python examples/benchmark_precision.py --offline --device mps --attention metal-
 
 [AWQ calibration](NOTES.md#30-awq-calibration-for-int4) uses representative
 text to reduce INT4 prediction error. Calibrate once per checkpoint, then
-reuse the scale file with generation or `inference-serve`.
+reuse the scale file with generation or `inference-serve`. Add `--clip`
+during calibration for [groupwise clipping search](NOTES.md#31-awq-clipping-search).
+Both file types use the same `--awq-scales` flag at inference.
 
 ```sh
 python examples/calibrate_awq.py --offline --text examples/awq_calibration.txt --output smol.awq.safetensors
