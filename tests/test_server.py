@@ -13,7 +13,7 @@ if find_spec("aiohttp") is None:
 from aiohttp.test_utils import TestClient, TestServer
 
 from inference_engine import InferenceEngine, ModelRegistry, ModelSpec
-from inference_engine.errors import PromptLimitError
+from inference_engine.errors import ChoiceError, PromptLimitError
 from inference_engine.http_api import create_app
 from inference_engine.provider import ProviderResult
 from inference_engine.server import arguments, build_engine
@@ -27,6 +27,8 @@ class Local:
 
     async def generate(self, request, model):
         self.last_request = request
+        if request.prompt == "bad-choice":
+            raise ChoiceError("private tokenizer details")
         if request.prompt == "limit":
             raise PromptLimitError("secret token count")
         return ProviderResult("hello 🪐", "length", {"prompt_tokens": 4, "completion_tokens": 2})
@@ -125,6 +127,26 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         for messages in ([], [{"role": "tool", "content": "abc"}], [{"role": "user"}]):
             res = await client.post("/v1/chat/completions", json=dict(model="local", messages=messages))
             self.assertEqual(res.status, 400)
+
+    async def test_choice_validation_and_errors(self):
+        client = await self.serve(tokenizer=Mock(chat_template=None))
+        body = dict(model="local", prompt="hi")
+        for value in ({}, {"regex": "a"}, {"choice": []}, {"choice": [""]},
+                      {"choice": ["a", "a"]}, {"choice": ["a", 1]}, {"choice": "a"},
+                      {"choice": ["a" * 257]}, {"choice": list(map(str, range(65)))}):
+            response = await client.post("/v1/completions", json=dict(body, structured_outputs=value))
+            self.assertEqual(response.status, 400)
+            self.assertEqual((await response.json())["error"]["param"], "structured_outputs")
+        options = {"choice": ["yes", "no"]}
+        for change in ({"stop": "s"}, {"prompt": "bad-choice"}):
+            response = await client.post("/v1/completions", json={**body, **change,
+                                                                "structured_outputs": options})
+            self.assertEqual(response.status, 400)
+            self.assertNotIn("private", await response.text())
+        response = await client.post("/v1/chat/completions", json=dict(
+            model="local", messages=[dict(role="user", content="hi")], structured_outputs=options))
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.provider.last_request.choices, ("yes", "no"))
 
     async def test_sampling_options_on_both_endpoints(self):
         client = await self.serve(tokenizer=Mock(chat_template=None))
