@@ -7,6 +7,7 @@ from aiohttp import web
 
 from inference_engine import InferenceEngine, ModelRegistry, ModelSpec
 from inference_engine.http_api import create_app
+from inference_engine.precision import PRECISIONS
 
 
 def arguments(argv=None):
@@ -19,7 +20,7 @@ def arguments(argv=None):
     parser.add_argument("--enable-metrics", action="store_true", help="serve Prometheus at /metrics")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
-    parser.add_argument("--precision", choices=("fp32", "fp16", "int8"), default="fp32")
+    parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
     parser.add_argument("--attention", choices=("torch", "metal", "metal-decode"), default="torch")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--batch-tokens", type=int, default=4096)
