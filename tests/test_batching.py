@@ -14,7 +14,8 @@ from transformers import PreTrainedTokenizerFast
 
 from inference_engine import InferenceEngine, InferenceRequest, ModelRegistry, ModelSpec
 from inference_engine.batch_decoder import BatchDecoder
-from inference_engine.errors import InferenceTimeoutError, ProviderError
+from inference_engine.choices import ChoiceCursor
+from inference_engine.errors import ChoiceError, InferenceTimeoutError, ProviderError
 from inference_engine.kv_cache import StaticKVCache
 from inference_engine.llama import LlamaDecoder, LlamaSpec
 from inference_engine.providers.batched import DynamicBatchProvider
@@ -48,6 +49,45 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.runner = make_runner()
         self.registry = ModelRegistry([ModelSpec("chat", "local", "tiny", 8)])
+
+    def test_overlapping_choices_allow_eos_only_at_terminal(self):
+        for selection, expected in [(4, 4), (2, 2)]:
+            cursor = ChoiceCursor(self.runner, ("a", "a b"), 2)
+            logits = torch.zeros(5)
+            logits[4] = 100
+            self.assertEqual(cursor.advance(logits, None), (1, False))
+            logits[selection] = 200
+            self.assertEqual(cursor.advance(logits, None), (expected, True))
+
+    def test_choice_rejects_lossy_text_special_tokens_and_truncation(self):
+        for text in ("a   b", "<eos>", "a b c", "unknown"):
+            with self.subTest(text=text), self.assertRaises(ChoiceError):
+                ChoiceCursor(self.runner, (text,), 2)
+
+    async def test_mixed_constrained_and_free_streams(self):
+        engine = self.engine(DynamicBatchProvider(self.runner, max_batch_size=2, wait_ms=100))
+        request = TextRequest("chat", "b", choices=("a b", "a c"), seed=0,
+                              temperature=.8, top_k=2, top_p=.9)
+        free = InferenceRequest("chat", "a", max_tokens=4)
+
+        async def collect():
+            async with engine.stream(request) as stream:
+                return [e async for e in stream]
+
+        events, normal = await asyncio.gather(collect(), engine.infer(free))
+        label = "".join(event.delta for event in events)
+        self.assertIn(label, request.choices)
+        self.assertEqual(events[-1].finish_reason, "stop")
+        self.assertEqual(events[-1].usage["completion_tokens"], 2)
+        self.assertEqual(normal.output, "".join(t.text for t in self.runner.tokens("a", 4)))
+        self.assertEqual((await engine.infer(request)).output, label)
+
+    async def test_choice_reserves_only_longest_path(self):
+        engine = self.engine(ContinuousBatchProvider(
+            self.runner, page_size=2, max_batch_tokens=4, prefix_cache=True, wait_ms=0,
+        ))
+        request = TextRequest("chat", "a b c", max_tokens=8, choices=("b c",))
+        self.assertEqual((await engine.infer(request)).output, "b c")
 
     def engine(self, provider, timeout=5):
         return InferenceEngine(self.registry, {"local": provider}, timeout_seconds=timeout)
@@ -634,6 +674,16 @@ class PreemptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.output, serial[0].output)
         self.assertEqual(second.output, (await engine.infer(InferenceRequest(
             "chat", "c", max_tokens=3))).output)
+
+    async def test_choice_cursor_survives_preemption(self):
+        engine = self.setup_engine(step=3)
+        labels = ("a b c " * 4 + "a b", "b c a " * 4 + "b c")
+        requests = [TextRequest("chat", p, max_tokens=15, choices=(label,))
+                    for p, label in zip(("a", "b"), labels, strict=True)]
+        answers = await asyncio.gather(*(engine.infer(r) for r in requests))
+        self.assertEqual(self.provider.resumptions, 1)
+        self.assertEqual(tuple(a.output for a in answers), labels)
+        self.assertTrue(all(a.finish_reason == "stop" for a in answers))
 
     async def test_sampling_never_repeated(self):
         engine = self.setup_engine()
