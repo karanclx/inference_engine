@@ -1,0 +1,21 @@
+A cyclist starts at the station and follows the canal for six kilometers. At the bridge she turns north, passes two schools and stops at the bakery. If her average speed is twelve kilometers per hour, how long does the first section of her trip take? Six divided by twelve is half an hour.
+The report covers three months of ticket sales. In April the theater sold 320 tickets. In May it sold 410. June brought another 390 visitors. The manager wants a table showing the monthly totals and a short explanation of the trend.
+User: Write a polite message to reschedule a meeting.
+Assistant: Could we meet on Thursday morning instead? I have a scheduling conflict on Wednesday. Please let me know which time works best for you.
+User: Return the location and the number of available seats in JSON.
+Assistant: {"location": "Harbor Hall", "available_seats": 27}
+A compiler translates a program into a form that a machine can execute. During parsing it checks the structure of the source. Later passes can remove redundant calculations and choose registers for intermediate results. A program that passes these checks may still produce the wrong answer.
+def count_words(lines):
+    counts = {}
+    for line in lines:
+        for word in line.lower().split():
+            counts[word] = counts.get(word, 0) + 1
+    return counts
+
+A seed contains a young plant and a supply of nutrients. Under suitable conditions the root emerges first. The shoot then grows toward the light. Leaves capture energy and provide the plant with sugars for growth.
+To find an item in a sorted list, compare it with the middle element. If it is smaller, continue in the left half. Otherwise check the right half. Stop when the search interval becomes empty or the item is found.
+The train arrived early. Mira stepped onto the platform carrying a notebook and a small brown suitcase. She had read about the city for years, yet the first thing she noticed was the smell of bread from a shop across the street.
+A database index trades extra storage and slower writes for faster lookups. Before creating an index, inspect the queries that run most frequently. Measure the change using representative data and a consistent workload.
+Question: Which instrument measures atmospheric pressure?
+Answer: A barometer.
+The museum opens at nine on Saturday and closes at five. Visitors can reserve a guided tour online or buy a ticket at the front desk. Children under six enter free when accompanied by an adult.
