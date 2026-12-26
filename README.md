@@ -54,6 +54,9 @@ The engine automatically accelerates full-vocabulary top-p sorting when
 the scores fit exactly in FP16. To try it, use `top_p=0.9` with positive
 temperature and omit `top_k`.
 
+For classification, pass `extra_body={"structured_outputs": {"choice": ["yes", "no"]}}`
+to restrict the answer to one label. [Constrained decoding and routing results](NOTES.md#25-constrained-choice-decoding).
+
 Add `--enable-metrics` to expose queue, latency, token and KV cache metrics
 at `http://127.0.0.1:8000/metrics`. [Prometheus queries and overhead](NOTES.md#21-serving-metrics).
 
