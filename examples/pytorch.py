@@ -14,6 +14,7 @@ async def main(args):
     runner = await asyncio.to_thread(
         TorchRunner.load, args.model, device=args.device,
         use_cache=not args.no_cache, preallocate=args.preallocate,
+        awq_scales=args.awq_scales,
         precision=args.precision, local_files_only=args.offline, scratch=args.scratch,
     )
     if args.speculative_tokens:
@@ -47,6 +48,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
     parser.add_argument("--speculative-tokens", type=int, help="verify up to K draft tokens")
     parser.add_argument("--draft-model", help="optional compatible scratch model instead of n-grams")
+    parser.add_argument("--awq-scales", help="calibrated scale file for the INT4 target")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--max-tokens", type=int, default=32)
