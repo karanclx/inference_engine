@@ -139,3 +139,36 @@ class SchemaTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(SchemaCursor, "advance", return_value=(self.runner.tokenizer.encode("x")[0], True)):
             with self.assertRaises(ProviderError):
                 await self.engine.infer(TextRequest("local", "a", json_schema=SCHEMA))
+
+    async def test_tool_arguments_follow_selected_branch(self):
+        from inference_engine.tool_calling import parse_tools
+
+        tools = [{"type": "function", "function": {
+            "name": name, "parameters": {"type": "object", "properties": {
+                "id": {"type": "string", "enum": [value]}}, "required": ["id"],
+                "additionalProperties": False},
+        }} for name, value in (("a", "x"), ("b", "y"))]
+        required = parse_tools(dict(tools=tools, tool_choice="required"))
+        forced = parse_tools(dict(tools=tools, tool_choice={"type": "function", "function": {"name": "b"}}))
+        answers = await asyncio.gather(*(self.engine.infer(
+            TextRequest("local", "a", tool_plan=plan, max_tokens=64, seed=0, temperature=.8)
+        ) for plan in (required, forced)))
+        for answer in answers:
+            self.assertEqual(answer.finish_reason, "stop")
+            value = json.loads(answer.output)
+            self.assertEqual(value["arguments"], {"id": {"a": "x", "b": "y"}[value["name"]]})
+        self.assertEqual(json.loads(answers[1].output)["name"], "b")
+
+    async def test_auto_supports_plain_answer_and_no_argument_call(self):
+        from inference_engine.tool_calling import parse_tools
+
+        plan = parse_tools({"tools": [{"type": "function", "function": {"name": "ping"}}]})
+        for doc in ('{"content":"hello"}', '{"name":"ping","arguments":{}}'):
+            cursor = await self.provider._schema_cursor(plan)
+            for target in self.runner.tokenizer.encode(doc, add_special_tokens=False):
+                logits = torch.zeros(257)
+                logits[target] = 10
+                actual, complete = cursor.advance(logits, None)
+                self.assertEqual(actual, target)
+            self.assertTrue(complete)
+            cursor.validate(doc)
