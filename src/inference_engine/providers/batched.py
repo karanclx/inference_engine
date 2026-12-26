@@ -91,6 +91,8 @@ class DynamicBatchProvider(PyTorchProvider):
         schema = None
         if isinstance(request, TextRequest) and request.json_schema is not None:
             schema = await self._schema_cursor(request.json_schema)
+        elif isinstance(request, TextRequest) and request.tool_plan is not None:
+            schema = await self._schema_cursor(request.tool_plan)
         constraint = schema or choice
         sampler = None
         if (isinstance(request, TextRequest) and request.temperature
