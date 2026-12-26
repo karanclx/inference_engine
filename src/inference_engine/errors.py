@@ -24,3 +24,7 @@ class EngineBusyError(InferenceEngineError):
 
 class PromptLimitError(ValueError):
     """Tokenized input and requested output exceed the serving budget."""
+
+
+class ChoiceError(ValueError):
+    """The local tokenizer cannot satisfy the requested output choices."""
