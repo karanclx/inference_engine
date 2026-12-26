@@ -8,7 +8,9 @@ from time import perf_counter
 import torch
 from torch.nn import functional as F
 
+from inference_engine.int4 import GROUP_SIZE, Int4Linear
 from inference_engine.paged_cache import PagePool, PagedKVCache
+from inference_engine.precision import PRECISIONS
 from inference_engine.torch_runner import TorchRunner
 
 
@@ -80,13 +82,16 @@ def measure(runner, pool, ids, steps):
 
 
 def main(args):
-    modes = ["fp32", "fp16", "int8"]
+    modes = PRECISIONS
     runners = {name: TorchRunner.load(
         args.model, device=args.device, scratch=True, preallocate=True,
         local_files_only=args.offline, precision=name,
     ) for name in modes}
     tokenizer = runners["fp32"].tokenizer
     results = dict(config=vars(args), torch=torch.__version__, quality=quality(runners, tokenizer))
+    projections = [m for m in runners["int4"].model.modules() if isinstance(m, Int4Linear)]
+    results["int4"] = dict(group_size=GROUP_SIZE, projections=len(projections),
+                           metal_projections=sum(m.uses_metal() for m in projections))
     results["model_bytes"] = {
         name: sum(t.numel() * t.element_size() for t in
                   (*runner.model.parameters(), *runner.model.buffers()))
