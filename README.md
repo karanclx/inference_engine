@@ -1,6 +1,6 @@
 # Inference Engine
 
-A Llama inference engine built from scratch in PyTorch. Follow a prompt from
+A PyTorch inference engine with native Llama and Qwen2 decoders. Follow a prompt from
 an async request queue through the transformer to streamed tokens, then
 measure how batching and KV cache layout affect throughput.
 
@@ -23,8 +23,8 @@ on Apple Silicon or `--device cuda` with a CUDA-enabled PyTorch build.
 
 With `--scratch`, Transformers supplies the tokenizer and this project runs
 the decoder. Omit the flag to run the Hugging Face model instead. The custom
-loader supports dense, bias-free Llama checkpoints with standard RoPE and
-a single safetensors file.
+loader supports dense Llama, Qwen2 and Qwen2.5 checkpoints with standard
+RoPE, full attention and one safetensors file.
 
 ### Serve the model locally
 
@@ -32,6 +32,10 @@ a single safetensors file.
 python -m pip install -e '.[pytorch,server,client]'
 inference-serve --offline --device mps --precision fp16 --attention metal-decode
 ```
+
+To serve [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct),
+add `--model Qwen/Qwen2.5-0.5B-Instruct` and omit `--offline` for the first
+download. [Chat example, parity and benchmarks](NOTES.md#28-native-qwen2-and-qwen25).
 
 For CPU, run `inference-serve --offline`. In another terminal using the same
 environment, try streaming with the OpenAI Python client.
@@ -98,7 +102,7 @@ python examples/benchmark_speculative.py --offline --device mps
 | Component | What it does |
 | --- | --- |
 | [Request handling](src/inference_engine/engine.py) | Routes models, bounds concurrency and queue depth, and handles deadlines, cancellation and streaming. |
-| [Llama decoder](src/inference_engine/llama_layers.py) | Implements RMSNorm, rotary embeddings, grouped-query attention and SwiGLU. |
+| [Shared decoder](src/inference_engine/llama_layers.py) | Implements RMSNorm, rotary embeddings, grouped-query attention and SwiGLU. |
 | [Generation](src/inference_engine/torch_runner.py) | Runs prompt prefill and token-by-token decoding with greedy or temperature sampling. |
 | [KV cache](src/inference_engine/kv_cache.py) | Reuses keys and values in growing tensors or writes them in place with `--preallocate`. |
 | [Dynamic batching](src/inference_engine/providers/batched.py) | Groups queued prompts under row and token limits. |
