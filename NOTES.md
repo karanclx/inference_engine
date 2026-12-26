@@ -2297,3 +2297,82 @@ On the previous four repeated [tool tasks](examples/benchmark_tools.py),
 Both returned 40 schema-valid calls. Median four-request SDK latency
 increased from 219.6 to 360.7 ms. This is a small instruction-following
 check. Model size, training, chat formatting and token counts all changed.
+
+## 29. Groupwise INT4 weights
+
+When decoding one token, the engine reads every projection matrix for very
+little arithmetic per weight. Reducing bytes per weight can help when those
+reads limit throughput. Processing a prompt reuses each matrix across many
+tokens, so packed kernel efficiency matters more. We measure both phases.
+
+### What happens at load time
+
+1. `llama_weights.py` loads the ordinary floating-point safetensors checkpoint.
+   `quantization.py` replaces Q, K, V, output, gate, up and down projections
+   in every Llama or Qwen2 block. Embeddings, output head, norms, biases,
+   activations and KV stay FP16. Rotary frequencies stay FP32.
+2. `int4.py` divides each output row into groups of 32 input channels.
+   Local ranges reduce the impact of an outlier on unrelated weights.
+   Pad a partial group with zeros, then trim it during reconstruction.
+3. For each group store FP16 scale `s ≈ (max - min) / 15` and center
+   `c ≈ min + 8s`. Floor the scale at the smallest positive FP16 value
+   and use the value itself as the center for constant groups. Quantize
+   with the rounded metadata that the kernel will actually read.
+   `q = clamp(round((w - c) / s), -8, 7) + 8`, so
+   `w_hat = (q - 8) * s + c`. Even indices occupy the low four bits.
+4. Each aligned group takes 16 bytes of codes plus 4 bytes of metadata.
+   That is **5 effective bits per projection weight**, down from 16.
+   The large uncompressed vocabulary matrices reduce whole-model savings.
+   KV allocation is identical to FP16 and INT8.
+
+On MPS, a cached check compares the installed PyTorch converter's output
+against our byte layout for each aligned shape. A match lets us view the
+same bytes as the packed matrix for `_weight_int4pack_mm`. The model holds
+no second copy of the projection. CPU, CUDA and incompatible layouts use
+a portable fallback that temporarily reconstructs each FP16 matrix for
+`F.linear`. This costs workspace and time. Qwen biases are added once.
+
+The [vLLM AWQ layer](https://docs.vllm.ai/en/v0.9.0/api/vllm/model_executor/layers/quantization/awq.html)
+informed the grouped metadata and packing checks. [SGLang's AWQ dispatch](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/quantization/awq/awq.py)
+informed the separation of layer selection and backend support. Our format
+uses direct round-to-nearest quantization without calibration. Prequantized
+AWQ and GPTQ files are unsupported.
+
+### Apple M4 measurements
+
+PyTorch 2.16.0, MPS, paged KV, Metal decode attention, 64 prompt tokens
+per request and 16 decode steps. One warm-up per mode and batch, then
+four timed runs with rotated order. Medians below. Decode is aggregate
+tokens/s. MiB counts model parameters and buffers only, excluding KV,
+temporary allocations, loading and allocator overhead.
+
+| Model | Mode | MiB | Prefill ms B1 | Decode B1 | Prefill ms B4 | Decode B4 | Top-1 vs FP32 | NLL nats |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| SmolLM2-135M | FP32 | 513.13 | 13.38 | 123.39 | 34.45 | 454.75 | 100% | 1.972 |
+| | FP16 | 256.57 | 11.73 | 177.73 | 29.78 | 618.50 | 100% | 1.972 |
+| | INT8 | 155.61 | 14.17 | 179.09 | 33.42 | 693.89 | 95.8% | 2.060 |
+| | INT4 | 117.35 | 32.93 | 171.65 | 120.51 | 680.43 | 74.6% | 2.418 |
+| Qwen2.5-0.5B-Instruct | FP32 | 1884.59 | 34.07 | 44.63 | 94.89 | 168.41 | 100% | 2.022 |
+| | FP16 | 942.29 | 25.54 | 80.70 | 74.39 | 302.09 | 100% | 2.022 |
+| | INT8 | 601.62 | 27.54 | 112.83 | 78.14 | 350.96 | 94.9% | 2.017 |
+| | INT4 | 473.07 | 89.41 | 126.73 | 350.14 | 344.01 | 82.9% | 2.342 |
+
+INT4 saved 128.55 MiB over INT8 on Qwen and raised single-stream decode
+by 12.3%. Its additional 61.87 ms of prompt time would take roughly 64
+generated tokens to recover if these rates held. For SmolLM2 the main
+gain was the 38.26 MiB saved. INT8 had faster median batch-four decode
+on both. Small timing differences can be noise.
+
+Top-1 agreement compares argmax at identical teacher-forced prefixes.
+NLL measures the probability assigned to the actual next token. Both
+diagnostics cover only four texts (118 SmolLM2 and 117 Qwen positions).
+Higher INT4 NLL on both warrants testing the desired task before deployment.
+
+Raw [SmolLM2](benchmarks/int4_smollm2_m4.json) and
+[Qwen](benchmarks/int4_qwen2_m4.json) results include KL, KV bytes,
+individual samples and packed Metal eligibility (210/210 and 168/168).
+
+```sh
+python examples/benchmark_precision.py --offline --device mps --attention metal-decode --length 64 --steps 16 --repeats 4
+python examples/benchmark_precision.py --offline --device mps --attention metal-decode --length 64 --steps 16 --repeats 4 --model Qwen/Qwen2.5-0.5B-Instruct
+```
