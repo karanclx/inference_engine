@@ -77,12 +77,13 @@ at `http://127.0.0.1:8000/metrics`. [Prometheus queries and overhead](NOTES.md#2
 ### Choose precision
 
 The scratch decoder defaults to FP32. Try `--precision fp16` on Apple
-Silicon to halve KV storage, or `--precision int8` to compress projection
-weights further. Both use the same floating-point checkpoint.
-[Memory, throughput and accuracy](NOTES.md#18-fp16-execution-and-int8-weights).
+Silicon to halve KV storage. [INT8](NOTES.md#18-fp16-execution-and-int8-weights)
+and [INT4](NOTES.md#29-groupwise-int4-weights) also compress projection
+weights at load time. INT4 uses the least model memory, with slower prompt
+processing and lower prediction agreement in our M4 tests.
 
 ```sh
-python examples/pytorch.py --scratch --preallocate --offline --device mps --precision fp16 "The planets are"
+python examples/pytorch.py --scratch --preallocate --offline --device mps --precision int4 "The planets are"
 python examples/benchmark_precision.py --offline --device mps --attention metal-decode
 ```
 
