@@ -21,6 +21,7 @@ def arguments():
     backend.add_argument("--torch-model", help="Transformers model ID or local directory")
     parser.add_argument("--speculative-tokens", type=int, help="verify up to K draft tokens")
     parser.add_argument("--draft-model", help="optional compatible scratch model instead of n-grams")
+    parser.add_argument("--awq-scales", help="calibrated scale file for the INT4 target")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--scratch", action="store_true", help="use the in-repo Llama decoder")
@@ -47,6 +48,8 @@ def arguments():
     parser.add_argument("--total-ms", type=float, default=3000)
     parser.add_argument("--json", action="store_true", help="emit summary and raw samples")
     args = parser.parse_args()
+    if args.awq_scales and (not args.torch_model or args.precision != "int4"):
+        parser.error("--awq-scales requires --torch-model and --precision int4")
     if args.draft_model and not args.speculative_tokens:
         parser.error("--draft-model requires --speculative-tokens")
     if args.speculative_tokens is not None and (
@@ -122,6 +125,7 @@ async def main(args):
             runner = await asyncio.to_thread(
                 TorchRunner.load, checkpoint, device=args.device,
                 use_cache=not args.no_cache, preallocate=args.preallocate,
+                awq_scales=args.awq_scales,
                 precision=args.precision, local_files_only=args.offline, scratch=args.scratch,
             )
             if args.speculative_tokens:
