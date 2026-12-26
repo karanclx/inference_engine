@@ -1485,8 +1485,8 @@ Both endpoints support one choice, greedy decoding by default, temperatures
 from 0 to 2, and up to four stop strings of 1–256 characters each.
 `max_tokens` defaults to 128 capped by the server limit (512 by default).
 Chat also accepts `max_completion_tokens` in its place. The optional `user`
-field is ignored. Tools, logprobs, multimodal input and the Responses API
-are outside this subset. Invalid budgets return 400, missing models 404,
+field is ignored. Chat supports [single function calls](#27-tool-calling).
+Logprobs, multimodal input and the Responses API remain outside this subset. Invalid budgets return 400, missing models 404,
 and engine timeouts 504. The server uses continuous decoding without
 speculation.
 
@@ -2057,3 +2057,112 @@ The final constrained wave labeled all four tickets as urgent billing issues.
 Only 10 of 40 outputs had both fields correct. These four repeated prompts
 demonstrate format compliance, with too little variety to estimate general
 extraction accuracy. [Raw measurements](benchmarks/json_schema_smollm2_m4.json).
+
+## 27. Tool calling
+
+A shared JSON schema can require a function name and an argument object,
+yet still allow a stock symbol as an airport code. Each tool now contributes
+a separate grammar branch that pairs its exact name with its own parameters.
+A client can also match the result of a local function to the right chat turn.
+
+The selection modes follow [vLLM's tool interface](https://docs.vllm.ai/en/latest/features/tool_calling/).
+The [SGLang function calling example](https://docs.sglang.io/cookbook/autoregressive/Meta/MuseSparkOpen)
+illustrates the client loop. The engine uses its existing XGrammar backend
+with a compact JSON envelope and text prompts. It does not require a
+checkpoint-specific parser.
+
+### Try a complete turn
+
+Start the [local server](README.md#serve-the-model-locally). In another
+terminal with the same environment, run the [airport example](examples/tool_calling.py).
+
+```sh
+python examples/tool_calling.py
+```
+
+The example deliberately forces a single lookup so that the protocol can be
+tested independently of routing ability. The client checks the finish
+reason, name and arguments, calls a local Python function, appends the
+assistant message, then sends the result as a `tool` message with the
+matching `tool_call_id`. The second request uses `tool_choice="none"`.
+On SmolLM2-135M the lookup returned San Francisco International Airport,
+but the base model repeated part of the history in its reply. The result
+printed by the local function is the authoritative value.
+
+### Request contract
+
+Pass `tools` to `client.chat.completions.create`. Each entry has
+`type="function"` and a `function` object with a unique name, optional
+description and object-valued `parameters` schema. Omit parameters for a
+zero-argument function. The [schema profile](#26-json-schema-constrained-decoding)
+applies to each active function. Names accept 1–64 ASCII letters, digits,
+underscores or hyphens. The declaration limit is 16 functions and 16 KiB
+of compact JSON. The server enforces schemas even when strict is false.
+
+| Tool choice | Permitted output |
+| --- | --- |
+| `"auto"` or omitted with tools | One function call or a text answer |
+| `"required"` | One call to a declared function |
+| `{"type":"function","function":{"name":"airport_lookup"}}` | Only the named function |
+| `"none"` | Ordinary chat without tool generation |
+
+Use the modern `tools` and `tool_choice` fields. Legacy `functions` and
+parallel calls are unsupported. Omit `parallel_tool_calls` or set it to
+false. Active tools cannot be combined with stop strings, response formats
+or other structured output constraints.
+
+### From logits to a call
+
+1. [Tool parsing](src/inference_engine/tool_calling.py) checks declarations,
+   selection and history. The model sees function descriptions and
+   schemas in a system instruction. Assistant calls and tool results are
+   converted to text for existing chat templates. The API checks call IDs
+   for duplicate, missing or mismatched results and omits IDs from the
+   model prompt.
+2. The [schema compiler](src/inference_engine/json_schema.py) constructs
+   an internal union of closed objects. Each branch fixes the function
+   name and constrains its arguments. Auto adds a text branch. External
+   schemas still cannot supply arbitrary unions.
+3. [Batched generation](src/inference_engine/providers/batched.py) applies
+   masks before sampling and validates the completed object. Usage counts
+   include the internal JSON envelope. The [HTTP adapter](src/inference_engine/http_api.py)
+   converts a call to `message.tool_calls[0]` with a fresh ID, JSON string
+   arguments, null content and `finish_reason="tool_calls"`.
+4. For streaming, the server sends the assistant role and then buffers the
+   envelope until validation. It emits one complete call delta at index 0
+   or one text delta for an automatic answer. This delays visible output
+   but keeps unfinished arguments out of the client. On `length` it
+   returns no call. Wait for the terminal reason before acting.
+
+The server never executes submitted functions. Applications should dispatch
+only explicitly allowed operations, check arguments against the user's
+intent and permissions, and treat tool results as untrusted data.
+
+### Benchmark against the JSON Schema path
+
+```sh
+HF_HUB_OFFLINE=1 python -m unittest discover -s tests
+python examples/benchmark_tools.py --offline --device mps --precision fp16 --attention metal-decode
+```
+
+The [benchmark](examples/benchmark_tools.py) runs the official OpenAI SDK
+over loopback with one resident SmolLM2-135M on Apple M4. Both paths use
+identical prompt text, greedy decoding and a 40-token cap. The previous
+JSON Schema path from `20e7d49` allows two names and four codes in a common
+object. The new required-tool path binds SFO and JFK to airport lookup and
+IBM and AMD to stock quotes. The harness checks each result against the
+selected function's schema, then separately checks the requested name
+and code. Timing includes HTTP, SDK parsing and client-side checking,
+with no external tool execution.
+
+| Concurrent requests | Valid name and arguments, shared → tools | Exact task match | Median wave ms |
+| --- | ---: | ---: | ---: |
+| 1 | 4/8 → 8/8 | 2/8 → 2/8 | 136.62 → 137.88 |
+| 4 | 16/32 → 32/32 | 8/32 → 8/32 | 223.84 → 219.56 |
+
+After one warm-up pair, eight measured pairs alternated order at each
+concurrency. Both modes generated 710 tokens across 40 measured requests.
+The small timing differences give little evidence of a speed change.
+Schema compliance rose from 50% to 100%, while exact task accuracy stayed
+at 25% on four repeated prompts. A schema-valid call can still select the
+wrong operation. [Raw samples](benchmarks/tools_smollm2_m4.json).
