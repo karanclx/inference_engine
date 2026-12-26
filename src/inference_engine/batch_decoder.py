@@ -1,15 +1,19 @@
 """Scratch-model batch steps with independent generation state for each row."""
 
 from dataclasses import dataclass
+from typing import Protocol
 
 import torch
 from tokenizers.decoders import DecodeStream
 
-from inference_engine.choices import ChoiceCursor
 from inference_engine.kv_cache import StaticKVCache
 from inference_engine.paged_cache import PagedKVCache
 from inference_engine.sampling import RowSampler
 from inference_engine.torch_runner import TokenStep, TorchRunner, select_token
+
+
+class Constraint(Protocol):
+    def advance(self, logits: torch.Tensor, sampler: RowSampler | None) -> tuple[int, bool]: ...
 
 
 @dataclass(frozen=True)
@@ -18,7 +22,7 @@ class BatchInput:
     limit: int
     temperature: float | None
     sampler: RowSampler | None = None
-    choice: ChoiceCursor | None = None
+    constraint: Constraint | None = None
 
 
 class BatchDecoder:
@@ -82,7 +86,7 @@ class BatchDecoder:
         return end - start, None
 
     @torch.inference_mode()
-    def step(self, active: list[bool]) -> list[TokenStep | None]:
+    def step(self, active: list[bool]) -> list[TokenStep | Exception | None]:
         if self.cache is None:
             self._prefill()
         logits = self.runner.model(
@@ -91,7 +95,7 @@ class BatchDecoder:
         ).logits[:, -1]
         # Transfer a fully controlled batch once. Keep the compact argmax
         # transfer for greedy and mixed batches, including inactive rows.
-        if all(row.choice is not None for row in self.rows):
+        if all(row.constraint is not None for row in self.rows):
             # Forced edges need no scores. Only branching rows read logits.
             tokens = [0] * len(self.rows)
         elif all(row.sampler is not None for row in self.rows):
@@ -106,8 +110,13 @@ class BatchDecoder:
                 continue
             self.counts[i] += 1
             complete = False
-            if row.choice is not None:
-                tokens[i], complete = row.choice.advance(logits[i], row.sampler)
+            if row.constraint is not None:
+                try:
+                    tokens[i], complete = row.constraint.advance(logits[i], row.sampler)
+                except Exception as exc:
+                    # A failed grammar must not abort unrelated rows.
+                    results.append(exc)
+                    continue
             elif row.sampler is not None:
                 tokens[i] = row.sampler.draw(logits[i])
             elif row.temperature:
