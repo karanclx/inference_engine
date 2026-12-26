@@ -98,6 +98,17 @@ python examples/calibrate_awq.py --offline --text examples/awq_calibration.txt -
 python examples/pytorch.py --scratch --offline --device mps --precision int4 --awq-scales smol.awq.safetensors "The planets are"
 ```
 
+### Save a prequantized model
+
+[Export INT4 once](NOTES.md#32-prequantized-int4-checkpoints) to skip packing
+on every restart. The new directory includes the tokenizer. Omit
+`--awq-scales` at export for plain INT4. At inference, use only the bundle.
+
+```sh
+python examples/export_int4.py --offline --awq-scales smol.awq.safetensors --output build/smol-int4
+python examples/pytorch.py --model build/smol-int4 --scratch --precision int4 --offline --device mps "The planets are"
+```
+
 ### Verify several draft tokens at once
 
 Use `--speculative-tokens 4` for request-local n-gram proposals. Add
