@@ -3,6 +3,7 @@
 import torch
 from torch.nn import functional as F
 
+from inference_engine.awq_clip import apply_clip, search_clip, targets, validate_clip
 from inference_engine.int4 import Int4Linear
 from inference_engine.llama_layers import rotary_tables
 from inference_engine.quantization import quantize_projections
@@ -47,7 +48,7 @@ def _groups(layer):
 
 
 @torch.no_grad()
-def calibrate(model, ids):
+def calibrate(model, ids, *, clip=False):
     """Collect clean FP32 activations, retaining only one block's intermediates."""
     if (ids.ndim != 2 or not ids.numel() or ids.size(1) > model.config.max_position_embeddings
             or ids.dtype != torch.long or ids.min() < 0 or ids.max() >= model.config.vocab_size):
@@ -61,12 +62,30 @@ def calibrate(model, ids):
         groups = _groups(layer)
         x = layer.input_layernorm(hidden)
         scales[f"{index}.qkv"] = _search(x, groups["qkv"][1])
-        hidden = hidden + layer.self_attn(x, tables, None)[0]
+        if clip:
+            qkv = scales[f"{index}.qkv"]
+            attn = layer.self_attn
+            scales[f"{index}.clip.v"] = search_clip(attn.v_proj.weight * qkv, x / qkv)
+
+            def capture_output_input(module, args):
+                scales[f"{index}.clip.o"] = search_clip(module.weight, args[0])
+
+            with attn.o_proj.register_forward_pre_hook(capture_output_input):
+                hidden = hidden + attn(x, tables, None)[0]
+        else:
+            hidden = hidden + layer.self_attn(x, tables, None)[0]
         x = layer.post_attention_layernorm(hidden)
         scales[f"{index}.gate_up"] = _search(x, groups["gate_up"][1])
         mlp = layer.mlp
         product = F.silu(mlp.gate_proj(x)) * mlp.up_proj(x)
         scales[f"{index}.down"] = _search(product, groups["down"][1])
+        if clip:
+            first, down = scales[f"{index}.gate_up"], scales[f"{index}.down"]
+            # Match both the input and output scaling of up_proj at load time.
+            scales[f"{index}.clip.gate"] = search_clip(mlp.gate_proj.weight * first, x / first)
+            up = mlp.up_proj.weight * first / down[:, None]
+            scales[f"{index}.clip.up"] = search_clip(up, x / first)
+            scales[f"{index}.clip.down"] = search_clip(mlp.down_proj.weight * down, product / down)
         hidden = hidden + mlp.down_proj(product)
     return scales
 
@@ -77,8 +96,15 @@ def fold_scales(model, scales, *, pack=False):
     expected = {f"{i}.{name}": consumers[0].in_features
                 for i, layer in enumerate(model.layers)
                 for name, (_, consumers) in _groups(layer).items()}
-    if scales.keys() != expected.keys():
+    clip = any(".clip." in key for key in scales)
+    clip_keys = {f"{i}.clip.{name}" for i, layer in enumerate(model.layers)
+                 for name in targets(layer)} if clip else set()
+    if scales.keys() != expected.keys() | clip_keys:
         raise ValueError("unexpected AWQ scale keys")
+    if clip:
+        for i, layer in enumerate(model.layers):
+            for name, projection in targets(layer).items():
+                validate_clip(projection, scales[f"{i}.clip.{name}"])
     for key, width in expected.items():
         s = scales[key]
         if (s.shape != (width,) or s.dtype != torch.float32
@@ -93,5 +119,8 @@ def fold_scales(model, scales, *, pack=False):
             producer.weight.div_(divisor)
             for projection in consumers:
                 projection.weight.mul_(scale)
+        if clip:
+            for name, projection in targets(layer).items():
+                apply_clip(projection.weight, scales[f"{index}.clip.{name}"])
         if pack:
             quantize_projections([layer], "int4")
