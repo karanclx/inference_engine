@@ -8,7 +8,7 @@ import time
 from aiohttp import web
 
 from inference_engine.errors import (
-    EngineBusyError, InferenceTimeoutError, PromptLimitError, ProviderError,
+    ChoiceError, EngineBusyError, InferenceTimeoutError, PromptLimitError, ProviderError,
 )
 from inference_engine.openai_protocol import APIError, parse_completion
 
@@ -20,6 +20,9 @@ def translate(exc):
         return APIError("Inference queue is full.", status=429, code="server_busy")
     if isinstance(exc, InferenceTimeoutError):
         return APIError("Inference timed out.", status=504, code="timeout")
+    if isinstance(exc, ProviderError) and isinstance(exc.__cause__, ChoiceError):
+        return APIError("Choices must fit the output limit and round-trip through the tokenizer.",
+                        "structured_outputs", code="invalid_choice")
     if isinstance(exc, ProviderError) and isinstance(exc.__cause__, PromptLimitError):
         return APIError("Input and output exceed the token budget.", code="context_length_exceeded")
     if isinstance(exc, web.HTTPException):
