@@ -51,7 +51,7 @@ if __name__ == "__main__":
     parser.add_argument("--max-tokens", type=int, default=32)
     parser.add_argument("--temperature", type=float, default=0)
     parser.add_argument("--offline", action="store_true", help="only use local files")
-    parser.add_argument("--scratch", action="store_true", help="use the in-repo Llama decoder")
+    parser.add_argument("--scratch", action="store_true", help="use the in-repo Llama or Qwen2 decoder")
     parser.add_argument("--preallocate", action="store_true", help="reserve scratch KV storage once")
     parser.add_argument("--no-cache", action="store_true", help="recompute each prefix")
     args = parser.parse_args()
