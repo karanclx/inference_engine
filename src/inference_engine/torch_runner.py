@@ -9,6 +9,7 @@ from tokenizers.decoders import DecodeStream
 from transformers import AutoTokenizer
 
 from inference_engine.kv_cache import StaticKVCache
+from inference_engine.precision import PRECISIONS
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,8 +64,8 @@ class TorchRunner:
         preallocate=False, precision="fp32",
     ):
         """Load once at startup. Never execute custom repository code."""
-        if precision not in ("fp32", "fp16", "int8") or (precision != "fp32" and not scratch):
-            raise ValueError("use fp32, or select the scratch backend for fp16 or int8")
+        if precision not in PRECISIONS or (precision != "fp32" and not scratch):
+            raise ValueError("use fp32, or select the scratch backend for fp16, int8 or int4")
         options = dict(local_files_only=local_files_only, trust_remote_code=False)
         tokenizer = AutoTokenizer.from_pretrained(name, use_fast=True, **options)
         if scratch:
