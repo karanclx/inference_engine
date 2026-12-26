@@ -1,0 +1,68 @@
+{
+  "config": {
+    "model": "HuggingFaceTB/SmolLM2-135M",
+    "awq_scales": "build/awq/smollm2-clip.safetensors",
+    "packed": "build/int4-v1/smollm2",
+    "device": "mps",
+    "offline": true,
+    "repeats": 4
+  },
+  "torch": "2.16.0",
+  "parity": {
+    "equal_tensors": 482,
+    "equal_logit_steps": 8
+  },
+  "file_bytes": {
+    "source": 269060552,
+    "awq": 3243912,
+    "packed": 123099152
+  },
+  "medians": {
+    "on_load": {
+      "load_ms": 508.17856249341276,
+      "start_to_token_ms": 517.1388539893087
+    },
+    "prepacked": {
+      "load_ms": 181.2902914971346,
+      "start_to_token_ms": 190.18610399507452
+    }
+  },
+  "samples": {
+    "on_load": [
+      {
+        "load_ms": 504.06350000412203,
+        "start_to_token_ms": 513.0263750033919
+      },
+      {
+        "load_ms": 512.2936249827035,
+        "start_to_token_ms": 521.2513329752255
+      },
+      {
+        "load_ms": 503.14487499417737,
+        "start_to_token_ms": 512.8810830065049
+      },
+      {
+        "load_ms": 517.5233340123668,
+        "start_to_token_ms": 527.4325000063982
+      }
+    ],
+    "prepacked": [
+      {
+        "load_ms": 181.15662498166785,
+        "start_to_token_ms": 190.1048329891637
+      },
+      {
+        "load_ms": 181.42395801260136,
+        "start_to_token_ms": 190.26737500098534
+      },
+      {
+        "load_ms": 165.69220801466145,
+        "start_to_token_ms": 174.64949999703094
+      },
+      {
+        "load_ms": 189.67287498526275,
+        "start_to_token_ms": 199.41050000488758
+      }
+    ]
+  }
+}
