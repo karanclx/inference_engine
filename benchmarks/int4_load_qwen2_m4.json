@@ -1,0 +1,68 @@
+{
+  "config": {
+    "model": "Qwen/Qwen2.5-0.5B-Instruct",
+    "awq_scales": "build/awq/qwen2-clip.safetensors",
+    "packed": "build/int4-v1/qwen2",
+    "device": "mps",
+    "offline": true,
+    "repeats": 4
+  },
+  "torch": "2.16.0",
+  "parity": {
+    "equal_tensors": 458,
+    "equal_logit_steps": 8
+  },
+  "file_bytes": {
+    "source": 988097824,
+    "awq": 11147736,
+    "packed": 496102424
+  },
+  "medians": {
+    "on_load": {
+      "load_ms": 1505.7765210076468,
+      "start_to_token_ms": 1526.98681250331
+    },
+    "prepacked": {
+      "load_ms": 353.1329374964116,
+      "start_to_token_ms": 373.49785449623596
+    }
+  },
+  "samples": {
+    "on_load": [
+      {
+        "load_ms": 1499.5603749994189,
+        "start_to_token_ms": 1521.3779580080882
+      },
+      {
+        "load_ms": 1511.9926670158748,
+        "start_to_token_ms": 1532.5956669985317
+      },
+      {
+        "load_ms": 1539.2770830076188,
+        "start_to_token_ms": 1559.8764999886043
+      },
+      {
+        "load_ms": 1491.6958750109188,
+        "start_to_token_ms": 1512.2257499897387
+      }
+    ],
+    "prepacked": [
+      {
+        "load_ms": 347.067833004985,
+        "start_to_token_ms": 367.4957499897573
+      },
+      {
+        "load_ms": 354.43841697997414,
+        "start_to_token_ms": 374.8226669849828
+      },
+      {
+        "load_ms": 351.8274580128491,
+        "start_to_token_ms": 372.17304200748913
+      },
+      {
+        "load_ms": 359.96495798463,
+        "start_to_token_ms": 380.4770419956185
+      }
+    ]
+  }
+}
