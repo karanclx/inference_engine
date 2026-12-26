@@ -1,0 +1,97 @@
+"""Offline activation-aware channel scaling for the native INT4 layout."""
+
+import torch
+from torch.nn import functional as F
+
+from inference_engine.int4 import Int4Linear
+from inference_engine.llama_layers import rotary_tables
+from inference_engine.quantization import quantize_projections
+
+
+EXPONENTS = (0., .2, .4, .6, .8, 1.)
+
+
+def _search(inputs, projections):
+    """Minimize joint linear output MSE on the actual packed weight grid."""
+    x = inputs.flatten(0, -2).float()
+    importance = x.abs().mean(0).clamp_min(1e-5)
+    best_error = float("inf")
+    best = None
+    for alpha in EXPONENTS:
+        scale = importance.pow(alpha)
+        scale = (scale / (scale.min() * scale.max()).sqrt()).clamp(.01, 100)
+        error = 0.
+        for projection in projections:
+            weight = projection.weight.float()
+            scaled = weight * scale
+            if scaled.abs().max() > 65504:
+                error = float("inf")
+                break
+            restored = Int4Linear(scaled).dequantize().float() / scale
+            # Bias cancels in the difference. Avoid storing reference outputs.
+            error += F.linear(x, restored - weight).square().sum().item()
+        if error < best_error:
+            best_error, best = error, scale
+    if best is None:
+        raise ValueError("no finite AWQ scale candidate")
+    return best
+
+
+def _groups(layer):
+    attn, mlp = layer.self_attn, layer.mlp
+    return {
+        "qkv": (layer.input_layernorm, (attn.q_proj, attn.k_proj, attn.v_proj)),
+        "gate_up": (layer.post_attention_layernorm, (mlp.gate_proj, mlp.up_proj)),
+        "down": (mlp.up_proj, (mlp.down_proj,)),
+    }
+
+
+@torch.no_grad()
+def calibrate(model, ids):
+    """Collect clean FP32 activations, retaining only one block's intermediates."""
+    if (ids.ndim != 2 or not ids.numel() or ids.size(1) > model.config.max_position_embeddings
+            or ids.dtype != torch.long or ids.min() < 0 or ids.max() >= model.config.vocab_size):
+        raise ValueError("expected a nonempty batch of valid calibration token IDs")
+    if model.embed_tokens.weight.dtype != torch.float32 or model.inv_freq.device.type != "cpu":
+        raise ValueError("calibrate a floating-point CPU decoder in FP32")
+    tables = rotary_tables(torch.arange(ids.size(1)), model.inv_freq)
+    hidden = model.embed_tokens(ids)
+    scales = {}
+    for index, layer in enumerate(model.layers):
+        groups = _groups(layer)
+        x = layer.input_layernorm(hidden)
+        scales[f"{index}.qkv"] = _search(x, groups["qkv"][1])
+        hidden = hidden + layer.self_attn(x, tables, None)[0]
+        x = layer.post_attention_layernorm(hidden)
+        scales[f"{index}.gate_up"] = _search(x, groups["gate_up"][1])
+        mlp = layer.mlp
+        product = F.silu(mlp.gate_proj(x)) * mlp.up_proj(x)
+        scales[f"{index}.down"] = _search(product, groups["down"][1])
+        hidden = hidden + mlp.down_proj(product)
+    return scales
+
+
+@torch.no_grad()
+def fold_scales(model, scales, *, pack=False):
+    """Cancel each column multiplier in its producer before INT4 packing."""
+    expected = {f"{i}.{name}": consumers[0].in_features
+                for i, layer in enumerate(model.layers)
+                for name, (_, consumers) in _groups(layer).items()}
+    if scales.keys() != expected.keys():
+        raise ValueError("unexpected AWQ scale keys")
+    for key, width in expected.items():
+        s = scales[key]
+        if (s.shape != (width,) or s.dtype != torch.float32
+                or not torch.isfinite(s).all() or (s <= 0).any()):
+            raise ValueError(f"invalid AWQ scale for {key}")
+    for index, layer in enumerate(model.layers):
+        # Only widen one block at a time when loading a BF16 checkpoint.
+        for name, (producer, consumers) in _groups(layer.float()).items():
+            scale = scales[f"{index}.{name}"]
+            # In SwiGLU only the linear up branch can absorb the inverse.
+            divisor = scale if producer.weight.ndim == 1 else scale[:, None]
+            producer.weight.div_(divisor)
+            for projection in consumers:
+                projection.weight.mul_(scale)
+        if pack:
+            quantize_projections([layer], "int4")
