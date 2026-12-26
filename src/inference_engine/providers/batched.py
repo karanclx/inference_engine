@@ -55,6 +55,19 @@ class DynamicBatchProvider(PyTorchProvider):
         self._changed = asyncio.Event()
         self._worker = None
         self.batch_sizes = Counter()
+        self._schema_compiler = None
+        self._schema_lock = asyncio.Lock()
+
+    async def _schema_cursor(self, schema):
+        def build():
+            from inference_engine.json_schema import SchemaCompiler
+
+            return SchemaCompiler(self.runner)
+
+        async with self._schema_lock:
+            if self._schema_compiler is None:
+                self._schema_compiler = await asyncio.to_thread(build)
+        return await asyncio.to_thread(self._schema_compiler.cursor, schema)
 
     async def stream(
         self, request: InferenceRequest, model: ModelSpec
@@ -75,19 +88,24 @@ class DynamicBatchProvider(PyTorchProvider):
         if len(ids) + limit - 1 > self.max_batch_tokens:
             raise PromptLimitError("request exceeds the batch KV budget")
 
+        schema = None
+        if isinstance(request, TextRequest) and request.json_schema is not None:
+            schema = await self._schema_cursor(request.json_schema)
+        constraint = schema or choice
         sampler = None
         if (isinstance(request, TextRequest) and request.temperature
-                and (request.seed is not None or request.top_k or request.top_p < 1 or choice is not None)):
+                and (request.seed is not None or request.top_k or request.top_p < 1 or constraint is not None)):
             sampler = RowSampler(request.temperature, request.top_k, request.top_p, request.seed)
 
         # Each step produces at most one message per row. A slow reader can
         # buffer up to its requested limit without blocking unrelated streams.
         job = _Job(
-            BatchInput(ids, limit, request.temperature, sampler, choice),
+            BatchInput(ids, limit, request.temperature, sampler, constraint),
             asyncio.get_running_loop().time() + self._wait,
             asyncio.Queue(maxsize=limit),
             stop=StopBuffer(request.stop) if isinstance(request, TextRequest) and request.stop else None,
         )
+        fragments = []
         self._pending.append(job)
         self._changed.set()
         if self._worker is None or self._worker.done():
@@ -97,6 +115,12 @@ class DynamicBatchProvider(PyTorchProvider):
                 item = await job.output.get()
                 if isinstance(item, Exception):
                     raise RuntimeError("batch execution failed") from item
+                if schema is not None:
+                    if isinstance(item, str):
+                        fragments.append(item)
+                    elif item.finish_reason == "stop":
+                        fragments.append(item.output)
+                        await asyncio.to_thread(schema.validate, "".join(fragments))
                 yield item
                 if isinstance(item, ProviderResult):
                     return
@@ -155,6 +179,10 @@ class DynamicBatchProvider(PyTorchProvider):
     def _publish(jobs, steps):
         for job, step in zip(jobs, steps, strict=True):
             if not job.active or step is None:
+                continue
+            if isinstance(step, Exception):
+                job.active = False
+                job.output.put_nowait(step)
                 continue
             text, reason = step.text, step.finish_reason
             if job.stop:
