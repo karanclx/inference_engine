@@ -2546,3 +2546,83 @@ python examples/calibrate_awq.py --offline --text examples/awq_calibration.txt -
 python examples/benchmark_precision.py --offline --device mps --attention metal-decode --length 64 --steps 16 --repeats 8 --awq-scales scales.safetensors --awq-clip clipped.safetensors
 python examples/pytorch.py --offline --device mps --scratch --preallocate --precision int4 --awq-scales clipped.safetensors "The planets are"
 ```
+
+## 32. Prequantized INT4 checkpoints
+
+A calibration file stores instructions for adjusting floating-point weights.
+A packed checkpoint stores the result. Previously every process opening a
+clipped AWQ model read the source weights, verified the scale file against
+the source, folded the channel scales, clipped the weights and packed all
+seven projections per block. Exporting once moves that work out of startup.
+
+### What is saved
+
+- `examples/export_int4.py` loads the existing CPU scratch path, optionally
+  with scale-only or clipped AWQ. `save_int4` in `int4_checkpoint.py` also
+  accepts an already packed decoder. Pass the tokenizer for a runnable
+  bundle. The CLI always does so. It saves the attached generation config
+  when present, preserving Qwen's multiple stop IDs.
+- `config.json` contains the native architecture fields and a versioned
+  `native_int4` descriptor. The original Transformers version guides local
+  tokenizer detection. A config digest in the safetensors header catches
+  mismatched config files. It does not authenticate the weight payload.
+- `model.safetensors` stores the actual packed bytes, FP16 scale and center
+  pairs, biases and remaining floating-point weights. For output width N
+  and input width K, the packed matrix is [N, ceil(K/32) × 16] with even
+  indices in the low nibble. Metadata is [ceil(K/32), N, 2]. A tied output
+  head reuses the embedding. FP32 rotary frequencies are derived from config.
+- The writer validates the tensor layout, stages the files in a temporary
+  sibling directory and renames it after saving. Choose a new destination.
+  Keep the floating-point source if you plan to recalibrate or change format.
+
+### What is loaded
+
+`llama_weights.py` detects the descriptor. Use `--precision int4` and omit
+`--awq-scales` to avoid applying calibration twice. `Int4Linear.checkpoint_shell`
+creates shape-only projection buffers on the meta device. The loader checks
+the format, tensor keys, shapes, dtypes, finite floating-point data and
+positive scales before assigning the safetensors tensors directly. The
+runtime still uses the existing Metal or portable path. No source model or
+scale file is needed at startup. This is a native single-file weight layout.
+External AWQ, GPTQ and compressed-tensors imports remain unsupported.
+
+The [vLLM LLM Compressor one-shot workflow](https://docs.vllm.ai/projects/llm-compressor/en/latest/guides/entrypoints/oneshot/)
+informed the separation between offline quantization and loading.
+[SGLang's AWQ Marlin scheme](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/quantization/awq/schemes/awq_marlin.py)
+informed declaring packed weight and metadata shapes before assignment.
+
+### Apple M4 benchmark
+
+PyTorch 2.16.0 on MPS. Both paths used the same clipped AWQ weights.
+`examples/benchmark_int4_load.py` compared every state tensor with zero
+tolerance, checked prompt tokenization, chat template and stop IDs, then
+compared logits for prefill and seven cached steps. All 482 SmolLM2 and
+458 Qwen tensors matched, as did all eight logit vectors per model.
+
+Each trial created a fresh runner in the same process with a warm filesystem
+cache. One warm-up per mode preceded four measured runs with alternating
+order. Median load includes tokenizer setup, model loading, validation and
+synchronized device transfer. Start to token also includes greedy generation
+of the first token. These timings exclude Python startup, downloads and
+one-time export. They measure startup savings, not steady-state decode speed.
+
+| Model | Pack on load | Prepacked | Load speedup | Start to token, before → after |
+|---|---:|---:|---:|---:|
+| SmolLM2-135M | 508 ms | 181 ms | 2.80× | 517 → 190 ms |
+| Qwen2.5-0.5B-Instruct | 1,506 ms | 353 ms | 4.26× | 1,527 → 373 ms |
+
+SmolLM2 went from 256.60 MiB of source weights plus 3.09 MiB of calibration
+to 117.40 MiB of packed weights. Qwen went from 942.32 + 10.63 MiB to
+473.12 MiB. These figures exclude tokenizer and config files. The final
+resident model tensors are the same size for both loading paths.
+
+Raw [SmolLM2](benchmarks/int4_load_smollm2_m4.json) and
+[Qwen](benchmarks/int4_load_qwen2_m4.json) samples include exact byte counts.
+To repeat with a clipped file from section 31, use the same source model
+for both commands. Add `--model Qwen/Qwen2.5-0.5B-Instruct` to both for Qwen.
+
+```sh
+python examples/export_int4.py --offline --awq-scales clipped.safetensors --output build/packed
+python examples/benchmark_int4_load.py --offline --device mps --awq-scales clipped.safetensors --packed build/packed
+inference-serve --offline --model build/packed --precision int4 --device mps --attention metal-decode
+```
