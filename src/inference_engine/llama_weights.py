@@ -27,11 +27,22 @@ def load_decoder(name: str, *, local_files_only: bool = False,
         return Path(hf_hub_download(name, filename, local_files_only=local_files_only))
 
     config = resolve("config.json")
-    spec = parse_architecture(json.loads(config.read_text()))
+    raw = json.loads(config.read_text())
+    spec = parse_architecture(raw)
+    if "native_int4" in raw:
+        from inference_engine.int4_checkpoint import load_int4
+
+        if precision != "int4" or awq_scales is not None:
+            raise ValueError("prequantized checkpoints require int4 precision without AWQ scales")
+        decoder = load_int4(spec, raw, resolve("model.safetensors"))
+        decoder.source_transformers_version = raw.get("transformers_version")
+        return decoder
+
     weights = resolve("model.safetensors")
     # Build shapes only. Avoid allocating a second, random set of weights.
     with torch.device("meta"):
         decoder = TransformerDecoder(spec)
+    decoder.source_transformers_version = raw.get("transformers_version")
     state = {}
     with safe_open(weights, framework="pt", device="cpu") as source:
         for key in source.keys():
