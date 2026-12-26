@@ -5,6 +5,7 @@ import asyncio
 import sys
 
 from inference_engine import InferenceEngine, InferenceRequest, ModelRegistry, ModelSpec
+from inference_engine.precision import PRECISIONS
 from inference_engine.providers.pytorch import PyTorchProvider
 from inference_engine.torch_runner import TorchRunner
 
@@ -46,7 +47,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
     parser.add_argument("--speculative-tokens", type=int, help="verify up to K draft tokens")
     parser.add_argument("--draft-model", help="optional compatible scratch model instead of n-grams")
-    parser.add_argument("--precision", choices=("fp32", "fp16", "int8"), default="fp32")
+    parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--max-tokens", type=int, default=32)
     parser.add_argument("--temperature", type=float, default=0)
@@ -62,7 +63,7 @@ if __name__ == "__main__":
     ):
         parser.error("positive --speculative-tokens requires --scratch --preallocate")
     if args.precision != "fp32" and not args.scratch:
-        parser.error("fp16 and int8 require --scratch")
+        parser.error("fp16, int8 and int4 require --scratch")
     if args.preallocate and (not args.scratch or args.no_cache):
         parser.error("--preallocate requires --scratch and caching")
     asyncio.run(main(args))
