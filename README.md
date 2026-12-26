@@ -87,6 +87,15 @@ python examples/pytorch.py --scratch --preallocate --offline --device mps --prec
 python examples/benchmark_precision.py --offline --device mps --attention metal-decode
 ```
 
+[AWQ calibration](NOTES.md#30-awq-calibration-for-int4) uses representative
+text to reduce INT4 prediction error. Calibrate once per checkpoint, then
+reuse the scale file with generation or `inference-serve`.
+
+```sh
+python examples/calibrate_awq.py --offline --text examples/awq_calibration.txt --output smol.awq.safetensors
+python examples/pytorch.py --scratch --offline --device mps --precision int4 --awq-scales smol.awq.safetensors "The planets are"
+```
+
 ### Verify several draft tokens at once
 
 Use `--speculative-tokens 4` for request-local n-gram proposals. Add
