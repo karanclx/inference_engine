@@ -1,4 +1,4 @@
-"""Mixed-precision Llama operations for unpadded or left-padded sequences, expressed in PyTorch."""
+"""Mixed-precision Llama and Qwen2 operations for unpadded or left-padded sequences, expressed in PyTorch."""
 
 import torch
 from torch import nn
@@ -42,9 +42,9 @@ class GroupedAttention(nn.Module):
         self.groups = cfg.num_attention_heads // cfg.num_key_value_heads
         q_width = cfg.num_attention_heads * self.dim
         kv_width = cfg.num_key_value_heads * self.dim
-        self.q_proj = nn.Linear(cfg.hidden_size, q_width, bias=False)
-        self.k_proj = nn.Linear(cfg.hidden_size, kv_width, bias=False)
-        self.v_proj = nn.Linear(cfg.hidden_size, kv_width, bias=False)
+        self.q_proj = nn.Linear(cfg.hidden_size, q_width, bias=cfg.qkv_bias)
+        self.k_proj = nn.Linear(cfg.hidden_size, kv_width, bias=cfg.qkv_bias)
+        self.v_proj = nn.Linear(cfg.hidden_size, kv_width, bias=cfg.qkv_bias)
         self.o_proj = nn.Linear(q_width, cfg.hidden_size, bias=False)
 
     def forward(self, x, tables, past, offset=0, padding_mask=None):
