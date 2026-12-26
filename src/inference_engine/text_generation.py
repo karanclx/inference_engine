@@ -38,9 +38,13 @@ class TextRequest(InferenceRequest):
     top_p: float = 1.0
     seed: int | None = None
     choices: tuple[str, ...] | None = None
+    json_schema: dict | None = None
 
     def __post_init__(self):
         InferenceRequest.__post_init__(self)
+        if self.json_schema is not None:
+            if not isinstance(self.json_schema, dict) or self.choices is not None or self.stop:
+                raise ValueError("Expected a schema object without choices or stop strings.")
         if self.choices is not None:
             if self.stop:
                 raise ValueError("Stop strings could truncate a choice.")
