@@ -19,7 +19,7 @@ from inference_engine.architectures import Qwen2Spec, parse_architecture
 from inference_engine.kv_cache import StaticKVCache
 from inference_engine.llama_weights import load_decoder
 from inference_engine.paged_cache import PagePool, PagedKVCache
-from inference_engine.quantization import Int8Linear
+from inference_engine.quantization import Int4Linear, Int8Linear
 from inference_engine.torch_runner import TorchRunner
 
 
@@ -65,12 +65,14 @@ class Qwen2Tests(unittest.TestCase):
         ids = torch.tensor([[2, 5, 8]])
         with tempfile.TemporaryDirectory() as root:
             hf = export(root)
-            for mode in ("fp16", "int8"):
+            for mode in ("fp16", "int8", "int4"):
                 model = load_decoder(root, precision=mode)
                 q = model.layers[0].self_attn.q_proj
                 self.assertEqual(isinstance(q, Int8Linear), mode == "int8")
+                self.assertEqual(isinstance(q, Int4Linear), mode == "int4")
                 torch.testing.assert_close(q.bias, hf.model.layers[0].self_attn.q_proj.bias.half())
-                torch.testing.assert_close(model(ids).logits, hf(ids).logits, atol=.025, rtol=0)
+                torch.testing.assert_close(model(ids).logits, hf(ids).logits,
+                                           atol=.12 if mode == "int4" else .025, rtol=0)
 
     def test_packed_and_fallback_add_bias_once(self):
         bias = torch.arange(32).half() / 32
