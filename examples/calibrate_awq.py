@@ -33,13 +33,17 @@ def main(args):
     count = min(args.samples, len(tokens) // length)
     ids = torch.tensor(tokens[:count * length]).view(count, length)
     start = perf_counter()
-    scales = calibrate(model, ids)
+    scales = calibrate(model, ids, clip=args.clip)
     elapsed = perf_counter() - start
     save_scales(args.output, scales, config, weights)
+    clips = [v for k, v in scales.items() if ".clip." in k]
+    vectors = [v for k, v in scales.items() if ".clip." not in k]
     print(json.dumps(dict(model=args.model, samples=count, length=length, exponents=EXPONENTS,
                           calibration_seconds=elapsed, scale_bytes=args.output.stat().st_size,
-                          changed=sum(bool((s != 1).any()) for s in scales.values()),
-                          groups=len(scales)), indent=2))
+                          changed=sum(bool((s != 1).any()) for s in vectors),
+                          groups=len(vectors), clip=args.clip,
+                          clipped=sum(int(v.count_nonzero()) for v in clips),
+                          searched=sum(v.numel() for v in clips)), indent=2))
 
 
 if __name__ == "__main__":
@@ -49,5 +53,6 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--length", type=int, default=64)
     parser.add_argument("--samples", type=int, default=8)
+    parser.add_argument("--clip", action="store_true", help="search group clipping after scaling")
     parser.add_argument("--offline", action="store_true")
     main(parser.parse_args())
