@@ -4,7 +4,7 @@ import time
 from dataclasses import dataclass, field
 from uuid import uuid4
 
-from inference_engine.text_generation import TextRequest, invalid_sampling_field
+from inference_engine.text_generation import TextRequest, invalid_sampling_field, validate_choices
 
 
 class APIError(Exception):
@@ -86,7 +86,7 @@ def parse_completion(body, model, chat, tokenizer=None):
     if not isinstance(body, dict):
         raise APIError("Expected a JSON object.")
     allowed = {"model", "max_tokens", "stream", "stream_options", "temperature", "n", "user", "stop"}
-    allowed.update({"top_k", "top_p", "seed"})
+    allowed.update({"top_k", "top_p", "seed", "structured_outputs"})
     allowed.update({"messages", "max_completion_tokens"} if chat else {"prompt"})
     for key, value in body.items():
         if key not in allowed and value is not None:
@@ -135,13 +135,26 @@ def parse_completion(body, model, chat, tokenizer=None):
         raise APIError("Expected up to four stop strings of 1 to 256 characters.", "stop")
     if stops and tokenizer is None:
         raise APIError("Stop strings require a local model.", "stop")
+    choices = None
+    structure = body.get("structured_outputs")
+    if structure is not None:
+        if tokenizer is None:
+            raise APIError("Choices require a local model.", "structured_outputs")
+        if not isinstance(structure, dict) or set(structure) != {"choice"}:
+            raise APIError("Expected a choice array only.", "structured_outputs")
+        if stops:
+            raise APIError("Stop strings could truncate a choice.", "stop")
+        try:
+            choices = validate_choices(structure["choice"])
+        except ValueError as exc:
+            raise APIError(str(exc), "structured_outputs") from None
     if chat:
         prompt, special = chat_prompt(body.get("messages"), tokenizer)
     else:
         prompt, special = text(body.get("prompt"), "prompt"), True
     request = TextRequest(
         model.name, prompt, max_tokens=limit, temperature=temperature, stop=tuple(stops),
-        add_special_tokens=special, top_k=top_k, top_p=top_p, seed=seed,
+        add_special_tokens=special, top_k=top_k, top_p=top_p, seed=seed, choices=choices,
         request_id=("chatcmpl-" if chat else "cmpl-") + uuid4().hex,
     )
     return Completion(request, chat, stream, bool(options and options.get("include_usage")))
