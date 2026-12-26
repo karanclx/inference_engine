@@ -82,16 +82,19 @@ def measure(runner, pool, ids, steps):
 
 
 def main(args):
-    modes = PRECISIONS
+    modes = ("fp32", "int4", "awq") if args.awq_scales else PRECISIONS
     runners = {name: TorchRunner.load(
         args.model, device=args.device, scratch=True, preallocate=True,
-        local_files_only=args.offline, precision=name,
+        local_files_only=args.offline, precision="int4" if name == "awq" else name,
+        awq_scales=args.awq_scales if name == "awq" else None,
     ) for name in modes}
     tokenizer = runners["fp32"].tokenizer
     results = dict(config=vars(args), torch=torch.__version__, quality=quality(runners, tokenizer))
-    projections = [m for m in runners["int4"].model.modules() if isinstance(m, Int4Linear)]
-    results["int4"] = dict(group_size=GROUP_SIZE, projections=len(projections),
-                           metal_projections=sum(m.uses_metal() for m in projections))
+    for name in ("int4", "awq"):
+        if name in runners:
+            projections = [m for m in runners[name].model.modules() if isinstance(m, Int4Linear)]
+            results[name] = dict(group_size=GROUP_SIZE, projections=len(projections),
+                                 metal_projections=sum(m.uses_metal() for m in projections))
     results["model_bytes"] = {
         name: sum(t.numel() * t.element_size() for t in
                   (*runner.model.parameters(), *runner.model.buffers()))
@@ -122,6 +125,7 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--awq-scales", help="compare calibrated and plain INT4 against FP32")
     parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
     parser.add_argument("--device", choices=("cpu", "mps"), default="cpu")
     parser.add_argument("--attention", choices=("torch", "metal", "metal-decode"), default="torch")
