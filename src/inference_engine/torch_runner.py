@@ -61,17 +61,20 @@ class TorchRunner:
     @classmethod
     def load(
         cls, name: str, *, device="cpu", use_cache=True, local_files_only=False, scratch=False,
-        preallocate=False, precision="fp32",
+        preallocate=False, precision="fp32", awq_scales=None,
     ):
         """Load once at startup. Never execute custom repository code."""
         if precision not in PRECISIONS or (precision != "fp32" and not scratch):
             raise ValueError("use fp32, or select the scratch backend for fp16, int8 or int4")
+        if awq_scales is not None and precision != "int4":
+            raise ValueError("AWQ scales require int4 precision")
         options = dict(local_files_only=local_files_only, trust_remote_code=False)
         tokenizer = AutoTokenizer.from_pretrained(name, use_fast=True, **options)
         if scratch:
             from inference_engine.llama_weights import load_decoder
 
-            model = load_decoder(name, local_files_only=local_files_only, precision=precision)
+            model = load_decoder(name, local_files_only=local_files_only, precision=precision,
+                                 awq_scales=awq_scales)
             if model.config.model_type == "qwen2":
                 # Instruct checkpoints may stop on both end-of-turn and end-of-text.
                 from transformers import GenerationConfig
