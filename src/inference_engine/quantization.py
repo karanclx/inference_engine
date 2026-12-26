@@ -6,9 +6,9 @@ from torch.nn import functional as F
 
 
 class Int8Linear(nn.Module):
-    """A bias-free inference projection. No persistent floating-point weight copy."""
+    """Weight-only INT8 projection with an optional FP16 output bias."""
 
-    def __init__(self, weight):
+    def __init__(self, weight, bias=None):
         super().__init__()
         w = weight.detach().float()
         peak = w.abs().amax(dim=1)
@@ -20,6 +20,11 @@ class Int8Linear(nn.Module):
         codes = (w / scale.float()[:, None]).round().clamp_(-127, 127).to(torch.int8)
         self.register_buffer("codes", codes.contiguous())
         self.register_buffer("scale", scale)
+        if bias is not None:
+            bias = bias.detach().half()
+            if bias.shape != peak.shape or not torch.isfinite(bias).all():
+                raise ValueError("expected one finite FP16 bias per output channel")
+        self.register_buffer("bias", bias)
 
     def forward(self, x):
         out_features, in_features = self.codes.shape
@@ -31,10 +36,11 @@ class Int8Linear(nn.Module):
                 and in_features % 32 == 0 and out_features % 32 == 0):
             try:
                 y = op(x.reshape(-1, in_features).contiguous(), self.codes, self.scale)
-                return y.view(*x.shape[:-1], out_features)
+                y = y.view(*x.shape[:-1], out_features)
+                return y if self.bias is None else y + self.bias
             except NotImplementedError:
                 pass
-        return F.linear(x, self.codes.to(x.dtype) * self.scale[:, None])
+        return F.linear(x, self.codes.to(x.dtype) * self.scale[:, None], self.bias)
 
 
 def quantize_projections(layers):
@@ -43,6 +49,4 @@ def quantize_projections(layers):
         for block in (layer.self_attn, layer.mlp):
             for name, projection in block.named_children():
                 if isinstance(projection, nn.Linear):
-                    if projection.bias is not None:
-                        raise ValueError("expected bias-free decoder projections")
-                    setattr(block, name, Int8Linear(projection.weight))
+                    setattr(block, name, Int8Linear(projection.weight, projection.bias))
