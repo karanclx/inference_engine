@@ -33,6 +33,24 @@ def _metal_layout(outputs, width):
 class Int4Linear(nn.Module):
     """Each output row has an independent affine range per 32 input channels."""
 
+    @classmethod
+    def checkpoint_shell(cls, linear):
+        """Describe packed buffers on meta for strict assignment without quantization."""
+        layer = cls.__new__(cls)
+        nn.Module.__init__(layer)
+        layer.out_features, layer.in_features = linear.weight.shape
+        groups = (layer.in_features + GROUP_SIZE - 1) // GROUP_SIZE
+        with torch.device("meta"):
+            layer.register_buffer("packed", torch.empty(
+                layer.out_features, groups * (GROUP_SIZE // 2), dtype=torch.uint8
+            ))
+            layer.register_buffer("metadata", torch.empty(
+                groups, layer.out_features, 2, dtype=torch.float16
+            ))
+            bias = None if linear.bias is None else torch.empty(layer.out_features, dtype=torch.float16)
+            layer.register_buffer("bias", bias)
+        return layer
+
     def __init__(self, weight, bias=None):
         super().__init__()
         self.out_features, self.in_features = weight.shape
