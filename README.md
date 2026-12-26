@@ -61,6 +61,10 @@ For typed JSON, pass `extra_body={"structured_outputs": {"json": schema}}`.
 Check for `finish_reason="stop"` before parsing.
 [JSON Schema example, supported keywords and benchmarks](NOTES.md#26-json-schema-constrained-decoding).
 
+For function calling, run `python examples/tool_calling.py` against the local
+server. The client executes an allowlisted airport lookup and sends the
+result back. [Tool selection, streaming and benchmarks](NOTES.md#27-tool-calling).
+
 Add `--enable-metrics` to expose queue, latency, token and KV cache metrics
 at `http://127.0.0.1:8000/metrics`. [Prometheus queries and overhead](NOTES.md#21-serving-metrics).
 
