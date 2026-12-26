@@ -38,11 +38,12 @@ def trial(runner, prompt, limit):
 
 
 def main(args):
-    def load(name):
+    def load(name, scales=None):
         return TorchRunner.load(name, device=args.device, scratch=True, preallocate=True,
-                                local_files_only=args.offline, precision=args.precision)
+                                local_files_only=args.offline, precision=args.precision,
+                                awq_scales=scales)
 
-    target = load(args.model)
+    target = load(args.model, args.awq_scales)
     draft = load(args.draft_model) if args.draft_model else None
     modes = {"baseline": target, "speculative": SpeculativeRunner(target, args.lookahead, draft)}
     results = {}
@@ -73,6 +74,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
     parser.add_argument("--draft-model")
+    parser.add_argument("--awq-scales", help="calibrated scale file for the INT4 target")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--offline", action="store_true")
