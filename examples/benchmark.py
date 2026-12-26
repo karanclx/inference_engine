@@ -10,6 +10,7 @@ from dataclasses import asdict
 
 from inference_engine import InferenceEngine, InferenceRequest, ModelRegistry, ModelSpec
 from inference_engine.benchmark import benchmark
+from inference_engine.precision import PRECISIONS
 from inference_engine.providers.echo import EchoProvider
 
 
@@ -20,7 +21,7 @@ def arguments():
     backend.add_argument("--torch-model", help="Transformers model ID or local directory")
     parser.add_argument("--speculative-tokens", type=int, help="verify up to K draft tokens")
     parser.add_argument("--draft-model", help="optional compatible scratch model instead of n-grams")
-    parser.add_argument("--precision", choices=("fp32", "fp16", "int8"), default="fp32")
+    parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--scratch", action="store_true", help="use the in-repo Llama decoder")
     parser.add_argument("--preallocate", action="store_true", help="reserve scratch KV storage once")
@@ -53,7 +54,7 @@ def arguments():
     ):
         parser.error("positive --speculative-tokens requires --scratch --preallocate")
     if args.precision != "fp32" and not args.scratch:
-        parser.error("fp16 and int8 require --scratch")
+        parser.error("fp16, int8 and int4 require --scratch")
     if args.speculative_tokens and args.batch_size is not None:
         parser.error("speculative decoding currently runs without --batch-size")
     if args.attention != "torch" and (args.device != "mps" or args.page_size is None):
