@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from inference_engine.models import InferenceRequest
+from inference_engine.tool_calling import ToolPlan
 
 
 def invalid_sampling_field(top_k, top_p, seed):
@@ -39,9 +40,14 @@ class TextRequest(InferenceRequest):
     seed: int | None = None
     choices: tuple[str, ...] | None = None
     json_schema: dict | None = None
+    tool_plan: ToolPlan | None = None
 
     def __post_init__(self):
         InferenceRequest.__post_init__(self)
+        if self.tool_plan is not None and (
+            self.json_schema is not None or self.choices is not None or self.stop
+        ):
+            raise ValueError("Tool calls cannot be combined with other output constraints.")
         if self.json_schema is not None:
             if not isinstance(self.json_schema, dict) or self.choices is not None or self.stop:
                 raise ValueError("Expected a schema object without choices or stop strings.")
