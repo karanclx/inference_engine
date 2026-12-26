@@ -35,9 +35,9 @@ class TorchRunner:
         self, name, model, tokenizer, *, device="cpu", use_cache=True, preallocate=False
     ):
         if preallocate:
-            from inference_engine.llama import LlamaDecoder
+            from inference_engine.llama import TransformerDecoder
 
-            if not use_cache or not isinstance(model, LlamaDecoder):
+            if not use_cache or not isinstance(model, TransformerDecoder):
                 raise ValueError("preallocation requires a cached scratch decoder")
         self.preallocate = preallocate
         if model.config.is_encoder_decoder or not tokenizer.is_fast:
@@ -49,6 +49,8 @@ class TorchRunner:
         self.use_cache = use_cache
         self.context = model.config.max_position_embeddings
         eos = getattr(model, "generation_config", model.config).eos_token_id
+        if eos is None:
+            eos = model.config.eos_token_id
         if eos is None:
             eos = tokenizer.eos_token_id
         self.eos = set(eos if isinstance(eos, (list, tuple)) else [eos])
@@ -66,9 +68,20 @@ class TorchRunner:
         options = dict(local_files_only=local_files_only, trust_remote_code=False)
         tokenizer = AutoTokenizer.from_pretrained(name, use_fast=True, **options)
         if scratch:
-            from inference_engine.llama_weights import load_llama
+            from inference_engine.llama_weights import load_decoder
 
-            model = load_llama(name, local_files_only=local_files_only, precision=precision)
+            model = load_decoder(name, local_files_only=local_files_only, precision=precision)
+            if model.config.model_type == "qwen2":
+                # Instruct checkpoints may stop on both end-of-turn and end-of-text.
+                from transformers import GenerationConfig
+
+                try:
+                    model.generation_config = GenerationConfig.from_pretrained(
+                        name, local_files_only=local_files_only
+                    )
+                except OSError:
+                    # Locally exported weights need not have generation_config.json.
+                    pass
         else:
             from transformers import AutoModelForCausalLM
 
