@@ -9,6 +9,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
 from inference_engine.errors import InvalidSchemaError
+from inference_engine.tool_calling import ToolPlan
 
 
 def checked_schema(schema):
@@ -67,6 +68,20 @@ def checked_schema(schema):
     return schema
 
 
+def tool_schema(plan):
+    """Bind each name to its own argument grammar. Only we construct the union."""
+    def record(fields):
+        return {"type": "object", "properties": fields, "required": list(fields),
+                "additionalProperties": False}
+
+    branches = [record({"name": {"type": "string", "enum": [name]},
+                        "arguments": checked_schema(spec["parameters"])})
+                for name, spec in plan.functions.items()]
+    if plan.auto:
+        branches.append(record({"content": {"type": "string"}}))
+    return branches[0] if len(branches) == 1 else {"anyOf": branches}
+
+
 class SchemaCompiler:
     """Share compiled grammars, never matcher state, across one tokenizer's jobs."""
 
@@ -80,7 +95,7 @@ class SchemaCompiler:
         self.lock = Lock()
 
     def cursor(self, schema):
-        schema = checked_schema(schema)
+        schema = tool_schema(schema) if isinstance(schema, ToolPlan) else checked_schema(schema)
         try:
             with self.lock:
                 grammar = self.compiler.compile_json_schema(
