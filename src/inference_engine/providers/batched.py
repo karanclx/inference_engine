@@ -7,6 +7,7 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
 from inference_engine.batch_decoder import BatchDecoder, BatchInput
+from inference_engine.choices import ChoiceCursor
 from inference_engine.errors import PromptLimitError
 from inference_engine.models import InferenceRequest, ModelSpec
 from inference_engine.provider import ProviderResult
@@ -65,6 +66,10 @@ class DynamicBatchProvider(PyTorchProvider):
             add_special_tokens=not isinstance(request, TextRequest) or request.add_special_tokens,
         )
         limit = request.max_tokens or model.max_tokens
+        choice = None
+        if isinstance(request, TextRequest) and request.choices is not None:
+            choice = await asyncio.to_thread(ChoiceCursor, self.runner, request.choices, limit)
+            limit = choice.longest
         if not ids or len(ids) + limit > self.runner.context:
             raise PromptLimitError("invalid token budget for this model's context window")
         if len(ids) + limit - 1 > self.max_batch_tokens:
@@ -72,13 +77,13 @@ class DynamicBatchProvider(PyTorchProvider):
 
         sampler = None
         if (isinstance(request, TextRequest) and request.temperature
-                and (request.seed is not None or request.top_k or request.top_p < 1)):
+                and (request.seed is not None or request.top_k or request.top_p < 1 or choice is not None)):
             sampler = RowSampler(request.temperature, request.top_k, request.top_p, request.seed)
 
         # Each step produces at most one message per row. A slow reader can
         # buffer up to its requested limit without blocking unrelated streams.
         job = _Job(
-            BatchInput(ids, limit, request.temperature, sampler),
+            BatchInput(ids, limit, request.temperature, sampler, choice),
             asyncio.get_running_loop().time() + self._wait,
             asyncio.Queue(maxsize=limit),
             stop=StopBuffer(request.stop) if isinstance(request, TextRequest) and request.stop else None,
