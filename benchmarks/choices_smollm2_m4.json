@@ -1,0 +1,329 @@
+{
+  "baseline": "d15090b",
+  "config": {
+    "model": "HuggingFaceTB/SmolLM2-135M",
+    "echo": false,
+    "served_model_name": "local",
+    "port": 8000,
+    "enable_metrics": false,
+    "offline": true,
+    "device": "mps",
+    "precision": "fp16",
+    "attention": "metal-decode",
+    "batch_size": 4,
+    "batch_tokens": 4096,
+    "page_size": 16,
+    "step_tokens": null,
+    "preempt": false,
+    "schedule_policy": "fifo",
+    "prefix_cache": false,
+    "max_tokens": 512,
+    "slots": 8,
+    "queue": 32,
+    "timeout": 120
+  },
+  "torch": "2.16.0",
+  "labels": [
+    "route_0",
+    "route_1",
+    "route_2",
+    "route_3"
+  ],
+  "max_tokens": 3,
+  "results": {
+    "1": {
+      "summary": {
+        "prompt_only": {
+          "valid": 0,
+          "requests": 8,
+          "correct": 0,
+          "median_wave_ms": 25.823375006439164,
+          "median_tokens_per_second": 116.1746209306443
+        },
+        "choice": {
+          "valid": 8,
+          "requests": 8,
+          "correct": 2,
+          "median_wave_ms": 26.45037449838128,
+          "median_tokens_per_second": 113.42107679780639
+        }
+      },
+      "last_outputs": {
+        "choice": [
+          "route_0"
+        ],
+        "prompt_only": [
+          "1.\n"
+        ]
+      },
+      "samples": {
+        "prompt_only": [
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 3,
+            "wave_ms": 29.665957990800962,
+            "tokens_per_second": 101.12601119877073
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 3,
+            "wave_ms": 26.3265420217067,
+            "tokens_per_second": 113.95343898664879
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 3,
+            "wave_ms": 25.47383398632519,
+            "tokens_per_second": 117.7679026098095
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 3,
+            "wave_ms": 25.755375012522563,
+            "tokens_per_second": 116.48054041307358
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 3,
+            "wave_ms": 26.76562499254942,
+            "tokens_per_second": 112.08406307848561
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 3,
+            "wave_ms": 25.741334015037864,
+            "tokens_per_second": 116.54407647433602
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 3,
+            "wave_ms": 25.891375000355765,
+            "tokens_per_second": 115.868701448215
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 3,
+            "wave_ms": 25.572583981556818,
+            "tokens_per_second": 117.31313512015944
+          }
+        ],
+        "choice": [
+          {
+            "valid": 1,
+            "correct": 0,
+            "tokens": 3,
+            "wave_ms": 26.568500004941598,
+            "tokens_per_second": 112.91567079217931
+          },
+          {
+            "valid": 1,
+            "correct": 0,
+            "tokens": 3,
+            "wave_ms": 25.534624990541488,
+            "tokens_per_second": 117.48752923182765
+          },
+          {
+            "valid": 1,
+            "correct": 0,
+            "tokens": 3,
+            "wave_ms": 26.751500001410022,
+            "tokens_per_second": 112.14324429814685
+          },
+          {
+            "valid": 1,
+            "correct": 1,
+            "tokens": 3,
+            "wave_ms": 26.162875001318753,
+            "tokens_per_second": 114.66629718059592
+          },
+          {
+            "valid": 1,
+            "correct": 0,
+            "tokens": 3,
+            "wave_ms": 27.139666985021904,
+            "tokens_per_second": 110.53930770984287
+          },
+          {
+            "valid": 1,
+            "correct": 0,
+            "tokens": 3,
+            "wave_ms": 26.53395797824487,
+            "tokens_per_second": 113.0626649239323
+          },
+          {
+            "valid": 1,
+            "correct": 0,
+            "tokens": 3,
+            "wave_ms": 26.366791018517688,
+            "tokens_per_second": 113.77948867168048
+          },
+          {
+            "valid": 1,
+            "correct": 1,
+            "tokens": 3,
+            "wave_ms": 25.5321660079062,
+            "tokens_per_second": 117.49884436248107
+          }
+        ]
+      }
+    },
+    "4": {
+      "summary": {
+        "prompt_only": {
+          "valid": 0,
+          "requests": 32,
+          "correct": 0,
+          "median_wave_ms": 40.15306200017221,
+          "median_tokens_per_second": 298.87519867897686
+        },
+        "choice": {
+          "valid": 32,
+          "requests": 32,
+          "correct": 8,
+          "median_wave_ms": 41.47502047999296,
+          "median_tokens_per_second": 289.34774247677444
+        }
+      },
+      "last_outputs": {
+        "choice": [
+          "route_0",
+          "route_0",
+          "route_0",
+          "route_0"
+        ],
+        "prompt_only": [
+          "1.\n",
+          "1.\n",
+          "1\nAnswer",
+          "1\n\n"
+        ]
+      },
+      "samples": {
+        "prompt_only": [
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 12,
+            "wave_ms": 37.11254199151881,
+            "tokens_per_second": 323.3408264716094
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 12,
+            "wave_ms": 36.8858749861829,
+            "tokens_per_second": 325.3277848090926
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 12,
+            "wave_ms": 36.74729200429283,
+            "tokens_per_second": 326.55467506553015
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 12,
+            "wave_ms": 40.47141599585302,
+            "tokens_per_second": 296.50556336426683
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 12,
+            "wave_ms": 39.834708004491404,
+            "tokens_per_second": 301.2448339936868
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 12,
+            "wave_ms": 41.18549998383969,
+            "tokens_per_second": 291.3646794310751
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 12,
+            "wave_ms": 41.77487498964183,
+            "tokens_per_second": 287.25400142969727
+          },
+          {
+            "valid": 0,
+            "correct": 0,
+            "tokens": 12,
+            "wave_ms": 40.9981659904588,
+            "tokens_per_second": 292.6960196900679
+          }
+        ],
+        "choice": [
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 12,
+            "wave_ms": 38.30145898973569,
+            "tokens_per_second": 313.3039919762808
+          },
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 12,
+            "wave_ms": 37.6335829787422,
+            "tokens_per_second": 318.8641380965068
+          },
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 12,
+            "wave_ms": 37.59787499438971,
+            "tokens_per_second": 319.16697424497045
+          },
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 12,
+            "wave_ms": 42.197125003440306,
+            "tokens_per_second": 284.379563750413
+          },
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 12,
+            "wave_ms": 41.15745797753334,
+            "tokens_per_second": 291.56319631184346
+          },
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 12,
+            "wave_ms": 42.55154199199751,
+            "tokens_per_second": 282.01093164277785
+          },
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 12,
+            "wave_ms": 41.792582982452586,
+            "tokens_per_second": 287.1322886417054
+          },
+          {
+            "valid": 4,
+            "correct": 1,
+            "tokens": 12,
+            "wave_ms": 42.428707994986326,
+            "tokens_per_second": 282.82737248133986
+          }
+        ]
+      }
+    }
+  }
+}
