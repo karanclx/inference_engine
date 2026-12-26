@@ -81,16 +81,36 @@ def measure(runner, pool, ids, steps):
         cache.close()
 
 
+def check_clip_pair(baseline, clipped):
+    """Only attribute differences to clipping when both use identical scales."""
+    from safetensors.torch import load_file
+
+    plain, extra = load_file(baseline), load_file(clipped)
+    vectors = {k: v for k, v in extra.items() if ".clip." not in k}
+    choices = [v for k, v in extra.items() if ".clip." in k]
+    if (not choices or plain.keys() != vectors.keys()
+            or any(not torch.equal(v, vectors[k]) for k, v in plain.items())):
+        raise ValueError("expected scale-only and clipped files with identical channel scales")
+    return dict(searched=sum(v.numel() for v in choices),
+                clipped=sum(int(v.count_nonzero()) for v in choices))
+
+
 def main(args):
     modes = ("fp32", "int4", "awq") if args.awq_scales else PRECISIONS
+    files = {"awq": args.awq_scales, "awq_clip": args.awq_clip}
+    if args.awq_clip:
+        stats = check_clip_pair(args.awq_scales, args.awq_clip)
+        modes += ("awq_clip",)
     runners = {name: TorchRunner.load(
         args.model, device=args.device, scratch=True, preallocate=True,
-        local_files_only=args.offline, precision="int4" if name == "awq" else name,
-        awq_scales=args.awq_scales if name == "awq" else None,
+        local_files_only=args.offline, precision="int4" if name in files else name,
+        awq_scales=files.get(name),
     ) for name in modes}
     tokenizer = runners["fp32"].tokenizer
     results = dict(config=vars(args), torch=torch.__version__, quality=quality(runners, tokenizer))
-    for name in ("int4", "awq"):
+    if args.awq_clip:
+        results["clip_search"] = stats
+    for name in ("int4", "awq", "awq_clip"):
         if name in runners:
             projections = [m for m in runners[name].model.modules() if isinstance(m, Int4Linear)]
             results[name] = dict(group_size=GROUP_SIZE, projections=len(projections),
@@ -126,6 +146,7 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--awq-scales", help="compare calibrated and plain INT4 against FP32")
+    parser.add_argument("--awq-clip", help="add matched clipped AWQ file to scale-only comparison")
     parser.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
     parser.add_argument("--device", choices=("cpu", "mps"), default="cpu")
     parser.add_argument("--attention", choices=("torch", "metal", "metal-decode"), default="torch")
@@ -134,6 +155,8 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=24)
     parser.add_argument("--repeats", type=int, default=6)
     args = parser.parse_args()
+    if args.awq_clip and not args.awq_scales:
+        parser.error("--awq-clip requires --awq-scales")
     if args.attention != "torch" and args.device != "mps":
         parser.error("Metal requires MPS")
     if min(args.length, args.steps, args.repeats) < 1:
