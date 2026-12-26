@@ -28,3 +28,7 @@ class PromptLimitError(ValueError):
 
 class ChoiceError(ValueError):
     """The local tokenizer cannot satisfy the requested output choices."""
+
+
+class InvalidSchemaError(ValueError):
+    """The requested JSON Schema cannot be used for constrained decoding."""
