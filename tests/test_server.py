@@ -27,6 +27,9 @@ class Local:
 
     async def generate(self, request, model):
         self.last_request = request
+        if request.tool_plan:
+            return ProviderResult('{"name":"lookup","arguments":{}}', "stop",
+                                  {"prompt_tokens": 6, "completion_tokens": 8})
         if request.prompt == "bad-choice":
             raise ChoiceError("private tokenizer details")
         if request.prompt == "limit":
@@ -35,6 +38,14 @@ class Local:
 
     async def stream(self, request, model):
         try:
+            if request.tool_plan:
+                yield '{"name":"look'
+                if request.max_tokens == 1:
+                    yield ProviderResult("", "length")
+                else:
+                    yield ProviderResult('up","arguments":{}}', "stop",
+                                         {"prompt_tokens": 6, "completion_tokens": 8})
+                return
             if request.prompt == "bad-schema":
                 raise InvalidSchemaError("private schema detail")
             if request.prompt == "fail":
@@ -261,3 +272,39 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             chunks = [chunk async for chunk in stream]
             self.assertEqual(chunks[-1].usage.total_tokens, 6)
             self.assertEqual(chunks[-2].choices[0].finish_reason, "length")
+
+    @unittest.skipUnless(find_spec("openai"), "install the client extra")
+    async def test_sdk_buffered_and_streamed_tools(self):
+        from openai import AsyncOpenAI
+
+        server = await self.serve(tokenizer=Mock(chat_template=None))
+        messages = [{"role": "user", "content": "Look up the result"}]
+        params = dict(model="local", messages=messages, tool_choice="required",
+                      tools=[{"type": "function", "function": {"name": "lookup"}}])
+        async with AsyncOpenAI(base_url=str(server.make_url("/v1")), api_key="local",
+                               max_retries=0) as sdk:
+            chat = sdk.chat.completions.create
+            result = await chat(**params)
+            choice = result.choices[0]
+            self.assertEqual(choice.finish_reason, "tool_calls")
+            self.assertIsNone(choice.message.content)
+            call = choice.message.tool_calls[0]
+            self.assertEqual(call.function.arguments, "{}")
+            self.assertTrue(call.id.startswith("call_"))
+            stream = await chat(**params, stream=True, stream_options={"include_usage": True})
+            chunks = [chunk async for chunk in stream]
+            delta = chunks[1].choices[0].delta
+            self.assertIsNone(delta.content)
+            self.assertEqual(delta.tool_calls[0].index, 0)
+            self.assertEqual(delta.tool_calls[0].function.name, "lookup")
+            self.assertEqual(delta.tool_calls[0].function.arguments, "{}")
+            self.assertEqual(chunks[-2].choices[0].finish_reason, "tool_calls")
+            self.assertEqual(chunks[-1].usage.total_tokens, 14)
+            short = await chat(**params, stream=True, max_tokens=1)
+            chunks = [chunk async for chunk in short]
+            self.assertEqual(chunks[-1].choices[0].finish_reason, "length")
+            self.assertFalse(any(c.choices[0].delta.tool_calls or c.choices[0].delta.content
+                                 for c in chunks))
+            messages.extend([choice.message, dict(role="tool", tool_call_id=call.id, content="42")])
+            await chat(model="local", messages=messages)
+            self.assertIn("42", self.provider.last_request.prompt)
