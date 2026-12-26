@@ -1,0 +1,250 @@
+{
+  "config": {
+    "awq_scales": "build/awq/smollm2.safetensors",
+    "model": "HuggingFaceTB/SmolLM2-135M",
+    "device": "mps",
+    "attention": "metal-decode",
+    "offline": true,
+    "length": 64,
+    "steps": 16,
+    "repeats": 6
+  },
+  "torch": "2.16.0",
+  "quality": {
+    "fp32": {
+      "positions": 118,
+      "top1_agreement": 1.0,
+      "mean_kl_nats": 0.0,
+      "mean_nll_nats": 1.971882700920105
+    },
+    "int4": {
+      "positions": 118,
+      "top1_agreement": 0.7457627058029175,
+      "mean_kl_nats": 0.4220801591873169,
+      "mean_nll_nats": 2.4175527095794678
+    },
+    "awq": {
+      "positions": 118,
+      "top1_agreement": 0.8898305296897888,
+      "mean_kl_nats": 0.11245959252119064,
+      "mean_nll_nats": 2.116072416305542
+    }
+  },
+  "int4": {
+    "group_size": 32,
+    "projections": 210,
+    "metal_projections": 210
+  },
+  "awq": {
+    "group_size": 32,
+    "projections": 210,
+    "metal_projections": 210
+  },
+  "model_bytes": {
+    "fp32": 538060160,
+    "int4": 123048704,
+    "awq": 123048704
+  },
+  "batch_1": {
+    "kv_bytes": {
+      "fp32": 3686400,
+      "int4": 1843200,
+      "awq": 1843200
+    },
+    "medians": {
+      "fp32": {
+        "prefill_ms": 14.364978997036815,
+        "decode_tokens_per_second": 113.45175886091376
+      },
+      "int4": {
+        "prefill_ms": 33.202250488102436,
+        "decode_tokens_per_second": 166.06270359079912
+      },
+      "awq": {
+        "prefill_ms": 33.263604491367005,
+        "decode_tokens_per_second": 169.22895427575094
+      }
+    },
+    "samples": {
+      "fp32": [
+        {
+          "prefill_ms": 14.858624985208735,
+          "decode_tokens_per_second": 114.69804639949517
+        },
+        {
+          "prefill_ms": 15.120750002097338,
+          "decode_tokens_per_second": 93.95725152730354
+        },
+        {
+          "prefill_ms": 13.707875012187287,
+          "decode_tokens_per_second": 106.2270636639158
+        },
+        {
+          "prefill_ms": 14.184500003466383,
+          "decode_tokens_per_second": 118.72658288974208
+        },
+        {
+          "prefill_ms": 13.693582994164899,
+          "decode_tokens_per_second": 121.06812350641614
+        },
+        {
+          "prefill_ms": 14.545457990607247,
+          "decode_tokens_per_second": 112.20547132233234
+        }
+      ],
+      "int4": [
+        {
+          "prefill_ms": 32.48708299361169,
+          "decode_tokens_per_second": 163.79953494766215
+        },
+        {
+          "prefill_ms": 35.33662500558421,
+          "decode_tokens_per_second": 160.0572861220987
+        },
+        {
+          "prefill_ms": 33.527291991049424,
+          "decode_tokens_per_second": 163.8639814882056
+        },
+        {
+          "prefill_ms": 32.19145801267587,
+          "decode_tokens_per_second": 172.15986656206013
+        },
+        {
+          "prefill_ms": 32.87720898515545,
+          "decode_tokens_per_second": 170.66408892392414
+        },
+        {
+          "prefill_ms": 34.68854201491922,
+          "decode_tokens_per_second": 168.26142569339262
+        }
+      ],
+      "awq": [
+        {
+          "prefill_ms": 34.09216698491946,
+          "decode_tokens_per_second": 164.96460994500924
+        },
+        {
+          "prefill_ms": 34.491792001063004,
+          "decode_tokens_per_second": 169.95053227374981
+        },
+        {
+          "prefill_ms": 32.43504199781455,
+          "decode_tokens_per_second": 168.5073762777521
+        },
+        {
+          "prefill_ms": 32.353791990317404,
+          "decode_tokens_per_second": 171.06620245201515
+        },
+        {
+          "prefill_ms": 32.297833007760346,
+          "decode_tokens_per_second": 174.00706024843086
+        },
+        {
+          "prefill_ms": 34.474417014280334,
+          "decode_tokens_per_second": 162.6152598969257
+        }
+      ]
+    }
+  },
+  "batch_4": {
+    "kv_bytes": {
+      "fp32": 14745600,
+      "int4": 7372800,
+      "awq": 7372800
+    },
+    "medians": {
+      "fp32": {
+        "prefill_ms": 34.69093800231349,
+        "decode_tokens_per_second": 435.0438707286124
+      },
+      "int4": {
+        "prefill_ms": 124.99270850094035,
+        "decode_tokens_per_second": 672.5822199551437
+      },
+      "awq": {
+        "prefill_ms": 122.4591874924954,
+        "decode_tokens_per_second": 668.0296034595558
+      }
+    },
+    "samples": {
+      "fp32": [
+        {
+          "prefill_ms": 34.28908297792077,
+          "decode_tokens_per_second": 439.89516772320917
+        },
+        {
+          "prefill_ms": 34.515292005380616,
+          "decode_tokens_per_second": 442.43110033322523
+        },
+        {
+          "prefill_ms": 34.86658399924636,
+          "decode_tokens_per_second": 412.6549672259126
+        },
+        {
+          "prefill_ms": 35.6671670160722,
+          "decode_tokens_per_second": 417.995126471293
+        },
+        {
+          "prefill_ms": 36.65441699558869,
+          "decode_tokens_per_second": 430.1925737340156
+        },
+        {
+          "prefill_ms": 34.269167023012415,
+          "decode_tokens_per_second": 445.2144242432136
+        }
+      ],
+      "int4": [
+        {
+          "prefill_ms": 127.6931659958791,
+          "decode_tokens_per_second": 654.0077539522986
+        },
+        {
+          "prefill_ms": 120.81412502448075,
+          "decode_tokens_per_second": 671.5526177284115
+        },
+        {
+          "prefill_ms": 126.96087500080466,
+          "decode_tokens_per_second": 673.6118221818758
+        },
+        {
+          "prefill_ms": 126.99941601022147,
+          "decode_tokens_per_second": 647.7508768720618
+        },
+        {
+          "prefill_ms": 123.02454200107604,
+          "decode_tokens_per_second": 688.4335958708917
+        },
+        {
+          "prefill_ms": 121.68325000675395,
+          "decode_tokens_per_second": 678.5153541599728
+        }
+      ],
+      "awq": [
+        {
+          "prefill_ms": 123.47387499175966,
+          "decode_tokens_per_second": 674.3784084425582
+        },
+        {
+          "prefill_ms": 121.22104200534523,
+          "decode_tokens_per_second": 661.6807984765534
+        },
+        {
+          "prefill_ms": 121.44449999323115,
+          "decode_tokens_per_second": 686.8564911820208
+        },
+        {
+          "prefill_ms": 130.16566599253565,
+          "decode_tokens_per_second": 647.248916002791
+        },
+        {
+          "prefill_ms": 129.22141602030024,
+          "decode_tokens_per_second": 648.5215735872479
+        },
+        {
+          "prefill_ms": 121.42995800240897,
+          "decode_tokens_per_second": 680.8975459844977
+        }
+      ]
+    }
+  }
+}
