@@ -11,7 +11,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Mapping
 
 from inference_engine.errors import (
-    ChoiceError, EngineBusyError, InferenceTimeoutError, PromptLimitError, ProviderError,
+    ChoiceError, EngineBusyError, InferenceTimeoutError, InvalidSchemaError, PromptLimitError, ProviderError,
 )
 from inference_engine.models import InferenceRequest, InferenceResponse, ModelSpec, StreamEvent
 from inference_engine.provider import Provider, ProviderResult, StreamingProvider
@@ -98,7 +98,7 @@ class InferenceEngine:
             outcome = "timeout"
             raise InferenceTimeoutError("inference request timed out") from exc
         except Exception as exc:
-            outcome = "invalid" if isinstance(exc, (ChoiceError, PromptLimitError)) else "error"
+            outcome = "invalid" if isinstance(exc, (ChoiceError, InvalidSchemaError, PromptLimitError)) else "error"
             # Even adapter-defined ProviderError messages may contain secrets.
             raise ProviderError("provider request failed") from exc
         finally:
