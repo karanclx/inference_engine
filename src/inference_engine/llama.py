@@ -1,60 +1,14 @@
-"""Inference-only Llama decoder. No Transformers model or cache classes."""
+"""Shared Llama and Qwen2 decoder. No Transformers model or cache classes."""
 
 from dataclasses import dataclass
 
 import torch
 from torch import nn
 
+from inference_engine.architectures import DecoderSpec, LlamaSpec
 from inference_engine.kv_cache import StaticKVCache
 from inference_engine.paged_cache import PagedKVCache
 from inference_engine.llama_layers import DecoderBlock, RMSNorm, rotary_tables
-
-
-@dataclass(frozen=True)
-class LlamaSpec:
-    vocab_size: int
-    hidden_size: int
-    intermediate_size: int
-    num_hidden_layers: int
-    num_attention_heads: int
-    num_key_value_heads: int
-    max_position_embeddings: int
-    head_dim: int
-    rms_norm_eps: float
-    rope_theta: float
-    tie_word_embeddings: bool
-    eos_token_id: int | list[int] | None
-    is_encoder_decoder = False
-
-    @classmethod
-    def parse(cls, raw: dict):
-        if (
-            raw.get("model_type") != "llama" or raw.get("hidden_act", "silu") != "silu"
-            or raw.get("partial_rotary_factor", 1) != 1
-            or any(raw.get(key) for key in (
-                "rope_scaling", "rope_interleaved", "attention_bias", "mlp_bias",
-                "sliding_window", "quantization_config", "is_encoder_decoder",
-            ))
-        ):
-            raise ValueError("expected a dense bias-free Llama with standard split-half RoPE")
-        heads = raw["num_attention_heads"]
-        kv_heads = raw.get("num_key_value_heads", heads)
-        if heads < 1 or kv_heads < 1 or heads % kv_heads:
-            raise ValueError("query heads must divide evenly into KV groups")
-        width = raw["hidden_size"]
-        dim = raw.get("head_dim", width // heads)
-        if dim < 2 or dim % 2 or dim * heads != width:
-            raise ValueError("invalid Llama head dimensions")
-        return cls(
-            vocab_size=raw["vocab_size"], hidden_size=width,
-            intermediate_size=raw["intermediate_size"],
-            num_hidden_layers=raw["num_hidden_layers"], num_attention_heads=heads,
-            num_key_value_heads=kv_heads, max_position_embeddings=raw["max_position_embeddings"],
-            head_dim=dim, rms_norm_eps=raw.get("rms_norm_eps", 1e-6),
-            rope_theta=raw.get("rope_theta", 10000.0),
-            tie_word_embeddings=raw.get("tie_word_embeddings", False),
-            eos_token_id=raw.get("eos_token_id"),
-        )
 
 
 KV = tuple[torch.Tensor, torch.Tensor]
@@ -66,8 +20,8 @@ class DecoderOutput:
     past_key_values: tuple[KV, ...] | StaticKVCache | PagedKVCache | None
 
 
-class LlamaDecoder(nn.Module):
-    def __init__(self, cfg: LlamaSpec):
+class TransformerDecoder(nn.Module):
+    def __init__(self, cfg: DecoderSpec):
         super().__init__()
         self.config = cfg
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
@@ -144,3 +98,7 @@ class LlamaDecoder(nn.Module):
             storage.commit(end)
             return DecoderOutput(logits, storage)
         return DecoderOutput(logits, tuple(present) if use_cache else None)
+
+
+# Preserve the original import for callers constructing small Llama models.
+LlamaDecoder = TransformerDecoder
