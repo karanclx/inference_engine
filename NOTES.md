@@ -2376,3 +2376,91 @@ individual samples and packed Metal eligibility (210/210 and 168/168).
 python examples/benchmark_precision.py --offline --device mps --attention metal-decode --length 64 --steps 16 --repeats 4
 python examples/benchmark_precision.py --offline --device mps --attention metal-decode --length 64 --steps 16 --repeats 4 --model Qwen/Qwen2.5-0.5B-Instruct
 ```
+
+## 30. AWQ calibration for INT4
+
+The original groupwise INT4 packer sees weights alone. In a linear layer,
+the output error is `X (W_hat - W)^T`. A small rounding error in a column
+with large input activations can dominate that sum. AWQ uses representative
+inputs to give those columns a finer effective quantization step.
+
+### How the offline search works
+
+1. `examples/calibrate_awq.py` tokenizes UTF-8 text without special tokens,
+   takes up to eight non-overlapping 64-token windows by default and drops
+   any incomplete tail. A shorter input becomes one short window. Choose
+   `--samples` and `--length` to fit your CPU memory. For production use
+   representative prompts in the same chat format as inference.
+2. `awq.py` runs an FP32 CPU decoder block by block without computing
+   vocabulary logits. At each projection input it measures the channel
+   statistic `a = mean(abs(X), tokens)` with a small positive floor.
+3. For each exponent in `[0, .2, .4, .6, .8, 1]`, form `s = a ** exponent`,
+   normalize by the geometric mean of its extremes and bound to [0.01, 100].
+   Multiply weight columns by `s`, run the real 32-weight INT4 packer,
+   unpack and divide by `s`. Choose the candidate minimizing the sum of
+   squared output errors across the projections sharing that input.
+   Zero reproduces the unscaled candidate. The search is local, so it
+   cannot guarantee lower end-to-end error on new text.
+4. `awq_file.py` saves three FP32 vectors per block in safetensors.
+   SHA-256 digests of the config and weight file plus a format version and
+   group size prevent accidental reuse across checkpoints. Verification
+   reads the full weight file at load time. The file contains no prompt text.
+5. `llama_weights.py` validates the scales and packs one block at a time.
+   For diagonal `D = diag(s)`, the identity `(X D^-1) (W D)^T = X W^T`
+   holds before quantization. Fold the inverse into each producer so the
+   existing Metal and portable kernels run unchanged.
+
+| Scaled columns | Where the inverse goes |
+|---|---|
+| Q, K, V together | Input RMSNorm gain |
+| Gate and up together | Post-attention RMSNorm gain |
+| Down | Up projection output rows, since the other branch passes through SiLU |
+
+Qwen QKV biases stay unchanged. Attention output projections still use
+plain INT4. This implementation covers activation-aware scaling, without
+clipping search or third-party AWQ checkpoint import. A separate speculative
+draft keeps its original precision settings without the target's scales.
+
+The [vLLM LLM Compressor AWQ example](https://docs.vllm.ai/projects/llm-compressor/en/0.8.0/examples/awq/)
+informed the offline workflow and layer mappings. [SGLang's AWQ implementation](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/quantization/awq/awq.py)
+informed separating packed layer execution from calibration. The
+[original AWQ scale search](https://github.com/mit-han-lab/llm-awq/blob/main/awq/quantize/auto_scale.py)
+informed exponent search and inverse folding.
+
+### M4 results
+
+Calibration used [this sample](examples/awq_calibration.txt) with the default
+settings. SmolLM2 used 512 tokens in 2.16 s and produced 329,176 bytes.
+Qwen used 448 tokens in 7.30 s and produced 644,328 bytes. These times cover
+the FP32 activation pass and search, excluding loading, hashing and saving.
+
+PyTorch 2.16.0 on Apple M4, MPS with paged KV and Metal decode attention.
+One warm-up and six rotated timed runs per batch size with 64 prompt tokens
+and 16 decode steps. Timing columns show median prefill ms and aggregate
+decode tokens/s. MiB counts model tensors only. The four separate evaluation
+texts cover 118 SmolLM2 and 117 Qwen teacher-forced positions.
+
+| Model | Mode | MiB | Top-1 vs FP32 | KL from FP32 | NLL | B1 ms / tok/s | B4 ms / tok/s |
+|---|---|---:|---:|---:|---:|---:|---:|
+| SmolLM2-135M | INT4 | 117.35 | 74.6% | 0.4221 | 2.418 | 33.2 / 166.1 | 125.0 / 672.6 |
+| | INT4 + AWQ | 117.35 | 89.0% | 0.1125 | 2.116 | 33.3 / 169.2 | 122.5 / 668.0 |
+| Qwen2.5-0.5B-Instruct | INT4 | 473.07 | 82.9% | 0.3717 | 2.342 | 93.2 / 121.8 | 369.9 / 333.9 |
+| | INT4 + AWQ | 473.07 | 82.9% | 0.1139 | 2.077 | 91.6 / 121.9 | 360.5 / 332.3 |
+
+KL and NLL are mean nats per position. Lower is better. Qwen illustrates
+why argmax alone misses changes in probability mass. The hit count stayed
+the same while the model assigned more probability to the observed text on
+average. FP32 NLL was 1.972 for SmolLM2 and 2.022 for Qwen. These small
+samples do not establish task accuracy or a throughput advantage.
+
+See raw [SmolLM2](benchmarks/awq_smollm2_m4.json) and
+[Qwen](benchmarks/awq_qwen2_m4.json) samples. To reproduce with cached
+models, use fresh output paths. The calibration command refuses to overwrite
+an existing scale file.
+
+```sh
+python examples/calibrate_awq.py --offline --text examples/awq_calibration.txt --output smol.awq.safetensors
+python examples/benchmark_precision.py --offline --device mps --attention metal-decode --length 64 --steps 16 --repeats 6 --awq-scales smol.awq.safetensors
+python examples/calibrate_awq.py --offline --model Qwen/Qwen2.5-0.5B-Instruct --text examples/awq_calibration.txt --output qwen.awq.safetensors
+python examples/benchmark_precision.py --offline --model Qwen/Qwen2.5-0.5B-Instruct --device mps --attention metal-decode --length 64 --steps 16 --repeats 6 --awq-scales qwen.awq.safetensors
+```
