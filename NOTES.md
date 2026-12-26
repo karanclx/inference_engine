@@ -2417,8 +2417,9 @@ inputs to give those columns a finer effective quantization step.
 | Down | Up projection output rows, since the other branch passes through SiLU |
 
 Qwen QKV biases stay unchanged. Attention output projections still use
-plain INT4. This implementation covers activation-aware scaling, without
-clipping search or third-party AWQ checkpoint import. A separate speculative
+plain INT4. This section covers scale-only calibration.
+Section 31 adds optional clipping. Third-party AWQ checkpoint import remains
+unsupported. A separate speculative
 draft keeps its original precision settings without the target's scales.
 
 The [vLLM LLM Compressor AWQ example](https://docs.vllm.ai/projects/llm-compressor/en/0.8.0/examples/awq/)
@@ -2463,4 +2464,85 @@ python examples/calibrate_awq.py --offline --text examples/awq_calibration.txt -
 python examples/benchmark_precision.py --offline --device mps --attention metal-decode --length 64 --steps 16 --repeats 6 --awq-scales smol.awq.safetensors
 python examples/calibrate_awq.py --offline --model Qwen/Qwen2.5-0.5B-Instruct --text examples/awq_calibration.txt --output qwen.awq.safetensors
 python examples/benchmark_precision.py --offline --model Qwen/Qwen2.5-0.5B-Instruct --device mps --attention metal-decode --length 64 --steps 16 --repeats 6 --awq-scales qwen.awq.safetensors
+```
+
+## 31. AWQ clipping search
+
+After AWQ channel scaling, a single extreme weight can still stretch the
+range shared by 32 weights. Clipping sacrifices some accuracy on that
+outlier to give the other weights finer spacing between INT4 levels.
+Whether this helps depends on which inputs activate those weights.
+
+### Search and execution
+
+- `examples/calibrate_awq.py --clip` runs the existing scale search on FP32
+  activations. It also searches value, attention output, gate, up and down
+  projections. Query and key keep their AWQ scaling. Independent clipping
+  of those two projections ignores their joint effect on attention scores.
+- `awq.py` supplies the inputs and weights in their folded coordinates.
+  For example, up projection columns receive the gate/up scale, and its
+  rows receive the inverse down scale. A temporary hook captures the
+  attention output projection input before the residual addition.
+- `awq_clip.py` tests ten symmetric bounds per output row and input group,
+  from 100% through 55% of the group's maximum absolute weight in 5%
+  steps. It clamps the weights, packs and unpacks with the native affine
+  INT4 code and compares against the **original scaled weights**. A tie
+  keeps the wider range. The first candidate preserves scale-only AWQ.
+- For group activations `X` and weight error `d`, the squared error in
+  the group's output is `||X d||² = dᵀ (Xᵀ X) d`. Compute the 32 by 32
+  Gram matrix once per input group and evaluate up to 256 output rows
+  together. This avoids allocating a token-by-row tensor for every group.
+  The objective ignores cross-group cancellation and downstream nonlinear
+  effects, so individual improvements need not improve every prediction.
+- `awq_file.py` stores each shrink percentage in one byte alongside the
+  scales in a native v2 file. The loader still accepts v1 scale-only files.
+  It validates the checkpoint, keys, shapes, dtypes and grid before
+  folding, clipping and packing one layer at a time. The percentages are
+  discarded after loading. No extra inference kernels or KV memory are needed.
+
+The [vLLM LLM Compressor workflow](https://docs.vllm.ai/projects/llm-compressor/en/stable/examples/awq/)
+informed calibration and layer mappings. [SGLang's AWQ Marlin scheme](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/quantization/awq/schemes/awq_marlin.py)
+informed the separation between offline choices and packed execution.
+The grid and projection exclusions follow [MIT's AWQ clipping search](https://github.com/mit-han-lab/llm-awq/blob/main/awq/quantize/auto_clip.py).
+The engine retains its own INT4 format and Apple Metal execution path.
+
+### Matched comparison on Apple M4
+
+PyTorch 2.16.0, paged KV and Metal decode attention. Each mode ran one
+warm-up and eight timed trials with rotated order, 64 prompt tokens and 16
+decode steps. Medians report aggregate tokens/s. The benchmark checked
+exact equality of all scale vectors between the two AWQ files. Four
+held-out texts supplied 118 SmolLM2 and 117 Qwen teacher-forced positions.
+KL measures divergence from the FP32 distribution. NLL scores the actual
+next token. Both are in nats per position and lower is better.
+
+| Model | AWQ | Top-1 vs FP32 | KL | NLL | B1 prefill ms | B1 tok/s | B4 tok/s |
+|---|---|---:|---:|---:|---:|---:|---:|
+| SmolLM2-135M | Scales | 89.0% | 0.11246 | 2.1161 | 32.44 | 171.97 | 654.21 |
+| | Scales + clipping | 88.1% | 0.09657 | 2.0582 | 33.47 | 173.76 | 644.70 |
+| Qwen2.5-0.5B-Instruct | Scales | 82.9% | 0.11394 | 2.0767 | 92.68 | 119.32 | 348.62 |
+| | Scales + clipping | 87.2% | 0.06743 | 2.0545 | 91.48 | 122.02 | 331.84 |
+
+Model tensors stayed at 117.35 MiB and 473.07 MiB respectively. KL fell
+14.1% and 40.8%. SmolLM2 matched one fewer FP32 top prediction and Qwen
+matched five more. Batch-four throughput was lower in both runs. These
+measurements support testing clipping on representative requests before
+selecting a default. They establish neither a speedup nor general accuracy.
+
+| Model | Calibration tokens | Groups narrowed / searched | Scale-only time | With clipping | New file bytes |
+|---|---:|---:|---:|---:|---:|
+| SmolLM2 | 512 | 1,506,135 / 2,903,040 | 2.16 s | 6.02 s | 3,243,912 |
+| Qwen | 448 | 5,381,417 / 10,493,952 | 7.30 s | 19.39 s | 11,147,736 |
+
+Scale-only calibration times come from section 30. Both timings exclude
+loading, hashing and saving. Raw [SmolLM2](benchmarks/awq_clip_smollm2_m4.json)
+and [Qwen](benchmarks/awq_clip_qwen2_m4.json) samples include FP32 and
+plain INT4 controls. To reproduce, use fresh output names. For Qwen add
+`--model Qwen/Qwen2.5-0.5B-Instruct` to every command.
+
+```sh
+python examples/calibrate_awq.py --offline --text examples/awq_calibration.txt --output scales.safetensors
+python examples/calibrate_awq.py --offline --text examples/awq_calibration.txt --clip --output clipped.safetensors
+python examples/benchmark_precision.py --offline --device mps --attention metal-decode --length 64 --steps 16 --repeats 8 --awq-scales scales.safetensors --awq-clip clipped.safetensors
+python examples/pytorch.py --offline --device mps --scratch --preallocate --precision int4 --awq-scales clipped.safetensors "The planets are"
 ```
