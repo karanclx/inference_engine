@@ -1,8 +1,10 @@
-"""Symmetric, per-output-channel INT8 weights with FP16 activations."""
+"""Weight-only INT8 and INT4 projections with FP16 activations."""
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+from inference_engine.int4 import Int4Linear
 
 
 class Int8Linear(nn.Module):
@@ -43,10 +45,11 @@ class Int8Linear(nn.Module):
         return F.linear(x, self.codes.to(x.dtype) * self.scale[:, None], self.bias)
 
 
-def quantize_projections(layers):
+def quantize_projections(layers, precision="int8"):
     """Convert only the attention and MLP linears of a loaded scratch decoder."""
+    linear = {"int8": Int8Linear, "int4": Int4Linear}[precision]
     for layer in layers:
         for block in (layer.self_attn, layer.mlp):
             for name, projection in block.named_children():
                 if isinstance(projection, nn.Linear):
-                    setattr(block, name, Int8Linear(projection.weight, projection.bias))
+                    setattr(block, name, linear(projection.weight, projection.bias))
