@@ -1,4 +1,4 @@
-"""Load single-file Llama safetensors without instantiating a reference model."""
+"""Load single-file decoder safetensors without instantiating a reference model."""
 
 import json
 from pathlib import Path
@@ -7,11 +7,12 @@ import torch
 from huggingface_hub import hf_hub_download
 from safetensors import safe_open
 
-from inference_engine.llama import LlamaDecoder, LlamaSpec
+from inference_engine.architectures import parse_architecture
+from inference_engine.llama import TransformerDecoder
 from inference_engine.quantization import quantize_projections
 
 
-def load_llama(name: str, *, local_files_only: bool = False, precision="fp32") -> LlamaDecoder:
+def load_decoder(name: str, *, local_files_only: bool = False, precision="fp32") -> TransformerDecoder:
     if precision not in ("fp32", "fp16", "int8"):
         raise ValueError("precision must be fp32, fp16 or int8")
 
@@ -20,10 +21,10 @@ def load_llama(name: str, *, local_files_only: bool = False, precision="fp32") -
             return Path(name) / filename
         return Path(hf_hub_download(name, filename, local_files_only=local_files_only))
 
-    spec = LlamaSpec.parse(json.loads(resolve("config.json").read_text()))
+    spec = parse_architecture(json.loads(resolve("config.json").read_text()))
     # Build shapes only. Avoid allocating a second, random set of weights.
     with torch.device("meta"):
-        decoder = LlamaDecoder(spec)
+        decoder = TransformerDecoder(spec)
     state = {}
     with safe_open(resolve("model.safetensors"), framework="pt", device="cpu") as source:
         for key in source.keys():
@@ -48,3 +49,7 @@ def load_llama(name: str, *, local_files_only: bool = False, precision="fp32") -
     if dtype == torch.float16 and any(not p.isfinite().all() for p in decoder.parameters()):
         raise ValueError("checkpoint has non-finite weights after FP16 conversion")
     return decoder.eval()
+
+
+# Compatibility for the original Llama-only entry point.
+load_llama = load_decoder
