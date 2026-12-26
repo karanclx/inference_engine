@@ -86,7 +86,7 @@ def parse_completion(body, model, chat, tokenizer=None):
     if not isinstance(body, dict):
         raise APIError("Expected a JSON object.")
     allowed = {"model", "max_tokens", "stream", "stream_options", "temperature", "n", "user", "stop"}
-    allowed.update({"top_k", "top_p", "seed", "structured_outputs"})
+    allowed.update({"top_k", "top_p", "seed", "structured_outputs", "response_format"})
     allowed.update({"messages", "max_completion_tokens"} if chat else {"prompt"})
     for key, value in body.items():
         if key not in allowed and value is not None:
@@ -135,19 +135,7 @@ def parse_completion(body, model, chat, tokenizer=None):
         raise APIError("Expected up to four stop strings of 1 to 256 characters.", "stop")
     if stops and tokenizer is None:
         raise APIError("Stop strings require a local model.", "stop")
-    choices = None
-    structure = body.get("structured_outputs")
-    if structure is not None:
-        if tokenizer is None:
-            raise APIError("Choices require a local model.", "structured_outputs")
-        if not isinstance(structure, dict) or set(structure) != {"choice"}:
-            raise APIError("Expected a choice array only.", "structured_outputs")
-        if stops:
-            raise APIError("Stop strings could truncate a choice.", "stop")
-        try:
-            choices = validate_choices(structure["choice"])
-        except ValueError as exc:
-            raise APIError(str(exc), "structured_outputs") from None
+    choices, schema = output_constraints(body, stops, tokenizer)
     if chat:
         prompt, special = chat_prompt(body.get("messages"), tokenizer)
     else:
@@ -155,6 +143,43 @@ def parse_completion(body, model, chat, tokenizer=None):
     request = TextRequest(
         model.name, prompt, max_tokens=limit, temperature=temperature, stop=tuple(stops),
         add_special_tokens=special, top_k=top_k, top_p=top_p, seed=seed, choices=choices,
+        json_schema=schema,
         request_id=("chatcmpl-" if chat else "cmpl-") + uuid4().hex,
     )
     return Completion(request, chat, stream, bool(options and options.get("include_usage")))
+
+
+def output_constraints(body, stops, tokenizer):
+    fmt = body.get("response_format")
+    structure = body.get("structured_outputs")
+    if fmt is None and structure is None:
+        return None, None
+    param = "response_format" if fmt is not None else "structured_outputs"
+    if tokenizer is None:
+        raise APIError("Structured output requires a local model.", param)
+    if stops:
+        raise APIError("Stop strings could truncate structured output.", "stop")
+    if fmt is not None:
+        if structure is not None:
+            raise APIError("Specify only one output constraint.", param)
+        if (not isinstance(fmt, dict) or set(fmt) != {"type", "json_schema"}
+                or fmt["type"] != "json_schema"):
+            raise APIError("Expected a JSON Schema response format.", param)
+        spec = fmt["json_schema"]
+        if (not isinstance(spec, dict) or set(spec) - {"name", "description", "schema", "strict"}
+                or not isinstance(spec.get("name"), str) or not spec["name"].strip()
+                or type(spec.get("strict", True)) is not bool):
+            raise APIError("Expected a named JSON schema.", param)
+        schema = spec.get("schema")
+    elif isinstance(structure, dict) and set(structure) == {"choice"}:
+        try:
+            return validate_choices(structure["choice"]), None
+        except ValueError as exc:
+            raise APIError(str(exc), param) from None
+    elif isinstance(structure, dict) and set(structure) == {"json"}:
+        schema = structure["json"]
+    else:
+        raise APIError("Expected exactly one choice array or JSON schema.", param)
+    if not isinstance(schema, dict):
+        raise APIError("Expected a schema object.", param)
+    return None, schema
