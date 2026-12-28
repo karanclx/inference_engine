@@ -6,6 +6,7 @@ from torch.nn import functional as F
 
 from inference_engine import flash_prefill, metal_decoder
 from inference_engine.kv_cache import LayerBuffer
+from inference_engine.moe import SparseMoE
 from inference_engine.paged_attention import paged_attention
 from inference_engine.paged_cache import PagedLayer
 
@@ -153,12 +154,14 @@ class GroupedAttention(nn.Module):
 class SwiGLU(nn.Module):
     fused_ops = True
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, width=None):
         super().__init__()
+        width = cfg.intermediate_size if width is None else width
+        self.width = width
         self.gate_up_proj = None
-        self.gate_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
-        self.up_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
-        self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
+        self.gate_proj = nn.Linear(cfg.hidden_size, width, bias=False)
+        self.up_proj = nn.Linear(cfg.hidden_size, width, bias=False)
+        self.down_proj = nn.Linear(width, cfg.hidden_size, bias=False)
 
     def forward(self, x):
         if self.gate_up_proj is None:
@@ -178,7 +181,11 @@ class DecoderBlock(nn.Module):
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.self_attn = GroupedAttention(cfg, index)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.mlp = SwiGLU(cfg)
+        if cfg.uses_experts(index):
+            self.mlp = SparseMoE(cfg, (SwiGLU(cfg, cfg.moe_intermediate_size)
+                                       for _ in range(cfg.num_experts)))
+        else:
+            self.mlp = SwiGLU(cfg)
 
     def forward(self, x, tables, past, offset=0, padding_mask=None):
         update, kv = self.self_attn(
