@@ -48,7 +48,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         self.partial_prefills = 0
         self.pool = None if page_size is None else PagePool(
             runner.model, self.max_batch_tokens, page_size,
-            prefix_cache=prefix_cache, attention=attention,
+            prefix_cache=prefix_cache, attention=attention, kv_cache_dtype=runner.kv_cache_dtype,
         )
         self.repacked_tokens = 0
         self.refilled_rows = 0
