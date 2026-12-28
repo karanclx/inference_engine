@@ -66,6 +66,25 @@ class MetalTests(unittest.TestCase):
                     torch.testing.assert_close(result[i, j], expected, atol=2e-5, rtol=1e-4)
             self.assertEqual(result[1, :-1].count_nonzero().item(), 0)
 
+    @torch.inference_mode()
+    def test_wide_heads_with_partial_pages(self):
+        for dtype in (torch.float32, torch.float16):
+            model = decoder(128)
+            for child in model.children():
+                child.to(dtype=dtype)
+            model.to("mps")
+            ids = torch.arange(38, device="mps")[None, :]
+            reference = model(ids).logits
+            for mode in ("metal", "metal-decode"):
+                pool = PagePool(model, 48, 8, attention=mode)
+                cache = PagedKVCache(pool, [37])
+                for part in (ids[:, :-1], ids[:, -1:]):
+                    out = model(part, past_key_values=cache, use_cache=True)
+                    target = reference[:, :37] if part.size(1) > 1 else reference[:, -1:]
+                    tol = .08 if dtype == torch.float16 else .0003
+                    torch.testing.assert_close(out.logits, target, rtol=.001, atol=tol)
+                cache.close()
+
     def test_mixed_prefix_hits_and_decode(self):
         ids = torch.arange(38).remainder(41).tolist()
         rows = [ids, [3, 4, 5], ids[:24] + [8, 7]]
