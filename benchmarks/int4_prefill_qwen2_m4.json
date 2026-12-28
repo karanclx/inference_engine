@@ -1,0 +1,365 @@
+{
+  "config": {
+    "model": "build/int4-v1/qwen2",
+    "offline": true,
+    "lengths": [
+      32,
+      64,
+      128,
+      256,
+      512
+    ],
+    "steps": 8,
+    "repeats": 4
+  },
+  "torch": "2.16.0",
+  "projections": 168,
+  "batch_1_length_32": {
+    "tiled": 168,
+    "unpack": 0,
+    "quality": {
+      "positions": 32,
+      "top1_agreement": 1.0,
+      "mean_kl_nats": 2.223906631115824e-05
+    },
+    "speedup": 2.183858192919101,
+    "medians": {
+      "previous": {
+        "prefill_ms": 49.37093751505017,
+        "decode_tokens_per_second": 128.29293569327666
+      },
+      "optimized": {
+        "prefill_ms": 22.607208506087773,
+        "decode_tokens_per_second": 127.62868330364526
+      }
+    },
+    "samples": {
+      "previous": [
+        {
+          "prefill_ms": 49.339375022100285,
+          "decode_tokens_per_second": 128.67822069880347
+        },
+        {
+          "prefill_ms": 48.18945800070651,
+          "decode_tokens_per_second": 127.55601934714716
+        },
+        {
+          "prefill_ms": 50.319041998591274,
+          "decode_tokens_per_second": 127.90765068774982
+        },
+        {
+          "prefill_ms": 49.40250000800006,
+          "decode_tokens_per_second": 128.68813771560303
+        }
+      ],
+      "optimized": [
+        {
+          "prefill_ms": 21.19225001661107,
+          "decode_tokens_per_second": 126.09959638027637
+        },
+        {
+          "prefill_ms": 23.03300000494346,
+          "decode_tokens_per_second": 129.15777022701414
+        },
+        {
+          "prefill_ms": 22.181417007232085,
+          "decode_tokens_per_second": 125.79564172884602
+        },
+        {
+          "prefill_ms": 23.35224999114871,
+          "decode_tokens_per_second": 130.69341777168685
+        }
+      ]
+    }
+  },
+  "batch_1_length_64": {
+    "tiled": 168,
+    "unpack": 0,
+    "quality": {
+      "positions": 64,
+      "top1_agreement": 1.0,
+      "mean_kl_nats": 2.081597995129414e-05
+    },
+    "speedup": 2.7072286507330503,
+    "medians": {
+      "previous": {
+        "prefill_ms": 94.4297704991186,
+        "decode_tokens_per_second": 121.90521174856885
+      },
+      "optimized": {
+        "prefill_ms": 34.88060399831738,
+        "decode_tokens_per_second": 122.34439404239272
+      }
+    },
+    "samples": {
+      "previous": [
+        {
+          "prefill_ms": 93.19091698853299,
+          "decode_tokens_per_second": 119.54438642541898
+        },
+        {
+          "prefill_ms": 95.3109159891028,
+          "decode_tokens_per_second": 124.30008366710118
+        },
+        {
+          "prefill_ms": 94.67829100321978,
+          "decode_tokens_per_second": 121.15391411144194
+        },
+        {
+          "prefill_ms": 94.18124999501742,
+          "decode_tokens_per_second": 122.65650938569576
+        }
+      ],
+      "optimized": [
+        {
+          "prefill_ms": 36.249208002118394,
+          "decode_tokens_per_second": 125.56742351021889
+        },
+        {
+          "prefill_ms": 34.991374996025115,
+          "decode_tokens_per_second": 121.33138446196884
+        },
+        {
+          "prefill_ms": 34.10737501690164,
+          "decode_tokens_per_second": 119.43685526014129
+        },
+        {
+          "prefill_ms": 34.76983300060965,
+          "decode_tokens_per_second": 123.3574036228166
+        }
+      ]
+    }
+  },
+  "batch_1_length_128": {
+    "tiled": 0,
+    "unpack": 168,
+    "quality": {
+      "positions": 128,
+      "top1_agreement": 1.0,
+      "mean_kl_nats": 2.076719465549104e-05
+    },
+    "speedup": 3.369183337207505,
+    "medians": {
+      "previous": {
+        "prefill_ms": 180.93750000116415,
+        "decode_tokens_per_second": 123.71076686546186
+      },
+      "optimized": {
+        "prefill_ms": 53.70366699935403,
+        "decode_tokens_per_second": 123.15721941718715
+      }
+    },
+    "samples": {
+      "previous": [
+        {
+          "prefill_ms": 184.13387500913814,
+          "decode_tokens_per_second": 122.93011618333243
+        },
+        {
+          "prefill_ms": 177.45808299514465,
+          "decode_tokens_per_second": 126.20809742304955
+        },
+        {
+          "prefill_ms": 182.88925001979806,
+          "decode_tokens_per_second": 124.49141754759131
+        },
+        {
+          "prefill_ms": 178.98574998253025,
+          "decode_tokens_per_second": 122.12645046662844
+        }
+      ],
+      "optimized": [
+        {
+          "prefill_ms": 53.87720899307169,
+          "decode_tokens_per_second": 122.0440864975899
+        },
+        {
+          "prefill_ms": 53.530125005636364,
+          "decode_tokens_per_second": 129.2497603874671
+        },
+        {
+          "prefill_ms": 53.11300000175834,
+          "decode_tokens_per_second": 124.19917347233475
+        },
+        {
+          "prefill_ms": 54.71741600194946,
+          "decode_tokens_per_second": 122.11526536203955
+        }
+      ]
+    }
+  },
+  "batch_1_length_256": {
+    "tiled": 0,
+    "unpack": 168,
+    "quality": {
+      "positions": 256,
+      "top1_agreement": 1.0,
+      "mean_kl_nats": 1.2276507732167374e-05
+    },
+    "speedup": 3.9232957000039295,
+    "medians": {
+      "previous": {
+        "prefill_ms": 361.687812503078,
+        "decode_tokens_per_second": 120.2794591180181
+      },
+      "optimized": {
+        "prefill_ms": 92.18979148135986,
+        "decode_tokens_per_second": 120.33093221199331
+      }
+    },
+    "samples": {
+      "previous": [
+        {
+          "prefill_ms": 361.9349159998819,
+          "decode_tokens_per_second": 119.78169721599275
+        },
+        {
+          "prefill_ms": 365.1892499765381,
+          "decode_tokens_per_second": 120.59445648411521
+        },
+        {
+          "prefill_ms": 359.1987919935491,
+          "decode_tokens_per_second": 122.23242304383172
+        },
+        {
+          "prefill_ms": 361.4407090062741,
+          "decode_tokens_per_second": 119.96446175192098
+        }
+      ],
+      "optimized": [
+        {
+          "prefill_ms": 93.64399997866713,
+          "decode_tokens_per_second": 119.28177343322201
+        },
+        {
+          "prefill_ms": 90.35783397848718,
+          "decode_tokens_per_second": 123.19055970000367
+        },
+        {
+          "prefill_ms": 90.7355829840526,
+          "decode_tokens_per_second": 121.38009099076461
+        },
+        {
+          "prefill_ms": 93.827250006143,
+          "decode_tokens_per_second": 118.28042441974601
+        }
+      ]
+    }
+  },
+  "batch_1_length_512": {
+    "tiled": 0,
+    "unpack": 168,
+    "quality": {
+      "positions": 512,
+      "top1_agreement": 1.0,
+      "mean_kl_nats": 7.231061772472458e-06
+    },
+    "speedup": 4.253599158344636,
+    "medians": {
+      "previous": {
+        "prefill_ms": 727.8462914982811,
+        "decode_tokens_per_second": 114.43591060042282
+      },
+      "optimized": {
+        "prefill_ms": 171.1130420153495,
+        "decode_tokens_per_second": 118.29173631841404
+      }
+    },
+    "samples": {
+      "previous": [
+        {
+          "prefill_ms": 737.2909169935156,
+          "decode_tokens_per_second": 113.78074394705996
+        },
+        {
+          "prefill_ms": 726.4527500083204,
+          "decode_tokens_per_second": 119.39377751978193
+        },
+        {
+          "prefill_ms": 729.2398329882417,
+          "decode_tokens_per_second": 110.51224676007541
+        },
+        {
+          "prefill_ms": 725.2670419984497,
+          "decode_tokens_per_second": 115.09107725378567
+        }
+      ],
+      "optimized": [
+        {
+          "prefill_ms": 170.8888340217527,
+          "decode_tokens_per_second": 119.78954593849585
+        },
+        {
+          "prefill_ms": 169.7147499944549,
+          "decode_tokens_per_second": 117.00952896796505
+        },
+        {
+          "prefill_ms": 171.33725000894628,
+          "decode_tokens_per_second": 119.57394366886302
+        },
+        {
+          "prefill_ms": 173.80591700202785,
+          "decode_tokens_per_second": 114.64630476845528
+        }
+      ]
+    }
+  },
+  "batch_4_length_64": {
+    "tiled": 0,
+    "unpack": 168,
+    "quality": {
+      "positions": 256,
+      "top1_agreement": 0.99609375,
+      "mean_kl_nats": 2.2594093024963513e-05
+    },
+    "speedup": 4.030121922312915,
+    "medians": {
+      "previous": {
+        "prefill_ms": 360.8555209939368,
+        "decode_tokens_per_second": 337.1434913774093
+      },
+      "optimized": {
+        "prefill_ms": 89.53960399958305,
+        "decode_tokens_per_second": 338.8057843491256
+      }
+    },
+    "samples": {
+      "previous": [
+        {
+          "prefill_ms": 358.98454100242816,
+          "decode_tokens_per_second": 346.1990455982996
+        },
+        {
+          "prefill_ms": 362.31054199743085,
+          "decode_tokens_per_second": 332.97449090081085
+        },
+        {
+          "prefill_ms": 363.8042910024524,
+          "decode_tokens_per_second": 338.764892014869
+        },
+        {
+          "prefill_ms": 359.40049999044277,
+          "decode_tokens_per_second": 335.52209073994953
+        }
+      ],
+      "optimized": [
+        {
+          "prefill_ms": 88.55116702034138,
+          "decode_tokens_per_second": 343.9339324911257
+        },
+        {
+          "prefill_ms": 89.04099999926984,
+          "decode_tokens_per_second": 334.0399810172509
+        },
+        {
+          "prefill_ms": 90.09091701591387,
+          "decode_tokens_per_second": 331.8720316995355
+        },
+        {
+          "prefill_ms": 90.03820799989626,
+          "decode_tokens_per_second": 343.5715876810002
+        }
+      ]
+    }
+  }
+}
