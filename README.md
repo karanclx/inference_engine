@@ -89,8 +89,9 @@ at `http://127.0.0.1:8000/metrics`. [Prometheus queries and overhead](NOTES.md#2
 The scratch decoder defaults to FP32. Try `--precision fp16` on Apple
 Silicon to halve KV storage. [INT8](NOTES.md#18-fp16-execution-and-int8-weights)
 and [INT4](NOTES.md#29-groupwise-int4-weights) also compress projection
-weights at load time. INT4 uses the least model memory, with slower prompt
-processing and lower prediction agreement in our M4 tests.
+weights at load time. INT4 uses the least model memory and can change
+predictions. On Apple Silicon, [optimized INT4 prefill](NOTES.md#36-int4-prefill-on-apple-silicon)
+runs automatically for eligible prompts. No checkpoint conversion is needed.
 
 ```sh
 python examples/pytorch.py --scratch --preallocate --offline --device mps --precision int4 "The planets are"
