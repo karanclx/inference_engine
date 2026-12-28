@@ -11,6 +11,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import nn
 
+from inference_engine.checkpoint_files import Shards
 from inference_engine.int4 import GROUP_SIZE, Int4Linear
 from inference_engine.llama import TransformerDecoder
 
@@ -44,8 +45,10 @@ def _validate(state, template):
         expected = template[key]
         if tensor.dtype != expected.dtype or tensor.shape != expected.shape:
             raise ValueError(f"invalid native INT4 dtype or shape for {key}")
-        if tensor.is_floating_point() and not tensor.isfinite().all():
-            raise ValueError(f"non-finite native INT4 tensor: {key}")
+        if tensor.is_floating_point():
+            for chunk in tensor.flatten().split(1024 * 1024):
+                if not chunk.isfinite().all():
+                    raise ValueError(f"non-finite native INT4 tensor: {key}")
         if key.endswith(".metadata") and (tensor[..., 0] <= 0).any():
             raise ValueError(f"non-positive INT4 scale: {key}")
 
@@ -80,6 +83,12 @@ def load_int4(spec, config, weights):
     if config["native_int4"] != FORMAT:
         raise ValueError("unsupported native INT4 format or group size")
     model = _shell(spec)
+    if isinstance(weights, Shards):
+        from inference_engine.stream_weights import stream_weights
+
+        if any(meta != _metadata(config) for meta in weights.metadata.values()):
+            raise ValueError("native INT4 config does not match shard metadata")
+        return stream_weights(model, weights, "int4", packed=True)
     with safe_open(weights, framework="pt", device="cpu") as source:
         if source.metadata() != _metadata(config):
             raise ValueError("native INT4 config does not match weight metadata")
