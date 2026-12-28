@@ -57,7 +57,9 @@ class BatchDecoder:
         if self.pool is not None:
             return
         capacity = width + max(row.limit for row in self.rows) - 1
-        self.cache = StaticKVCache(self.runner.model, capacity, len(self.rows))
+        self.cache = StaticKVCache(
+            self.runner.model, capacity, len(self.rows), kv_cache_dtype=self.runner.kv_cache_dtype
+        )
 
     def restore(self, checkpoint):
         """Resume the text decoder and feed the last prediction exactly once."""
