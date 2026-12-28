@@ -1,4 +1,4 @@
-"""Mixed-precision Llama and Qwen2 operations for unpadded or left-padded sequences, expressed in PyTorch."""
+"""Mixed-precision Llama and Qwen operations for unpadded or left-padded sequences, expressed in PyTorch."""
 
 import torch
 from torch import nn
@@ -46,6 +46,8 @@ class GroupedAttention(nn.Module):
         self.k_proj = nn.Linear(cfg.hidden_size, kv_width, bias=cfg.qkv_bias)
         self.v_proj = nn.Linear(cfg.hidden_size, kv_width, bias=cfg.qkv_bias)
         self.o_proj = nn.Linear(q_width, cfg.hidden_size, bias=False)
+        self.q_norm = RMSNorm(self.dim, cfg.rms_norm_eps) if cfg.qk_norm else None
+        self.k_norm = RMSNorm(self.dim, cfg.rms_norm_eps) if cfg.qk_norm else None
 
     def forward(self, x, tables, past, offset=0, padding_mask=None):
         batch, length, _ = x.shape
@@ -53,8 +55,11 @@ class GroupedAttention(nn.Module):
         def heads(projection):
             return projection(x).view(batch, length, -1, self.dim).transpose(1, 2)
 
-        q = rotate(heads(self.q_proj), tables)
-        k = rotate(heads(self.k_proj), tables)
+        q, k = heads(self.q_proj), heads(self.k_proj)
+        if self.q_norm is not None:
+            # One learned gain vector per projection, shared across heads.
+            q, k = self.q_norm(q), self.k_norm(k)
+        q, k = rotate(q, tables), rotate(k, tables)
         v = heads(self.v_proj)
         if isinstance(past, PagedLayer):
             past.write(k, v)
