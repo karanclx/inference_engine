@@ -52,6 +52,8 @@ class GroupedAttention(nn.Module):
         self.groups = cfg.num_attention_heads // cfg.num_key_value_heads
         q_width = cfg.num_attention_heads * self.dim
         kv_width = cfg.num_key_value_heads * self.dim
+        self.qkv_sizes = (q_width, kv_width, kv_width)
+        self.qkv_proj = None
         self.q_proj = nn.Linear(cfg.hidden_size, q_width, bias=cfg.qkv_bias)
         self.k_proj = nn.Linear(cfg.hidden_size, kv_width, bias=cfg.qkv_bias)
         self.v_proj = nn.Linear(cfg.hidden_size, kv_width, bias=cfg.qkv_bias)
@@ -62,20 +64,26 @@ class GroupedAttention(nn.Module):
     def forward(self, x, tables, past, offset=0, padding_mask=None):
         batch, length, _ = x.shape
 
-        def heads(projection):
-            return projection(x).view(batch, length, -1, self.dim).transpose(1, 2)
+        def heads(values):
+            return values.view(batch, length, -1, self.dim).transpose(1, 2)
 
-        q, k = heads(self.q_proj), heads(self.k_proj)
+        packed = None
+        if self.qkv_proj is None:
+            q, k = heads(self.q_proj(x)), heads(self.k_proj(x))
+        else:
+            packed = self.qkv_proj(x)
+            q, k, v = map(heads, packed.split(self.qkv_sizes, dim=-1))
         rotated = None
         if self.fused_ops and q.is_mps:
-            rotated = metal_decoder.qk_rope(q, k, tables, self.q_norm, self.k_norm)
+            rotated = metal_decoder.qk_rope(q, k, tables, self.q_norm, self.k_norm, packed=packed)
         if rotated is None:
             if self.q_norm is not None:
                 q, k = self.q_norm(q), self.k_norm(k)
             q, k = rotate(q, tables), rotate(k, tables)
         else:
             q, k = rotated
-        v = heads(self.v_proj)
+        if packed is None:
+            v = heads(self.v_proj(x))
         if isinstance(past, PagedLayer):
             past.write(k, v)
             if past.metal is not None:
@@ -132,13 +140,20 @@ class SwiGLU(nn.Module):
 
     def __init__(self, cfg):
         super().__init__()
+        self.gate_up_proj = None
         self.gate_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
         self.up_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
         self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
 
     def forward(self, x):
-        gate, up = self.gate_proj(x), self.up_proj(x)
-        fused = metal_decoder.swiglu(gate, up) if self.fused_ops and gate.is_mps else None
+        if self.gate_up_proj is None:
+            gate, up = self.gate_proj(x), self.up_proj(x)
+            fused = metal_decoder.swiglu(gate, up) if self.fused_ops and gate.is_mps else None
+        else:
+            pair = self.gate_up_proj(x)
+            fused = metal_decoder.packed_swiglu(pair) if self.fused_ops and pair.is_mps else None
+            if fused is None:
+                gate, up = pair.chunk(2, dim=-1)
         return self.down_proj(F.silu(gate) * up if fused is None else fused)
 
 
