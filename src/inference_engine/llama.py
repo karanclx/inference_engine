@@ -1,6 +1,6 @@
 """Shared Llama and Qwen decoder. No Transformers model or cache classes."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch import nn
@@ -25,7 +25,7 @@ class TransformerDecoder(nn.Module):
         super().__init__()
         self.config = cfg
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
-        self.layers = nn.ModuleList(DecoderBlock(cfg) for _ in range(cfg.num_hidden_layers))
+        self.layers = nn.ModuleList(DecoderBlock(cfg, i) for i in range(cfg.num_hidden_layers))
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.lm_head = None if cfg.tie_word_embeddings else nn.Linear(
             cfg.hidden_size, cfg.vocab_size, bias=False
@@ -33,6 +33,12 @@ class TransformerDecoder(nn.Module):
         # This derived buffer must be real even when loading parameters on meta.
         powers = torch.arange(0, cfg.head_dim, 2, dtype=torch.float32, device="cpu") / cfg.head_dim
         self.register_buffer("inv_freq", 1 / (cfg.rope_theta ** powers), persistent=False)
+
+    def set_sliding_window(self, size):
+        """Override every layer before creating any caches, for controlled experiments."""
+        self.config = replace(self.config, sliding_window=size, layer_types=None)
+        for layer in self.layers:
+            layer.self_attn.window = size
 
     def forward(
         self, input_ids, *, past_key_values=None, use_cache=False, logits_to_keep=0,
