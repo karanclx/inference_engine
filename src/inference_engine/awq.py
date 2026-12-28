@@ -91,8 +91,8 @@ def calibrate(model, ids, *, clip=False):
 
 
 @torch.no_grad()
-def fold_scales(model, scales, *, pack=False):
-    """Cancel each column multiplier in its producer before INT4 packing."""
+def validate_scales(model, scales):
+    """Check calibration against shapes before changing any layer."""
     expected = {f"{i}.{name}": consumers[0].in_features
                 for i, layer in enumerate(model.layers)
                 for name, (_, consumers) in _groups(layer).items()}
@@ -110,17 +110,29 @@ def fold_scales(model, scales, *, pack=False):
         if (s.shape != (width,) or s.dtype != torch.float32
                 or not torch.isfinite(s).all() or (s <= 0).any()):
             raise ValueError(f"invalid AWQ scale for {key}")
+    return clip
+
+
+@torch.no_grad()
+def fold_layer(layer, index, scales, *, clip):
+    """Cancel each column multiplier in its producer before INT4 packing."""
+    # Only widen one block at a time when loading a BF16 checkpoint.
+    for name, (producer, consumers) in _groups(layer.float()).items():
+        scale = scales[f"{index}.{name}"]
+        # In SwiGLU only the linear up branch can absorb the inverse.
+        divisor = scale if producer.weight.ndim == 1 else scale[:, None]
+        producer.weight.div_(divisor)
+        for projection in consumers:
+            projection.weight.mul_(scale)
+    if clip:
+        for name, projection in targets(layer).items():
+            apply_clip(projection.weight, scales[f"{index}.clip.{name}"])
+
+
+@torch.no_grad()
+def fold_scales(model, scales, *, pack=False):
+    clip = validate_scales(model, scales)
     for index, layer in enumerate(model.layers):
-        # Only widen one block at a time when loading a BF16 checkpoint.
-        for name, (producer, consumers) in _groups(layer.float()).items():
-            scale = scales[f"{index}.{name}"]
-            # In SwiGLU only the linear up branch can absorb the inverse.
-            divisor = scale if producer.weight.ndim == 1 else scale[:, None]
-            producer.weight.div_(divisor)
-            for projection in consumers:
-                projection.weight.mul_(scale)
-        if clip:
-            for name, projection in targets(layer).items():
-                apply_clip(projection.weight, scales[f"{index}.clip.{name}"])
+        fold_layer(layer, index, scales, clip=clip)
         if pack:
             quantize_projections([layer], "int4")
