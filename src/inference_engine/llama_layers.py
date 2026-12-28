@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from inference_engine import metal_decoder
+from inference_engine import flash_prefill, metal_decoder
 from inference_engine.kv_cache import LayerBuffer
 from inference_engine.paged_attention import paged_attention
 from inference_engine.paged_cache import PagedLayer
@@ -44,6 +44,7 @@ def rotate(x, tables):
 
 class GroupedAttention(nn.Module):
     fused_ops = True
+    use_flash_prefill = True
 
     def __init__(self, cfg):
         super().__init__()
@@ -90,10 +91,16 @@ class GroupedAttention(nn.Module):
             k = torch.cat((past[0], k), dim=2)
             v = torch.cat((past[1], v), dim=2)
 
+        present = (k, v)
+        if (self.use_flash_prefill and length >= 16 and q.is_mps
+                and (not isinstance(past, PagedLayer) or past.allow_flash_prefill)):
+            merged = flash_prefill.prefill(q, k, v, padding_mask)
+            if merged is not None:
+                return self.o_proj(merged), present
+
         # Fold each group of Q heads into rows so no KV heads are duplicated.
         # Only materialize scores for a bounded number of query positions.
         # Preserve FP32 dot products and softmax without widening stored KV.
-        present = (k, v)
         q, k, v = q.float(), k.float(), v.float()
         offset = k.size(2) - length
         chunks = []
