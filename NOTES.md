@@ -3320,3 +3320,92 @@ python examples/benchmark_projections.py --offline --model Qwen/Qwen3-0.6B
 python examples/benchmark_projections.py --offline --model Qwen/Qwen2.5-0.5B-Instruct
 python examples/benchmark_projections.py --offline --model build/int4-v1/qwen2 --precision int4
 ```
+
+## 41. Sliding-window attention
+
+For a window W, query i attends to positions max(0, i − W + 1) through i.
+A window of five at position 12 therefore admits keys 8 through 12.
+Each local layer can extend the effective receptive field by another
+W − 1 positions through the previous layer's hidden states. This differs
+from deleting the prompt prefix and restarting the model on the suffix.
+
+[Checkpoint parsing](src/inference_engine/architectures.py) reads the window
+and explicit layer types. For Qwen configs with no layer list, the first
+max_window_layers blocks are full when that field is present, following
+the installed Transformers 4.57 implementation. A disabled window stays
+disabled even if a size is serialized. Dense Mistral uses the same projection
+layout with a nullable window. The native loader supports standard split-half
+RoPE and dense SiLU blocks. Position limits still apply.
+
+### What changes inside the decoder
+
+- [PyTorch attention](src/inference_engine/llama_layers.py) slices the key
+  range for each query chunk, then masks both edges of the causal band.
+  [Tiled Metal prefill](src/inference_engine/flash_prefill.metal) skips
+  expired key tiles and checks the lower bound separately for each query.
+  The dominant attention work for long prompts scales as O(TW) per head
+  at fixed head width, with additional work at tile boundaries.
+- [Paged KV](src/inference_engine/paged_cache.py) keeps logical lengths
+  absolute for RoPE, scheduling and position limits. With uniform local
+  layers and private pages, logical token i maps to physical slot i mod W.
+  Only the last W real tokens from a long prompt are stored. Chunked
+  prefill reads up to W − 1 earlier pairs before overwriting those slots.
+  The current chunk remains available to compute every query in it.
+- One-token decode can read the ring in physical order. Its K and V rows
+  are permuted together, keys are already rotated, and all live slots
+  are visible. A partial final page is masked. At most ceil(W / page_size)
+  pages are charged per stream. Admission and preemption use this bound.
+  For a fixed server pool, unused pages become available to other requests.
+  To reduce reserved memory, lower the pool's `--batch-tokens` setting.
+  Use `--step-tokens` to bound prompt work separately.
+- Mixed layers and prefix sharing retain full tables. Global layers and
+  other requests can still reference older pages. [PyTorch page reads](src/inference_engine/paged_attention.py)
+  skip expired pages and mask the first partial page. [Direct Metal attention](src/inference_engine/attention.metal)
+  starts at the first visible key. For private ring prefill, both Metal
+  modes use the current chunk and saved history, with tiled FP16 attention
+  when eligible. Tuple and static caches keep full history for position
+  tracking, repacking and speculative rollback. Their attention is local.
+
+[vLLM's KV manager](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/single_type_kv_cache_manager.py)
+informed the distinction between live history and new query positions.
+[SGLang's SWA pool](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/swa_memory_pool.py)
+separates local and global pools. Our shared page IDs require the more
+conservative retention policy for hybrid models.
+
+### Verification and performance
+
+The [CPU tests](tests/test_sliding_window.py) compare small random Qwen2,
+Qwen3 and Mistral checkpoints with Hugging Face, including mixed Qwen layers.
+They cover W=1, non-aligned windows, multiple wraps in one chunk, prefix
+reuse, row moves and INT8 KV. [Metal tests](tests/test_sliding_window_metal.py)
+compare against an explicit band mask, including padding and cached offsets.
+
+The [benchmark](examples/benchmark_sliding_window.py) intentionally overrides
+two full-attention checkpoints with W=256 to isolate the effect of limiting
+history. Apple M4 MacBook Air, FP16, Metal decode, 16-token pages, one row,
+16 fixed decode steps. Each mode runs one warmup and four alternating
+synchronized trials. Median timings exclude model loading. KV sizes are
+right-sized pool allocations for prompt plus decode, excluding weights,
+activations and allocator overhead.
+
+| Model | Prompt | Prefill ms, full → local | Decode tokens/s, full → local | KV MiB, full → local | Top-1 matches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B | 512 | 175.6 → 173.5 | 69.4 → 71.5 | 57.75 → 28 | 14/16 |
+| | 2,048 | 868.3 → 705.6 | 56.8 → 66.6 | 225.75 → 28 | 16/16 |
+| Qwen2.5-0.5B-Instruct | 512 | 135.2 → 136.1 | 80.0 → 80.4 | 6.19 → 3 | 9/16 |
+| | 2,048 | 567.1 → 514.0 | 68.2 → 80.7 | 24.19 → 3 | 16/16 |
+
+At 2,048 prompt tokens, peak page use fell from 129 to 16. The gains were
+smaller at 512 and Qwen2.5 prefill took 0.7% longer. Repeated snippets and
+short teacher-forced comparisons do not measure long-range recall. Overriding
+a full-attention model can remove information it needs. Prefer checkpoint
+defaults for normal serving. The optional `--sliding-window` argument on the
+native CLI and server replaces the policy in **every** layer.
+
+Raw results for [Qwen3](benchmarks/sliding_window_qwen3_m4.json) and
+[Qwen2.5](benchmarks/sliding_window_qwen2_m4.json).
+
+```sh
+python examples/benchmark_sliding_window.py --offline --model Qwen/Qwen3-0.6B
+python examples/benchmark_sliding_window.py --offline --model Qwen/Qwen2.5-0.5B-Instruct
+```
