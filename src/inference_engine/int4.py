@@ -38,6 +38,7 @@ class Int4Linear(nn.Module):
 
     use_metal_prefill = True
     use_metal_decode = True
+    fused_projection = False
 
     @classmethod
     def checkpoint_shell(cls, linear):
@@ -105,7 +106,7 @@ class Int4Linear(nn.Module):
                 return y if self.bias is None else y + self.bias
         if x.numel() and self.uses_metal():
             if self.use_metal_prefill and x.numel() >= 16 * self.in_features:
-                y = prefill(x, self.packed, self.metadata)
+                y = prefill(x, self.packed, self.metadata, fused=self.fused_projection)
                 if y is not None:
                     return y if self.bias is None else y + self.bias
             packed = self.packed.view(torch.int32).view(
