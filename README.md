@@ -97,6 +97,10 @@ active requests. The decoder also [fuses RMSNorm,
 RoPE and SwiGLU](NOTES.md#37-fused-metal-decoder-operations) on supported
 FP16 inputs. No checkpoint conversion is needed.
 
+Add `--fuse-projections` to the server or scratch CLI to combine
+[QKV and gate/up projections](NOTES.md#40-fused-qkv-and-gateup-projections)
+at load time. This is optional for all four weight precisions.
+
 ```sh
 python examples/pytorch.py --scratch --preallocate --offline --device mps --precision int4 "The planets are"
 python examples/benchmark_precision.py --offline --device mps --attention metal-decode
