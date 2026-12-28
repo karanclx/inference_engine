@@ -70,10 +70,13 @@ class TorchRunner:
     def load(
         cls, name: str, *, device="cpu", use_cache=True, local_files_only=False, scratch=False,
         preallocate=False, precision="fp32", awq_scales=None, kv_cache_dtype="auto",
-        fuse_projections=False,
+        fuse_projections=False, sliding_window=None,
     ):
         """Load once at startup. Never execute custom repository code."""
         _check_kv(kv_cache_dtype, preallocate)
+        if sliding_window is not None and (
+                not scratch or type(sliding_window) is not int or not 1 <= sliding_window <= 2**31 - 1):
+            raise ValueError("sliding_window requires a positive size and the scratch decoder")
         if fuse_projections and not scratch:
             raise ValueError("projection fusion requires the scratch decoder")
         if preallocate and (not scratch or not use_cache):
@@ -89,11 +92,13 @@ class TorchRunner:
 
             model = load_decoder(name, local_files_only=local_files_only, precision=precision,
                                  awq_scales=awq_scales)
+            if sliding_window is not None:
+                model.set_sliding_window(sliding_window)
             if fuse_projections:
                 from inference_engine.projections import fuse_projections as pack
 
                 pack(model)
-            if model.config.model_type in ("qwen2", "qwen3"):
+            if model.config.model_type in ("qwen2", "qwen3", "mistral"):
                 # Instruct checkpoints may stop on both end-of-turn and end-of-text.
                 from transformers import GenerationConfig
 
