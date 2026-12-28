@@ -124,7 +124,7 @@ class SpeculativeRunner:
         if draft_model:
             draft = TorchRunner.load(
                 draft_model, device=target.device, scratch=True, preallocate=True,
-                precision=precision, local_files_only=local_files_only,
+                precision=precision, local_files_only=local_files_only, kv_cache_dtype=target.kv_cache_dtype,
             )
         return cls(target, lookahead, draft)
 
@@ -160,7 +160,7 @@ class SpeculativeRunner:
         lookup = NGramDraft()
         decoder = DecodeStream(skip_special_tokens=True)
         capacity = length + max_tokens - 1
-        cache = StaticKVCache(target.model, capacity)
+        cache = StaticKVCache(target.model, capacity, kv_cache_dtype=target.kv_cache_dtype)
         draft_cache = None
         try:
             # Emit the first token immediately, before any draft work.
@@ -182,7 +182,9 @@ class SpeculativeRunner:
                         return
                 limit = min(self.lookahead, max_tokens - count - 1)
                 if limit and self.draft and draft_cache is None:
-                    draft_cache = StaticKVCache(self.draft.model, capacity)
+                    draft_cache = StaticKVCache(
+                        self.draft.model, capacity, kv_cache_dtype=self.draft.kv_cache_dtype
+                    )
                 confirmed = self._round(ids, limit, temperature, cache, draft_cache, lookup, stats)
         finally:
             cache.close()
