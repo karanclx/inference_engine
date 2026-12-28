@@ -39,6 +39,8 @@ def _search(inputs, projections):
 
 
 def _groups(layer):
+    if hasattr(layer.mlp, "experts"):
+        raise ValueError("AWQ calibration requires dense MLPs")
     attn, mlp = layer.self_attn, layer.mlp
     return {
         "qkv": (layer.input_layernorm, (attn.q_proj, attn.k_proj, attn.v_proj)),
