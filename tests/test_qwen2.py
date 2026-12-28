@@ -99,7 +99,7 @@ class Qwen2Tests(unittest.TestCase):
 
     def test_unsupported_families_and_windowing(self):
         cfg = Qwen2Config().to_dict()
-        for override in (dict(model_type="qwen3"), dict(model_type="qwen2_moe"),
+        for override in (dict(model_type="qwen3_moe"), dict(model_type="qwen2_moe"),
                          dict(architectures=["Qwen2ForSequenceClassification"]),
                          dict(use_sliding_window=True), dict(layer_types=["sliding_attention"]),
                          dict(rope_scaling={"rope_type": "yarn"}), dict(qkv_bias=False)):
