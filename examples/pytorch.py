@@ -15,7 +15,8 @@ async def main(args):
         TorchRunner.load, args.model, device=args.device,
         use_cache=not args.no_cache, preallocate=args.preallocate,
         awq_scales=args.awq_scales, kv_cache_dtype=args.kv_cache_dtype,
-        precision=args.precision, local_files_only=args.offline, scratch=args.scratch,
+        precision=args.precision, fuse_projections=args.fuse_projections,
+        local_files_only=args.offline, scratch=args.scratch,
     )
     if args.speculative_tokens:
         from inference_engine.speculative import SpeculativeRunner
@@ -50,6 +51,8 @@ if __name__ == "__main__":
     parser.add_argument("--draft-model", help="optional compatible scratch model instead of n-grams")
     parser.add_argument("--awq-scales", help="calibrated scale file for the INT4 target")
     parser.add_argument("--kv-cache-dtype", choices=("auto", "int8"), default="auto")
+    parser.add_argument("--fuse-projections", action="store_true",
+                        help="pack QKV and gate/up once in the native decoder")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--max-tokens", type=int, default=32)
@@ -59,6 +62,8 @@ if __name__ == "__main__":
     parser.add_argument("--preallocate", action="store_true", help="reserve scratch KV storage once")
     parser.add_argument("--no-cache", action="store_true", help="recompute each prefix")
     args = parser.parse_args()
+    if args.fuse_projections and not args.scratch:
+        parser.error("--fuse-projections requires a native decoder model")
     if args.draft_model and not args.speculative_tokens:
         parser.error("--draft-model requires --speculative-tokens")
     if args.speculative_tokens is not None and (
