@@ -75,6 +75,7 @@ class PagedLayer:
     context_slots: torch.Tensor | None
     metal: Callable | None = None
     scales: torch.Tensor | None = None
+    allow_flash_prefill: bool = False
 
     def context(self):
         # Right-align real KV histories. Masked placeholders repeat a valid
@@ -178,7 +179,8 @@ class PagedKVCache:
                 indices.append([row[0]] * (max(ends) - end) + row)
             context = torch.tensor(indices, device=device)
         self._pending = ends
-        return [PagedLayer(x, slots, gather, tiles, context, scales=scale)
+        return [PagedLayer(x, slots, gather, tiles, context, scales=scale,
+                           allow_flash_prefill=self.pool.attention == "metal-decode")
                 for x, scale in zip(self.pool.layers, self.pool.scales, strict=True)]
 
     def commit(self, end):
