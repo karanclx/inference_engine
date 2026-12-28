@@ -75,7 +75,7 @@ class TorchRunner:
 
             model = load_decoder(name, local_files_only=local_files_only, precision=precision,
                                  awq_scales=awq_scales)
-            if model.config.model_type == "qwen2":
+            if model.config.model_type in ("qwen2", "qwen3"):
                 # Instruct checkpoints may stop on both end-of-turn and end-of-text.
                 from transformers import GenerationConfig
 
