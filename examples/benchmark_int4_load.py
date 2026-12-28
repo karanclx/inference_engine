@@ -8,8 +8,8 @@ from statistics import median
 from time import perf_counter
 
 import torch
-from huggingface_hub import hf_hub_download
 
+from inference_engine.checkpoint_files import Checkpoint, Shards
 from inference_engine.torch_runner import TorchRunner
 
 
@@ -73,12 +73,15 @@ def benchmark(args):
             expected = token
             if i:
                 samples[mode].append(metrics)
-    weights = Path(args.model) / "model.safetensors"
-    if not weights.is_file():
-        weights = Path(hf_hub_download(args.model, weights.name, local_files_only=args.offline))
-    sizes = dict(source=weights.stat().st_size,
+
+    def weight_bytes(name):
+        weights = Checkpoint(name, local_files_only=True).weights
+        paths = weights.files.values() if isinstance(weights, Shards) else [weights]
+        return sum(path.stat().st_size for path in paths)
+
+    sizes = dict(source=weight_bytes(args.model),
                  awq=Path(args.awq_scales).stat().st_size if args.awq_scales else 0,
-                 packed=(Path(args.packed) / "model.safetensors").stat().st_size)
+                 packed=weight_bytes(args.packed))
     medians = {mode: {key: median(row[key] for row in rows) for key in rows[0]}
                for mode, rows in samples.items()}
     return dict(config=vars(args), torch=torch.__version__, parity=parity, file_bytes=sizes,
