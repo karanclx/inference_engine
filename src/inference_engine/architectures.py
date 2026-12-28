@@ -1,4 +1,4 @@
-"""Checkpoint contracts for dense decoders sharing the same transformer stack."""
+"""Checkpoint contracts for dense and sparse decoders sharing the same transformer stack."""
 
 from dataclasses import dataclass
 
@@ -23,6 +23,7 @@ class DecoderSpec:
     qkv_bias = False
     qk_norm = False
     default_head_dim = None
+    independent_head_dim = False
     model_type = ""
     causal_lm = ""
 
@@ -35,6 +36,18 @@ class DecoderSpec:
                     or any(t not in ("full_attention", "sliding_attention") for t in self.layer_types)
                     or ("sliding_attention" in self.layer_types and w is None)):
                 raise ValueError("expected one valid attention type per layer and a window for SWA")
+
+    def uses_experts(self, index):
+        return False
+
+    def tensor_name(self, key):
+        return key.removeprefix("model.")
+
+    @classmethod
+    def expert_fields(cls, raw):
+        if raw.get("num_experts") or raw.get("num_local_experts"):
+            raise ValueError("unexpected experts for a dense decoder")
+        return {}
 
     def window_for(self, index):
         if self.layer_types is not None and self.layer_types[index] == "full_attention":
@@ -51,7 +64,7 @@ class DecoderSpec:
                 or raw.get("partial_rotary_factor", 1) != 1
                 or any(raw.get(k) for k in (
                     "rope_scaling", "rope_interleaved", "mlp_bias", "quantization_config",
-                    "is_encoder_decoder", "num_experts", "rope_parameters",
+                    "is_encoder_decoder", "rope_parameters",
                 ))):
             raise ValueError("expected dense attention, SiLU and standard split-half RoPE")
         enabled = raw.get("use_sliding_window")
@@ -79,7 +92,7 @@ class DecoderSpec:
         width = raw["hidden_size"]
         dim = raw.get("head_dim", cls.default_head_dim or width // heads)
         if (type(dim) is not int or dim < 2 or dim % 2
-                or (cls.default_head_dim is None and dim * heads != width)):
+                or (not cls.independent_head_dim and dim * heads != width)):
             raise ValueError("invalid attention head dimensions")
         return cls(
             vocab_size=raw["vocab_size"], hidden_size=width,
@@ -90,6 +103,7 @@ class DecoderSpec:
             rope_theta=raw.get("rope_theta", 10000.0),
             tie_word_embeddings=raw.get("tie_word_embeddings", False),
             eos_token_id=raw.get("eos_token_id"), sliding_window=window, layer_types=types,
+            **cls.expert_fields(raw),
         )
 
 
@@ -140,6 +154,7 @@ class Qwen3Spec(DecoderSpec):
     causal_lm = "Qwen3ForCausalLM"
     qk_norm = True
     default_head_dim = 128
+    independent_head_dim = True
 
     @classmethod
     def parse(cls, raw):
@@ -148,11 +163,84 @@ class Qwen3Spec(DecoderSpec):
         return super().parse(raw)
 
 
-ARCHITECTURES = {spec.model_type: spec for spec in (LlamaSpec, MistralSpec, Qwen2Spec, Qwen3Spec)}
+@dataclass(frozen=True, kw_only=True)
+class MoESpec(DecoderSpec):
+    independent_head_dim = True
+    num_experts: int
+    num_experts_per_tok: int
+    moe_intermediate_size: int
+    norm_topk_prob: bool
+    decoder_sparse_step: int = 1
+    mlp_only_layers: tuple[int, ...] = ()
+
+    def __post_init__(self):
+        super().__post_init__()
+        if (any(type(n) is not int or n < 1 for n in (
+                self.num_experts, self.num_experts_per_tok, self.moe_intermediate_size,
+                self.decoder_sparse_step))
+                or self.num_experts_per_tok > self.num_experts
+                or type(self.norm_topk_prob) is not bool
+                or any(type(i) is not int or not 0 <= i < self.num_hidden_layers
+                       for i in self.mlp_only_layers)):
+            raise ValueError("invalid expert count, top-k, width or sparse layer schedule")
+
+    def uses_experts(self, index):
+        return index not in self.mlp_only_layers and (index + 1) % self.decoder_sparse_step == 0
+
+    @classmethod
+    def parse(cls, raw):
+        if any(raw.get(k) for k in ("attention_bias", "qkv_bias", "shared_expert_intermediate_size",
+                                     "num_shared_experts", "n_shared_experts")):
+            raise ValueError("expected bias-free attention and independent experts")
+        if raw.get("head_dim") is None:
+            raw = dict(raw)
+            raw.pop("head_dim", None)
+        return super().parse(raw)
+
+
+class Qwen3MoESpec(MoESpec):
+    model_type = "qwen3_moe"
+    causal_lm = "Qwen3MoeForCausalLM"
+    qk_norm = True
+    # Unlike dense Qwen3, the implicit head width is hidden_size / heads.
+    default_head_dim = None
+
+    @classmethod
+    def expert_fields(cls, raw):
+        dense = raw.get("mlp_only_layers", ())
+        if not isinstance(dense, (tuple, list)) or not raw.get("qk_norm", True):
+            raise ValueError("expected Qwen3 MoE layer indices and QK normalization")
+        return dict(num_experts=raw.get("num_experts"),
+                    num_experts_per_tok=raw.get("num_experts_per_tok"),
+                    moe_intermediate_size=raw.get("moe_intermediate_size"),
+                    norm_topk_prob=raw.get("norm_topk_prob", False),
+                    decoder_sparse_step=raw.get("decoder_sparse_step", 1),
+                    mlp_only_layers=tuple(dense))
+
+
+class MixtralSpec(MoESpec):
+    model_type = "mixtral"
+    causal_lm = "MixtralForCausalLM"
+
+    @classmethod
+    def expert_fields(cls, raw):
+        return dict(num_experts=raw.get("num_local_experts", raw.get("num_experts")),
+                    num_experts_per_tok=raw.get("num_experts_per_tok"),
+                    moe_intermediate_size=raw["intermediate_size"], norm_topk_prob=True)
+
+    def tensor_name(self, key):
+        key = super().tensor_name(key).replace(".block_sparse_moe.", ".mlp.")
+        return (key.replace(".w1.", ".gate_proj.").replace(".w2.", ".down_proj.")
+                .replace(".w3.", ".up_proj."))
+
+
+ARCHITECTURES = {spec.model_type: spec for spec in (
+    LlamaSpec, MistralSpec, Qwen2Spec, Qwen3Spec, Qwen3MoESpec, MixtralSpec
+)}
 
 
 def parse_architecture(raw):
     family = raw.get("model_type")
     if family not in ARCHITECTURES:
-        raise ValueError(f"unsupported model_type {family!r}, expected llama, qwen2 or qwen3")
+        raise ValueError(f"unsupported model_type {family!r}, expected one of {tuple(ARCHITECTURES)}")
     return ARCHITECTURES[family].parse(raw)
