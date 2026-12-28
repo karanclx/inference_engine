@@ -21,6 +21,7 @@ def arguments(argv=None):
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--awq-scales", help="calibrated scale file for the INT4 target")
+    parser.add_argument("--kv-cache-dtype", choices=("auto", "int8"), default="auto")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
     parser.add_argument("--attention", choices=("torch", "metal", "metal-decode"), default="torch")
     parser.add_argument("--batch-size", type=int, default=4)
@@ -35,6 +36,8 @@ def arguments(argv=None):
     parser.add_argument("--queue", type=int, default=32)
     parser.add_argument("--timeout", type=float, default=120)
     args = parser.parse_args(argv)
+    if args.echo and args.kv_cache_dtype != "auto":
+        parser.error("INT8 KV cache requires a model")
     if args.awq_scales and (args.echo or args.precision != "int4"):
         parser.error("--awq-scales requires a model and --precision int4")
     if args.attention != "torch" and args.device != "mps":
@@ -60,7 +63,7 @@ def build_engine(args):
 
         runner = TorchRunner.load(
             args.model, scratch=True, preallocate=True, device=args.device,
-            awq_scales=args.awq_scales,
+            awq_scales=args.awq_scales, kv_cache_dtype=args.kv_cache_dtype,
             precision=args.precision, local_files_only=args.offline,
         )
         tokenizer = runner.tokenizer
