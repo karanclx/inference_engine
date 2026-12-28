@@ -1,4 +1,4 @@
-"""Runtime-compiled Apple GPU attention for the paged Llama decoder."""
+"""Runtime-compiled Apple GPU attention for the paged decoder."""
 
 from functools import lru_cache
 from importlib.resources import files
@@ -7,14 +7,18 @@ import platform
 import torch
 
 
-@lru_cache(maxsize=2)
-def shaders(dtype=torch.float32):
+@lru_cache(maxsize=4)
+def shaders(dtype=torch.float32, dim=64):
     if (platform.machine() != "arm64" or not torch.backends.mps.is_available()
             or not hasattr(torch.mps, "compile_shader")):
         raise RuntimeError("Metal attention requires Apple Silicon and torch.mps.compile_shader")
     source = files("inference_engine").joinpath("attention.metal").read_text(encoding="utf-8")
     if dtype not in (torch.float16, torch.float32):
         raise ValueError("Metal attention requires FP16 or FP32")
+    if dim not in (64, 128):
+        raise ValueError("Metal attention supports head dimensions 64 and 128")
+    if dim == 128:
+        source = "#define WIDE_HEAD 1\n" + source
     if dtype == torch.float16:
         source = "#define HALF_STORAGE 1\n" + source
     lib = torch.mps.compile_shader(source)
@@ -32,7 +36,7 @@ class MetalPlan:
         pages, size, _, kv_heads, dim = pool.layers[0].shape
         stride = max(map(len, tables)) + 2
         data = [heads, kv_heads, size, width, stride]
-        if (dim != 64 or heads < 1 or heads % kv_heads or width < 1
+        if (dim not in (64, 128) or heads < 1 or heads % kv_heads or width < 1
                 or (decode and width != 1)):
             raise ValueError("invalid Metal attention layout")
         for table, end, count in zip(tables, ends, sizes, strict=True):
@@ -45,7 +49,7 @@ class MetalPlan:
         self.shape = (len(tables), heads, width, dim)
         self.storage_shape = (pages, size, 2, kv_heads, dim)
         self.dtype = pool.layers[0].dtype
-        library = shaders(self.dtype)
+        library = shaders(self.dtype, dim)
         self.kernel = library.paged_decode if decode else library.causal_prefill
         self.group = 256 if decode else 32
 
