@@ -1,21 +1,28 @@
-"""Mixed-precision Llama and Qwen operations for unpadded or left-padded sequences, expressed in PyTorch."""
+"""Mixed-precision Llama and Qwen operations for unpadded or left-padded sequences, with optional Metal fusion."""
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
+from inference_engine import metal_decoder
 from inference_engine.kv_cache import LayerBuffer
 from inference_engine.paged_attention import paged_attention
 from inference_engine.paged_cache import PagedLayer
 
 
 class RMSNorm(nn.Module):
+    fused_ops = True
+
     def __init__(self, width: int, eps: float):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(width))
         self.eps = eps
 
     def forward(self, x):
+        if self.fused_ops and x.is_mps:
+            result = metal_decoder.rms(x, self.weight, self.eps)
+            if result is not None:
+                return result
         values = x.float()
         mean_square = values.square().mean(dim=-1, keepdim=True)
         normalized = values * torch.rsqrt(mean_square + self.eps)
@@ -36,6 +43,8 @@ def rotate(x, tables):
 
 
 class GroupedAttention(nn.Module):
+    fused_ops = True
+
     def __init__(self, cfg):
         super().__init__()
         self.dim = cfg.head_dim
@@ -56,10 +65,15 @@ class GroupedAttention(nn.Module):
             return projection(x).view(batch, length, -1, self.dim).transpose(1, 2)
 
         q, k = heads(self.q_proj), heads(self.k_proj)
-        if self.q_norm is not None:
-            # One learned gain vector per projection, shared across heads.
-            q, k = self.q_norm(q), self.k_norm(k)
-        q, k = rotate(q, tables), rotate(k, tables)
+        rotated = None
+        if self.fused_ops and q.is_mps:
+            rotated = metal_decoder.qk_rope(q, k, tables, self.q_norm, self.k_norm)
+        if rotated is None:
+            if self.q_norm is not None:
+                q, k = self.q_norm(q), self.k_norm(k)
+            q, k = rotate(q, tables), rotate(k, tables)
+        else:
+            q, k = rotated
         v = heads(self.v_proj)
         if isinstance(past, PagedLayer):
             past.write(k, v)
@@ -107,6 +121,8 @@ class GroupedAttention(nn.Module):
 
 
 class SwiGLU(nn.Module):
+    fused_ops = True
+
     def __init__(self, cfg):
         super().__init__()
         self.gate_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
@@ -114,7 +130,9 @@ class SwiGLU(nn.Module):
         self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
 
     def forward(self, x):
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        gate, up = self.gate_proj(x), self.up_proj(x)
+        fused = metal_decoder.swiglu(gate, up) if self.fused_ops and gate.is_mps else None
+        return self.down_proj(F.silu(gate) * up if fused is None else fused)
 
 
 class DecoderBlock(nn.Module):
