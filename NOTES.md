@@ -3060,3 +3060,79 @@ guarantee identical free-running generations or speedups on other hardware.
 python examples/benchmark_fused_ops.py --offline --model Qwen/Qwen3-0.6B
 python examples/benchmark_fused_ops.py --offline --model Qwen/Qwen2.5-0.5B-Instruct
 ```
+
+## 38. Batched INT4 decode on Apple Silicon
+
+During decode each active request contributes one activation vector per
+projection. PyTorch's existing MPS operator already accepts packed weights.
+The opportunity is to unpack each word once and reuse it across the batch.
+
+[vLLM AutoAWQ](https://docs.vllm.ai/en/v0.34.0/api/vllm/model_executor/layers/quantization/auto_awq/)
+uses a token-count heuristic to select a matrix multiplication path.
+[SGLang's AWQ implementation](https://github.com/sgl-project/sglang/blob/v0.5.6/python/sglang/srt/layers/quantization/awq.py)
+illustrates backend-specific selection, including Marlin repacking and
+a dequantize-then-matmul path. Our Metal code keeps the native INT4 v1
+layout, including previously calibrated and clipped weights.
+
+### How the projection works
+
+For X shaped [B,1,K] and weights [N,K], one 32-lane SIMD group produces
+two output columns for all B requests. Each lane loads eight activations
+per request and a 32-bit word per output column. The low nibble comes first.
+Four adjacent lanes use the same scale and center for 32 channels.
+
+1. Extract eight codes and reconstruct each weight in FP32 as
+   `clamp((code - 8) * scale + center, -65504, 65504)`.
+2. Reuse these values across B dot products. Reuse each activation across
+   the two output columns. No full FP16 weight matrix is allocated.
+3. Reduce FP32 partial sums across lanes, store FP16 outputs and let
+   Int4Linear add the optional bias once.
+
+The [Metal source](src/inference_engine/int4_decode.metal) specializes B
+from 2 through 8 so the compiler knows the accumulator count. The
+[launcher](src/inference_engine/int4_decode.py) checks layout, device,
+gradient mode and SIMD width. [Int4Linear](src/inference_engine/int4.py)
+selects this path for single-token batches with at least 524,288 weights
+per projection. The cutoff is an M4 heuristic. Small projections and B=1
+showed little benefit or regressions in isolated tests. Larger batches,
+prompts and unsupported layouts retain the previous paths. Set
+`layer.use_metal_decode = False` on each Int4Linear to reproduce the old
+behavior. No checkpoint changes are required.
+
+### Full-model measurements
+
+M4 MacBook Air, PyTorch 2.16, Metal decode attention, FP16 paged KV.
+Each comparison keeps the same resident weights and prefill code, runs
+64 prompt tokens per row and times 16 teacher-forced steps with MPS
+synchronization. One warmup and six timed runs per mode, alternating
+order. Values are median aggregate tokens per second, excluding prefill.
+
+| Model | Batch | Packed ATen | Automatic | Change | Top-1 matches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B | 1 | 128.4 | 127.1 | −1.0% | 16/16 |
+| | 2 | 219.3 | 253.0 | +15.4% | 32/32 |
+| | 4 | 326.5 | 456.5 | +39.8% | 63/64 |
+| | 8 | 411.3 | 672.5 | +63.5% | 127/128 |
+| Qwen2.5-0.5B-Instruct | 1 | 146.1 | 147.4 | +0.9% | 16/16 |
+| | 2 | 251.8 | 267.5 | +6.2% | 32/32 |
+| | 4 | 383.4 | 509.8 | +33.0% | 63/64 |
+| | 8 | 499.5 | 798.5 | +59.9% | 127/128 |
+
+Batch one is a control with zero custom calls. In the untimed quality
+pass, each batched step used Metal for 196/196 Qwen3 projections and
+120/168 Qwen2.5 projections. The smaller Qwen2.5 K/V projections stayed
+on ATen. Across the batched runs 444/448 top predictions agreed, with
+mean KL(ATen ‖ auto) below 0.000015 nats per configuration. FP32 affine
+arithmetic and reduction order can change near ties. Generated text may
+therefore depend on batch size. The positions include overlapping text
+and this short test does not estimate general model quality.
+
+Raw samples and dispatch counts for [Qwen3](benchmarks/int4_decode_qwen3_m4.json)
+and [Qwen2.5](benchmarks/int4_decode_qwen2_m4.json). The first command
+packs the cached model at load. The second uses the saved native INT4
+bundle from the earlier AWQ work.
+
+```sh
+python examples/benchmark_int4_decode.py --offline --model Qwen/Qwen3-0.6B
+python examples/benchmark_int4_decode.py --offline --model build/int4-v1/qwen2
+```
