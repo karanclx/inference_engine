@@ -5,6 +5,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from inference_engine.int4 import Int4Linear
+from inference_engine.moe import feed_forwards
 
 
 class Int8Linear(nn.Module):
@@ -45,11 +46,16 @@ class Int8Linear(nn.Module):
         return F.linear(x, self.codes.to(x.dtype) * self.scale[:, None], self.bias)
 
 
-def quantize_projections(layers, precision="int8"):
-    """Convert only the attention and MLP linears of a loaded scratch decoder."""
+def quantize_block(block, precision):
     linear = {"int8": Int8Linear, "int4": Int4Linear}[precision]
+    for name, projection in block.named_children():
+        if isinstance(projection, nn.Linear):
+            setattr(block, name, linear(projection.weight, projection.bias))
+
+
+def quantize_projections(layers, precision="int8"):
+    """Quantize attention and SwiGLU projections. Keep router weights floating point."""
     for layer in layers:
-        for block in (layer.self_attn, layer.mlp):
-            for name, projection in block.named_children():
-                if isinstance(projection, nn.Linear):
-                    setattr(block, name, linear(projection.weight, projection.bias))
+        quantize_block(layer.self_attn, precision)
+        for _, block in feed_forwards(layer.mlp):
+            quantize_block(block, precision)
