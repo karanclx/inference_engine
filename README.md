@@ -1,6 +1,6 @@
 # Inference Engine
 
-A PyTorch inference engine with native Llama, Mistral and Qwen decoders. Follow a prompt from
+A PyTorch inference engine with native Llama, Mistral, Mixtral and Qwen decoders. Follow a prompt from
 an async request queue through the transformer to streamed tokens, then
 measure how batching and KV cache layout affect throughput.
 
@@ -27,7 +27,14 @@ loader supports dense Llama, Mistral, Qwen2, Qwen2.5 and Qwen3 checkpoints
 with standard RoPE and full, sliding or mixed attention. It detects a single safetensors file or a
 [sharded checkpoint](NOTES.md#33-streaming-sharded-safetensors) automatically.
 Pass the model directory or Hub ID to `--model`. Indexed INT4 loads pack
-one decoder block at a time to reduce peak CPU memory.
+one decoder block or routed expert at a time to reduce peak CPU memory.
+
+[Mixture of experts](NOTES.md#42-mixture-of-experts) supports Qwen3-MoE
+and Mixtral safetensors with separate expert weights. The router activates
+only the selected experts per token. All weights must fit on one device.
+For FP16 on Apple Silicon, add `--fuse-projections` to enable GPU expert
+selection during decode. Try `python examples/benchmark_moe.py` on an M4
+with generated weights and no model download.
 
 ### Serve the model locally
 
@@ -106,7 +113,7 @@ python examples/pytorch.py --scratch --preallocate --offline --device mps --prec
 python examples/benchmark_precision.py --offline --device mps --attention metal-decode
 ```
 
-[AWQ calibration](NOTES.md#30-awq-calibration-for-int4) uses representative
+For dense models, [AWQ calibration](NOTES.md#30-awq-calibration-for-int4) uses representative
 text to reduce INT4 prediction error. Calibrate once per checkpoint, then
 reuse the scale file with generation or `inference-serve`. Add `--clip`
 during calibration for [groupwise clipping search](NOTES.md#31-awq-clipping-search).
