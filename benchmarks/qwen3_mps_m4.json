@@ -1,0 +1,121 @@
+{
+  "config": {
+    "device": "mps",
+    "model": "Qwen/Qwen3-0.6B",
+    "baseline": "Qwen/Qwen2.5-0.5B-Instruct",
+    "offline": true,
+    "length": 64,
+    "steps": 16,
+    "repeats": 4
+  },
+  "models": {
+    "baseline": "Qwen/Qwen2.5-0.5B-Instruct",
+    "native": "Qwen/Qwen3-0.6B"
+  },
+  "precision": "fp16",
+  "native_attention": "metal-decode",
+  "results": {
+    "1": {
+      "medians": {
+        "baseline": {
+          "prefill_ms": 26.289625006029382,
+          "decode_tokens_per_second": 77.82176479827686
+        },
+        "native": {
+          "prefill_ms": 35.44337551284116,
+          "decode_tokens_per_second": 64.2660380256903
+        }
+      },
+      "samples": {
+        "baseline": [
+          {
+            "prefill_ms": 26.092665997566655,
+            "decode_tokens_per_second": 77.78254903475346
+          },
+          {
+            "prefill_ms": 26.346375001594424,
+            "decode_tokens_per_second": 77.4118947049697
+          },
+          {
+            "prefill_ms": 26.376499998150393,
+            "decode_tokens_per_second": 77.86098056180026
+          },
+          {
+            "prefill_ms": 26.23287501046434,
+            "decode_tokens_per_second": 78.23229245956546
+          }
+        ],
+        "native": [
+          {
+            "prefill_ms": 35.536417010007426,
+            "decode_tokens_per_second": 64.24225755063254
+          },
+          {
+            "prefill_ms": 35.35033401567489,
+            "decode_tokens_per_second": 63.981978582494094
+          },
+          {
+            "prefill_ms": 35.87583400076255,
+            "decode_tokens_per_second": 64.42006183866812
+          },
+          {
+            "prefill_ms": 35.192875016946346,
+            "decode_tokens_per_second": 64.28981850074805
+          }
+        ]
+      }
+    },
+    "4": {
+      "medians": {
+        "baseline": {
+          "prefill_ms": 75.38522851245943,
+          "decode_tokens_per_second": 292.4740226154818
+        },
+        "native": {
+          "prefill_ms": 109.24416650959756,
+          "decode_tokens_per_second": 234.5260508947042
+        }
+      },
+      "samples": {
+        "baseline": [
+          {
+            "prefill_ms": 75.46891600941308,
+            "decode_tokens_per_second": 293.9350061559919
+          },
+          {
+            "prefill_ms": 75.30154101550579,
+            "decode_tokens_per_second": 263.3376844508063
+          },
+          {
+            "prefill_ms": 75.16033397405408,
+            "decode_tokens_per_second": 291.3908792041858
+          },
+          {
+            "prefill_ms": 75.65091698779725,
+            "decode_tokens_per_second": 293.55716602677774
+          }
+        ],
+        "native": [
+          {
+            "prefill_ms": 109.00720799691044,
+            "decode_tokens_per_second": 208.67710917486383
+          },
+          {
+            "prefill_ms": 108.92087500542402,
+            "decode_tokens_per_second": 235.7449147978898
+          },
+          {
+            "prefill_ms": 109.48112502228469,
+            "decode_tokens_per_second": 233.42645540933214
+          },
+          {
+            "prefill_ms": 110.09270799695514,
+            "decode_tokens_per_second": 235.62564638007632
+          }
+        ]
+      }
+    }
+  },
+  "torch": "2.16.0",
+  "transformers": "4.57.6"
+}
