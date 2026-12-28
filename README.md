@@ -108,6 +108,17 @@ python examples/calibrate_awq.py --offline --text examples/awq_calibration.txt -
 python examples/pytorch.py --scratch --offline --device mps --precision int4 --awq-scales smol.awq.safetensors "The planets are"
 ```
 
+### Reduce KV memory
+
+Use [INT8 KV storage](NOTES.md#35-int8-kv-cache) independently of model
+precision. A 4,096-token Qwen3-0.6B pool uses 231 MiB instead of 448 MiB
+with FP16. Predictions can change. The default `auto` keeps the model's
+activation dtype.
+
+```sh
+inference-serve --model Qwen/Qwen3-0.6B --device mps --precision fp16 --kv-cache-dtype int8 --attention metal-decode
+```
+
 ### Save a prequantized model
 
 [Export INT4 once](NOTES.md#32-prequantized-int4-checkpoints) to skip packing
