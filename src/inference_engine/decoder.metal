@@ -23,6 +23,14 @@ kernel void swiglu(device const half4* gate, device const half4* up, device half
     y[i] = half4(g / (1.0f + exp(-g))) * up[i];
 }
 
+// Each token stores [gate | up] in a single projection output.
+kernel void packed_swiglu(device const half4* pair, device half4* y,
+                          constant uint& width, uint i [[thread_position_in_grid]]) {
+    uint gate = i + (i / width) * width;
+    float4 g = float4(pair[gate]);
+    y[i] = half4(g / (1.0f + exp(-g))) * pair[gate + width];
+}
+
 // One group per token and head. Q and K have different head counts.
 // Read projection order [B,T,H,D], write attention order [B,H,T,D].
 kernel void qk_rope(device const half* q, device const half* k,
@@ -31,7 +39,7 @@ kernel void qk_rope(device const half* q, device const half* k,
                     device half* qo, device half* ko,
                     constant uint& nq, constant uint& nk, constant uint& length,
                     constant uint& dim, constant uint& shared, constant uint& norm,
-                    constant float& eps,
+                    constant float& eps, constant uint& packed,
                     uint row [[threadgroup_position_in_grid]],
                     uint lane [[thread_index_in_threadgroup]]) {
     uint token = row / (nq + nk), head = row % (nq + nk);
@@ -39,7 +47,9 @@ kernel void qk_rope(device const half* q, device const half* k,
     uint count = query ? nq : nk;
     if (!query) head -= nq;
     uint t = token % length, split = dim / 2;
-    auto x = (query ? q : k) + (token * count + head) * dim;
+    uint stride = packed ? nq + 2 * nk : count;
+    uint offset = packed && !query ? nq : 0;
+    auto x = (query ? q : k) + (token * stride + offset + head) * dim;
     auto y = (query ? qo : ko) + ((token / length * count + head) * length + t) * dim;
     auto gain = query ? qgain : kgain;
     float inv = 1;
