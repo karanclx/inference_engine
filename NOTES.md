@@ -2899,3 +2899,107 @@ python examples/benchmark_kv_int8.py --offline --device mps --attention metal-de
 python examples/benchmark_kv_int8.py --offline --device mps --attention metal-decode --model Qwen/Qwen2.5-0.5B-Instruct
 python examples/pytorch.py --scratch --preallocate --offline --model Qwen/Qwen3-0.6B --device mps --precision fp16 --kv-cache-dtype int8 "The planets are"
 ```
+
+## 36. INT4 prefill on Apple Silicon
+
+The original W4A16 projection used PyTorch's packed ATen operator for
+every row count. Decode usually supplies one token per sequence. Prefill
+can supply hundreds, all multiplying the same weights. A block of tokens
+can share the work of unpacking those weights.
+
+### Dispatch
+
+`Int4Linear.forward` keeps the existing packed layout, including the
+32-channel groups, low nibble first, and FP16 scale and center. This works
+for direct INT4, scale-only AWQ, clipped AWQ and saved native checkpoints.
+The optional Qwen2 projection bias is added once after the matrix product.
+
+Let M be the total input rows across the batch, K the input channels and
+N the output channels. On a compatible Apple GPU with the existing ATen
+layout and runtime shader compilation, the new kernels require K and N to
+be multiples of 32. The dispatch policy is tuned for the tested M4.
+
+| Input | Projection path |
+|---|---|
+| Single-token sequence steps or M below 16 | Previous packed operator |
+| M from 16 through 127 | Tiled Metal matrix multiply |
+| M at least 128 and 2 × N × K at most 16 MiB | Metal unpack followed by FP16 linear |
+| M at least 128 and a larger projection | Tiled Metal matrix multiply |
+
+The [dispatcher](src/inference_engine/int4_prefill.py) checks strides,
+storage offsets, shapes and index bounds. Unsupported layouts and missing
+shader support use the previous path. The portable fallback remains
+available. Shader compilation is cached in the process. For A/B tests set
+`use_metal_prefill = False` on each `Int4Linear` instance.
+
+### Two kernels
+
+1. **Tiled multiplication.** One 128-thread group computes a 32 × 32
+   output tile. Each thread reads a word containing eight INT4 codes and
+   looks up the affine parameters for its group. The threads reconstruct
+   a shared 32 × 32 FP16 weight tile. Four SIMD groups each own a 16 × 16
+   output quadrant and accumulate 8 × 8 matrix products in FP32. Only the
+   final output is narrowed to FP16. Partial row tiles get zero padding
+   and are sliced back to the original shape.
+2. **Unpack and multiply.** A vectorized Metal kernel expands eight
+   weights per thread. It reconstructs `(code - 8) * scale + center` in
+   FP32 and writes FP16. PyTorch's dense linear operation can reuse this
+   weight matrix across all rows. No floating-point copy is retained in
+   the module. The 16 MiB limit applies to the explicit weight temporary
+   per projection. It does not bound allocator caches or total workspace.
+
+In exploratory runs on the M4, a 896-input, 4,864-output projection at
+32 rows took about 201 µs tiled and 255 µs with unpack and multiply.
+At 128 rows the order reversed, about 584 versus 509 µs. Kernel choice
+depends on the hardware and projection shape. The threshold is a heuristic.
+
+The [vLLM AWQ implementation](https://docs.vllm.ai/en/v0.9.0/api/vllm/model_executor/layers/quantization/awq.html)
+informed switching between packed multiplication and dequantizing before
+a dense multiply. [SGLang's AWQ scheme](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/quantization/awq/schemes/awq_linear.py)
+informed separating kernel selection from weight loading. Our
+[Metal kernels](src/inference_engine/int4_prefill.metal) consume this
+engine's own checkpoint format.
+
+### Matched full-model benchmark
+
+The benchmark toggles only the projection dispatch on one resident model.
+Both modes use the same weights, FP16 paged KV, PyTorch attention prefill,
+Metal attention decode and teacher-forced input IDs. Prefill includes the
+last-token vocabulary projection. Timing uses MPS synchronization, one
+warm-up per mode and four alternating trials, each with eight decode
+steps. The reported medians exclude loading and initial shader compilation.
+Batch four uses four offsets into the same text. A separate forward pass
+compares the next-token distributions at every prompt position.
+
+Apple M4, PyTorch 2.16.0. Each cell shows previous → optimized median
+prefill in milliseconds, followed by speedup.
+
+| Batch × tokens | Qwen3-0.6B INT4 | Qwen2.5-0.5B-Instruct clipped AWQ |
+|---|---:|---:|
+| 1 × 32 | 62.88 → 28.71 (2.19×) | 49.37 → 22.61 (2.18×) |
+| 1 × 64 | 117.84 → 46.06 (2.56×) | 94.43 → 34.88 (2.71×) |
+| 1 × 128 | 231.41 → 73.68 (3.14×) | 180.94 → 53.70 (3.37×) |
+| 1 × 256 | 462.56 → 129.71 (3.57×) | 361.69 → 92.19 (3.92×) |
+| 1 × 512 | 927.37 → 251.16 (3.69×) | 727.85 → 171.11 (4.25×) |
+| 4 × 64 | 458.08 → 127.37 (3.60×) | 360.86 → 89.54 (4.03×) |
+
+The previous top prediction matched at 1,248/1,248 positions on Qwen3 and
+1,247/1,248 on Qwen2.5. The positions include repeated text. Floating-point
+rounding and accumulation order can change close predictions. This check
+compares implementations using identical quantized weights, without
+establishing general model accuracy.
+
+Decode still uses the previous operator. After a 512-token prompt the
+Qwen3 median moved from 97.45 to 92.43 tokens/s and Qwen2.5 from 114.44
+to 118.29 tokens/s. Short decode measurements varied across runs. The
+speedup figures above apply only to prompt processing.
+
+See the [Qwen3 samples](benchmarks/int4_prefill_qwen3_m4.json) and
+[Qwen2.5 samples](benchmarks/int4_prefill_qwen2_m4.json). For the second
+command, use a Qwen2.5 bundle exported with clipped AWQ as in sections
+31 and 32. The Qwen3 run packs the cached floating-point checkpoint at load.
+
+```sh
+python examples/benchmark_int4_prefill.py --offline --model Qwen/Qwen3-0.6B
+python examples/benchmark_int4_prefill.py --offline --model build/int4-v1/qwen2
+```
