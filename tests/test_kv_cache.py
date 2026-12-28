@@ -119,20 +119,23 @@ class CacheTests(unittest.TestCase):
             tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token="<unk>")),
             unk_token="<unk>",
         )
-        runner = TorchRunner("local", self.model, tokenizer, preallocate=True)
-        for consume_all in (False, True):
-            cache = StaticKVCache(self.model, 4)
-            with patch("inference_engine.torch_runner.StaticKVCache", return_value=cache) as alloc:
-                with patch("inference_engine.torch_runner.select_token", return_value=2):
-                    steps = runner.tokens("hello", 4)
-                    if consume_all:
-                        self.assertEqual(len(list(steps)), 4)
-                    else:
-                        next(steps)
-                        self.assertEqual(cache.length, 1)
-                        steps.close()
-                alloc.assert_called_once_with(self.model, 4)
-            self.assertEqual(cache.reserved_bytes, 0)
+        with self.assertRaises(ValueError):
+            TorchRunner("local", self.model, tokenizer, kv_cache_dtype="int8")
+        for mode in ("auto", "int8"):
+            runner = TorchRunner("local", self.model, tokenizer, preallocate=True, kv_cache_dtype=mode)
+            for consume_all in (False, True):
+                cache = StaticKVCache(self.model, 4, kv_cache_dtype=mode)
+                with patch("inference_engine.torch_runner.StaticKVCache", return_value=cache) as alloc:
+                    with patch("inference_engine.torch_runner.select_token", return_value=2):
+                        steps = runner.tokens("hello", 4)
+                        if consume_all:
+                            self.assertEqual(len(list(steps)), 4)
+                        else:
+                            next(steps)
+                            self.assertEqual(cache.length, 1)
+                            steps.close()
+                    alloc.assert_called_once_with(self.model, 4, kv_cache_dtype=mode)
+                self.assertEqual(cache.reserved_bytes, 0)
 
     @torch.inference_mode()
     def test_repack_right_aligns_reordered_rows_for_decode(self):
