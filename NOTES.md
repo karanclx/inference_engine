@@ -460,8 +460,8 @@ check on a small sample, with no claim about factual accuracy or other models.
 
 The [offline tests](tests/test_llama.py) also exercise future-token isolation,
 multi-token cache appends, tied and untied heads, batched long prompts and
-broken checkpoints. Scaled RoPE, quantized or sharded weights, padding masks
-and distributed execution are outside the current path.
+broken checkpoints. Later sections add quantization, padding and
+[sharded loading](#33-streaming-sharded-safetensors).
 
 ## 10. Preallocated KV storage
 
@@ -2238,9 +2238,8 @@ generation configuration for stop IDs, including both 151645 and 151643
 on this checkpoint. Sampling settings remain controlled by each request.
 
 Supported checkpoints use dense full attention, standard split-half RoPE,
-SiLU and one floating-point `model.safetensors` file. Active sliding windows,
-scaled RoPE, MoE, Qwen3, multimodal variants and sharded checkpoints remain
-outside this loader. Metal attention requires 64-wide heads. Use PyTorch
+SiLU and either single-file or indexed safetensors. Active sliding windows,
+scaled RoPE, MoE, Qwen3 and multimodal variants remain outside this loader. Metal attention requires 64-wide heads. Use PyTorch
 attention for other supported head dimensions.
 
 ### Correctness
@@ -2583,7 +2582,7 @@ creates shape-only projection buffers on the meta device. The loader checks
 the format, tensor keys, shapes, dtypes, finite floating-point data and
 positive scales before assigning the safetensors tensors directly. The
 runtime still uses the existing Metal or portable path. No source model or
-scale file is needed at startup. This is a native single-file weight layout.
+scale file is needed at startup. The native exporter writes one weight file. Section 33 adds indexed loading.
 External AWQ, GPTQ and compressed-tensors imports remain unsupported.
 
 The [vLLM LLM Compressor one-shot workflow](https://docs.vllm.ai/projects/llm-compressor/en/latest/guides/entrypoints/oneshot/)
@@ -2626,3 +2625,84 @@ python examples/export_int4.py --offline --awq-scales clipped.safetensors --outp
 python examples/benchmark_int4_load.py --offline --device mps --awq-scales clipped.safetensors --packed build/packed
 inference-serve --offline --model build/packed --precision int4 --device mps --attention metal-decode
 ```
+
+## 33. Streaming sharded safetensors
+
+A Hugging Face checkpoint can distribute named tensors across several files.
+The index `model.safetensors.index.json` maps each tensor to one shard.
+File boundaries need not match decoder blocks. Concatenating all the state
+dictionaries would keep source tensors alive during quantization. That can
+make startup exceed the memory budget even when the final INT4 model fits.
+
+### Loading order
+
+1. `checkpoint_files.py` resolves the config first. For Hub snapshots it
+   pins subsequent weight lookups to the resolved revision and honors
+   offline mode. A present index takes precedence over a monolith.
+   Without an index the existing `model.safetensors` path remains available.
+2. The reader accepts flat shard filenames, reads only listed shards, and
+   checks each header against the index. Duplicate JSON keys, missing
+   files, unsafe names and mismatched tensor sets fail before assignment.
+   Hub loading caches all required files on disk before materializing
+   blocks. Streaming here describes CPU weight processing.
+3. `stream_weights.py` compares normalized names against the meta model.
+   It loads the embedding, each decoder block, the final norm and any
+   untied head. Each unit groups its requested keys by file. A block can
+   span shards and a shard can be reopened for multiple blocks. Redundant
+   tied heads must agree with the original embedding before conversion.
+4. After strict assignment the loader converts the current block to its
+   final precision. INT8 and INT4 replace projections immediately. AWQ
+   validates all scales first, then folds and optionally clips each block
+   before packing. Source projections can be released before the next
+   block. Large FP16 finite checks use chunks of at most 1,048,576 values.
+5. Native prepacked shards bypass quantization and must preserve the
+   native format metadata in each shard. The exporter still writes one
+   weight file. AWQ calibration binds to ordered shard names and contents.
+   After resharding, regenerate the calibration file for the new layout.
+
+The final CPU model, current conversion workspace and large individual
+tensors still need memory. A single embedding can exceed the target shard
+size. File-backed pages, allocator reuse and the later device transfer also
+affect process memory. This feature does not partition execution over GPUs.
+
+The [vLLM weight utilities](https://docs.vllm.ai/en/latest/api/vllm/model_executor/model_loader/weight_utils/)
+informed index-based file selection. [SGLang's model loader](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/model_loader/loader.py)
+informed separating checkpoint discovery from tensor iteration. The
+block-at-a-time schedule lets this engine reuse its existing AWQ and INT4
+code with interleaved shards.
+
+### Running and measuring
+
+Use the same directory or Hub ID as for a single-file checkpoint. For
+example, with the config, tokenizer, index and shards in a local directory,
+run the first command below. The two benchmarks use cached single-file
+sources and create temporary shards themselves.
+
+```sh
+python examples/pytorch.py --model /path/to/checkpoint --scratch --offline --precision int4 --device mps "The planets are"
+python examples/benchmark_shards.py --offline
+python examples/benchmark_shards.py --offline --model Qwen/Qwen2.5-0.5B-Instruct
+```
+
+The comparison uses the same floating-point tensors on both paths. The
+benchmark writes Hugging Face shards with a 64 MiB target and compares
+plain INT4 CPU loads on Apple M4. Each trial starts a fresh Python process.
+One warm-up per path precedes four measured trials in alternating order.
+Median load time excludes imports, resharding, tokenizer setup, transfer
+to MPS and decoding. Peak RSS is the whole process high-water mark through
+load completion, including the Python and PyTorch runtime. The benchmark
+hashes all state tensors and prefill and cached decode logits afterwards,
+outside the timing and memory measurement.
+
+| Model | Shards | Single peak MiB | Indexed peak MiB | Reduction | Single ms | Indexed ms |
+|---|---:|---:|---:|---:|---:|---:|
+| SmolLM2-135M | 5 | 661.7 | 400.6 | 39.5% | 331.4 | 330.8 |
+| Qwen2.5-0.5B-Instruct | 13 | 1,762.6 | 848.7 | 51.8% | 843.9 | 835.6 |
+
+Both paths produced identical tensor and logit digests in all trials.
+A separate MPS check matched 12 greedy tokens on Qwen. The measured
+benefit is lower CPU peak memory. Timing differences were small and
+changed direction across runs. These are locally resharded models with
+warm filesystem caches. Hub download time and larger models were not
+measured. Raw [SmolLM2](benchmarks/shards_smollm2_m4.json) and
+[Qwen](benchmarks/shards_qwen2_m4.json) samples include pre-load peaks.
