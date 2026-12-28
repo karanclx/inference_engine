@@ -26,6 +26,8 @@ def load_decoder(name: str | Checkpoint, *, local_files_only: bool = False,
     config = checkpoint.config
     raw = json.loads(config.read_text())
     spec = parse_architecture(raw)
+    if awq_scales is not None and any(spec.uses_experts(i) for i in range(spec.num_hidden_layers)):
+        raise ValueError("dense AWQ scales cannot be applied to MoE experts")
     if "native_int4" in raw:
         from inference_engine.int4_checkpoint import load_int4
 
@@ -53,7 +55,7 @@ def load_decoder(name: str | Checkpoint, *, local_files_only: bool = False,
     state = {}
     with safe_open(weights, framework="pt", device="cpu") as source:
         for key in source.keys():
-            target = key.removeprefix("model.")
+            target = spec.tensor_name(key)
             if target in state:
                 raise ValueError(f"duplicate parameter: {target}")
             state[target] = source.get_tensor(key)
