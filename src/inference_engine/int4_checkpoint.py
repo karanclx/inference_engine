@@ -14,6 +14,7 @@ from torch import nn
 from inference_engine.checkpoint_files import Shards
 from inference_engine.int4 import GROUP_SIZE, Int4Linear
 from inference_engine.llama import TransformerDecoder
+from inference_engine.projections import split_projection_state
 
 
 FORMAT = {"version": 1, "group_size": GROUP_SIZE, "layout": "uint8-low-first-fp16-scale-center"}
@@ -64,7 +65,7 @@ def save_int4(model, directory, *, tokenizer=None):
     # Transformers uses the original version when identifying local tokenizers.
     if getattr(model, "source_transformers_version", None):
         config["transformers_version"] = model.source_transformers_version
-    state = {key: value.cpu().contiguous() for key, value in model.state_dict().items()}
+    state = {key: value.cpu().contiguous() for key, value in split_projection_state(model).items()}
     _validate(state, _shell(spec).state_dict())
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as tmp:
