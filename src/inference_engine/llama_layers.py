@@ -64,9 +64,9 @@ class GroupedAttention(nn.Module):
         if isinstance(past, PagedLayer):
             past.write(k, v)
             if past.metal is not None:
-                return self.o_proj(past.metal(q, past.storage)), None
+                return self.o_proj(past.metal(q, past.storage, past.scales)), None
             if past.tiles:
-                context = paged_attention(q, past.storage, past.tiles)
+                context = paged_attention(q, past.storage, past.tiles, past.scales)
                 return self.o_proj(context.reshape(batch, 1, -1)), None
             if past.context_slots is not None:
                 k, v = past.context()
