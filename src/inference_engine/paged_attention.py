@@ -5,8 +5,14 @@ import torch
 from inference_engine.kv_quantization import dequantize_kv
 
 
-def read_tiles(tables, lengths, size, device):
+def read_tiles(tables, lengths, size, device, window=None):
     """Build device indices and tail masks once per decode step across layers."""
+    if window:
+        # Mixed models keep full tables. Skip whole expired pages, then mask
+        # the expired part of the oldest surviving page.
+        drops = [max(0, n - window) // size for n in lengths]
+        tables = [t[d:] for t, d in zip(tables, drops, strict=True)]
+        lengths = [n - d * size for n, d in zip(lengths, drops, strict=True)]
     width = max(map(len, tables))
     # Use each row's own first page for masked placeholders.
     padded = [row + [row[0]] * (width - len(row)) for row in tables]
@@ -16,7 +22,10 @@ def read_tiles(tables, lengths, size, device):
     for start in range(0, width, stride):
         pages = ids[:, start:start + stride]
         n = pages.size(1) * size
-        invalid = torch.arange(n, device=device) + start * size >= ends
+        positions = torch.arange(n, device=device) + start * size
+        invalid = positions >= ends
+        if window:
+            invalid |= positions < ends - window
         yield pages.flatten(), invalid
 
 
