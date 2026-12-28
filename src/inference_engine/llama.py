@@ -1,4 +1,4 @@
-"""Shared Llama and Qwen2 decoder. No Transformers model or cache classes."""
+"""Shared Llama and Qwen decoder. No Transformers model or cache classes."""
 
 from dataclasses import dataclass
 
