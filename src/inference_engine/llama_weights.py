@@ -1,19 +1,18 @@
-"""Load single-file decoder safetensors without instantiating a reference model."""
+"""Load indexed or single-file decoder safetensors without instantiating a reference model."""
 
 import json
-from pathlib import Path
 
 import torch
-from huggingface_hub import hf_hub_download
 from safetensors import safe_open
 
 from inference_engine.architectures import parse_architecture
+from inference_engine.checkpoint_files import Checkpoint, Shards
 from inference_engine.llama import TransformerDecoder
 from inference_engine.precision import PRECISIONS
 from inference_engine.quantization import quantize_projections
 
 
-def load_decoder(name: str, *, local_files_only: bool = False,
+def load_decoder(name: str | Checkpoint, *, local_files_only: bool = False,
                  precision="fp32", awq_scales=None) -> TransformerDecoder:
     if precision not in PRECISIONS:
         raise ValueError("precision must be fp32, fp16, int8 or int4")
@@ -21,12 +20,10 @@ def load_decoder(name: str, *, local_files_only: bool = False,
     if awq_scales is not None and precision != "int4":
         raise ValueError("AWQ scales require int4 precision")
 
-    def resolve(filename):
-        if Path(name).is_dir():
-            return Path(name) / filename
-        return Path(hf_hub_download(name, filename, local_files_only=local_files_only))
-
-    config = resolve("config.json")
+    checkpoint = name if isinstance(name, Checkpoint) else Checkpoint(
+        name, local_files_only=local_files_only
+    )
+    config = checkpoint.config
     raw = json.loads(config.read_text())
     spec = parse_architecture(raw)
     if "native_int4" in raw:
@@ -34,15 +31,25 @@ def load_decoder(name: str, *, local_files_only: bool = False,
 
         if precision != "int4" or awq_scales is not None:
             raise ValueError("prequantized checkpoints require int4 precision without AWQ scales")
-        decoder = load_int4(spec, raw, resolve("model.safetensors"))
+        decoder = load_int4(spec, raw, checkpoint.weights)
         decoder.source_transformers_version = raw.get("transformers_version")
         return decoder
 
-    weights = resolve("model.safetensors")
+    weights = checkpoint.weights
     # Build shapes only. Avoid allocating a second, random set of weights.
     with torch.device("meta"):
         decoder = TransformerDecoder(spec)
     decoder.source_transformers_version = raw.get("transformers_version")
+    if isinstance(weights, Shards):
+        from inference_engine.stream_weights import stream_weights
+
+        scales = None
+        if awq_scales is not None:
+            from inference_engine.awq_file import load_scales
+
+            scales = load_scales(awq_scales, config, weights)
+        return stream_weights(decoder, weights, precision, scales=scales)
+
     state = {}
     with safe_open(weights, framework="pt", device="cpu") as source:
         for key in source.keys():
