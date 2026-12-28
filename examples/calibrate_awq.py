@@ -6,26 +6,21 @@ from pathlib import Path
 from time import perf_counter
 
 import torch
-from huggingface_hub import hf_hub_download
 from transformers import AutoTokenizer
 
 from inference_engine.awq import EXPONENTS, calibrate
 from inference_engine.awq_file import save_scales
+from inference_engine.checkpoint_files import Checkpoint
 from inference_engine.llama_weights import load_decoder
 
 
 def main(args):
-    def resolve(filename):
-        if Path(args.model).is_dir():
-            return Path(args.model) / filename
-        return Path(hf_hub_download(args.model, filename, local_files_only=args.offline))
-
     if args.output.exists():
         raise FileExistsError(args.output)
-    config, weights = resolve("config.json"), resolve("model.safetensors")
+    checkpoint = Checkpoint(args.model, local_files_only=args.offline)
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=args.offline,
                                               trust_remote_code=False)
-    model = load_decoder(config.parent)
+    model = load_decoder(checkpoint)
     tokens = tokenizer.encode(args.text.read_text(encoding="utf-8"), add_special_tokens=False)
     length = min(args.length, model.config.max_position_embeddings, len(tokens))
     if length < 1 or args.samples < 1:
@@ -35,7 +30,7 @@ def main(args):
     start = perf_counter()
     scales = calibrate(model, ids, clip=args.clip)
     elapsed = perf_counter() - start
-    save_scales(args.output, scales, config, weights)
+    save_scales(args.output, scales, checkpoint.config, checkpoint.weights)
     clips = [v for k, v in scales.items() if ".clip." in k]
     vectors = [v for k, v in scales.items() if ".clip." not in k]
     print(json.dumps(dict(model=args.model, samples=count, length=length, exponents=EXPONENTS,
