@@ -3233,3 +3233,90 @@ Raw samples for [Qwen3](benchmarks/flash_prefill_qwen3_m4.json) and
 python examples/benchmark_flash_prefill.py --offline --model Qwen/Qwen3-0.6B
 python examples/benchmark_flash_prefill.py --offline --model Qwen/Qwen2.5-0.5B-Instruct
 ```
+
+## 40. Fused QKV and gate/up projections
+
+A decoder block originally made seven linear calls. Query, key and value
+consume the same normalized input X. Gate and up consume another shared input
+Z. Stacking output rows changes these five calls into two wider ones. Attention
+output and MLP down still run separately, leaving four linear calls per block.
+
+```text
+[Q | K | V]   = X @ stack_rows(Wq, Wk, Wv).T + [bq | bk | bv]
+[gate | up]   = Z @ stack_rows(Wgate, Wup).T
+MLP output    = down(SiLU(gate) * up)
+```
+
+Fewer launches can help when each decode step handles only a few tokens.
+The number of learned weights and multiply-adds is unchanged. For Qwen3-0.6B,
+28 blocks save 84 linear calls per forward. A linear call can itself run
+several GPU kernels.
+
+The design follows the projection grouping in [vLLM's Llama](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/llama.py)
+and [SGLang's Qwen2](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/qwen2.py).
+Both use QKVParallelLinear and MergedColumnParallelLinear. Our version runs
+on one device. It keeps Qwen2 biases and splits QKV by actual head counts
+times head width. Equal thirds would misassign channels under grouped-query
+attention. Qwen3 still normalizes Q and K separately before rotation.
+
+### Loading and storage
+
+Enable `--fuse-projections` on the server or native CLI, or pass
+`scratch=True, fuse_projections=True` to TorchRunner.load. The default
+retains separate projections. [Packing](src/inference_engine/projections.py)
+runs once on the loaded native model before device transfer, after any
+streaming, calibration folding and quantization. Each group temporarily
+coexists with its replacement. The old modules are then released. This
+adds startup work and can turn memory-mapped weights into owned allocations.
+
+- FP32 and FP16 stack weight rows and optional biases. INT8 stacks codes
+  and per-output scales. INT4 joins packed bytes along dimension 0 and
+  [group, output, scale/center] metadata along dimension 1. No new rounding
+  or calibration is required.
+- The fused runtime state uses qkv_proj and gate_up_proj. The native INT4
+  exporter restores the original tensor names and shapes for strict reload.
+  Use the separate model for calibration and training.
+- [Metal RoPE and SwiGLU](src/inference_engine/decoder.metal) index the
+  combined projection storage directly. The tuple cache copies V once to
+  avoid retaining the entire QKV allocation. Static and paged caches already
+  write their own K/V storage.
+
+### M4 measurements
+
+The [benchmark](examples/benchmark_projections.py) loads the same checkpoint
+twice, once per layout, with FP16 activations, 16-token KV pages and
+`metal-decode`. Each run prefills 128 tokens per request and decodes 16
+fixed tokens. One warmup and six alternating measurements per mode use MPS
+synchronization. Medians exclude loading and packing. Decode counts tokens
+across the batch. Both layouts had equal state tensor bytes for each model.
+
+| Model | Batch | Prefill ms, separate → fused | Decode tokens/s, separate → fused | Decode gain |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B FP16 | 1 | 50.0 → 47.8 | 73.0 → 75.0 | 2.8% |
+| | 4 | 162.9 → 161.4 | 262.5 → 266.4 | 1.5% |
+| Qwen2.5-0.5B FP16 | 1 | 38.6 → 37.1 | 87.2 → 88.6 | 1.6% |
+| | 4 | 128.2 → 126.8 | 315.1 → 332.1 | 5.4% |
+| Qwen2.5-0.5B AWQ INT4 | 1 | 46.3 → 46.6 | 148.1 → 154.0 | 3.9% |
+| | 4 | 136.2 → 136.7 | 510.4 → 525.2 | 2.9% |
+
+In an initial run, Qwen2.5 INT4 batch-four prefill slowed by 22.6%.
+The combined 9,728 × 896 gate/up matrix takes 16.625 MiB to expand to
+FP16, pushing the projection past the 16 MiB unpack threshold into a slower
+tiled kernel. Fused projections now allow up to 17 MiB for this temporary.
+Separate projections retain the 16 MiB limit. INT4 prefill was still
+0.4–0.5% slower in the final run. Small changes may be timing noise.
+
+Top predictions matched at all 255 sampled positions across both batches
+and all three configurations, including the last prompt position per row.
+The largest mean KL divergence was 6.65e-7 nats. Wider quantized matrices
+can change kernel selection and rounding, so free-running outputs can differ.
+
+Raw samples for [Qwen3 FP16](benchmarks/projections_qwen3_m4.json),
+[Qwen2.5 FP16](benchmarks/projections_qwen2_m4.json) and
+[Qwen2.5 AWQ INT4](benchmarks/projections_qwen2_int4_m4.json).
+
+```sh
+python examples/benchmark_projections.py --offline --model Qwen/Qwen3-0.6B
+python examples/benchmark_projections.py --offline --model Qwen/Qwen2.5-0.5B-Instruct
+python examples/benchmark_projections.py --offline --model build/int4-v1/qwen2 --precision int4
+```
