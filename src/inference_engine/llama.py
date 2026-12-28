@@ -90,6 +90,9 @@ class TransformerDecoder(nn.Module):
         for index, layer in enumerate(self.layers):
             x, kv = layer(x, tables, None if past is None else past[index], offset, padding_mask)
             if use_cache and storage is None:
+                if past is None and layer.self_attn.qkv_proj is not None:
+                    # A V view would pin the entire QKV activation in the tuple cache.
+                    kv = (kv[0], kv[1].clone(memory_format=torch.contiguous_format))
                 present.append(kv)
         hidden = self.norm(x[:, -logits_to_keep:])
         weight = self.embed_tokens.weight if self.lm_head is None else self.lm_head.weight
