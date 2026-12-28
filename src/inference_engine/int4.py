@@ -6,6 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from inference_engine.int4_decode import decode
 from inference_engine.int4_prefill import prefill
 
 
@@ -36,6 +37,7 @@ class Int4Linear(nn.Module):
     """Each output row has an independent affine range per 32 input channels."""
 
     use_metal_prefill = True
+    use_metal_decode = True
 
     @classmethod
     def checkpoint_shell(cls, linear):
@@ -94,6 +96,13 @@ class Int4Linear(nn.Module):
     def forward(self, x):
         if x.dtype != torch.float16 or x.size(-1) != self.in_features:
             raise ValueError("INT4 projection expects matching FP16 input")
+        # Reuse packed weights across active requests. Keep short prompts and
+        # single-row decode on the original operator.
+        if (self.use_metal_decode and x.is_mps and x.ndim == 3 and x.size(1) == 1
+                and 2 <= x.size(0) <= 8 and self.in_features * self.out_features >= 512 * 1024):
+            y = decode(x, self.packed, self.metadata)
+            if y is not None:
+                return y if self.bias is None else y + self.bias
         if x.numel() and self.uses_metal():
             if self.use_metal_prefill and x.numel() >= 16 * self.in_features:
                 y = prefill(x, self.packed, self.metadata)
