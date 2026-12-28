@@ -39,6 +39,11 @@ class PagePool:
         self.free = list(reversed(range(self.count)))
         self.peak_pages = 0
         cfg = model.config
+        self.windows = tuple(layer.self_attn.window for layer in model.layers)
+        self.config = cfg
+        # Physical page IDs are shared by all layers. Only overwrite private
+        # slots if no global layer or prefix reader can still depend on them.
+        self.ring = self.windows[0] if not prefix_cache and len(set(self.windows)) == 1 else None
         shape = (self.count, self.size, 2, cfg.num_key_value_heads, cfg.head_dim)
         self.layers = [weight.new_empty(shape, dtype=dtype) for _ in model.layers]
         self.scales = [weight.new_empty((*shape[:-1], 1), dtype=torch.float32)
@@ -52,6 +57,8 @@ class PagePool:
         return len(self.free) + (len(self.prefix.idle) if self.prefix else 0)
 
     def pages(self, length):
+        if self.ring:
+            length = min(length, self.ring)
         return (length + self.size - 1) // self.size
 
     def grow(self, tables, ends):
@@ -76,6 +83,19 @@ class PagedLayer:
     metal: Callable | None = None
     scales: torch.Tensor | None = None
     allow_flash_prefill: bool = False
+    ring_prefill: bool = False
+
+    def append_window(self, key, value):
+        # Preserve earlier context before writing a chunk that can wrap
+        # multiple times. Only the final W real tokens enter persistent KV.
+        previous = self.context() if self.context_slots is not None else None
+        self.write(key, value)
+        if self.scales is not None:
+            key, value = (dequantize_kv(*quantize_kv(t)) for t in (key, value))
+        if previous is not None:
+            key = torch.cat((previous[0], key), dim=2)
+            value = torch.cat((previous[1], value), dim=2)
+        return key, value
 
     def context(self):
         # Right-align real KV histories. Masked placeholders repeat a valid
@@ -135,6 +155,8 @@ class PagedKVCache:
         if (model is not self.pool.model or batch != len(self.tables)
                 or any(t is None for t in self.tables)):
             raise ValueError("wrong model, batch or retired paged cache")
+        if self.pool.config is not model.config:
+            raise ValueError("create a new page pool after changing the attention window")
         weight = model.embed_tokens.weight
         layer = self.pool.layers[0]
         if weight.device != layer.device or weight.dtype != self.pool.activation_dtype:
@@ -156,21 +178,44 @@ class PagedKVCache:
         size = self.pool.size
         slots = []
         gather = None
-        for table, start, end in zip(self.tables, starts, ends, strict=True):
-            slots.extend(table[i // size] * size + i % size for i in range(start, end))
+        ring = self.pool.ring
+        stored = [min(n, ring) for n in sizes] if ring else sizes
+        for table, count, end in zip(self.tables, stored, ends, strict=True):
+            for i in range(end - count, end):
+                slot = i % ring if ring else i
+                slots.append(table[slot // size] * size + slot % size)
         if len(slots) != batch * width:
-            gather = torch.tensor([i * width + j for i, n in enumerate(sizes)
+            gather = torch.tensor([i * width + j for i, n in enumerate(stored)
                                    for j in range(width - n, width)], device=device)
         slots = torch.tensor(slots, device=device)
+        if ring and not decode:
+            # Only single-row chunked prefill has a previous private prefix.
+            previous = None
+            if starts[0] and ring > 1:
+                table = self.tables[0]
+                indices = [table[(i % ring) // size] * size + (i % ring) % size
+                           for i in range(max(0, starts[0] - ring + 1), starts[0])]
+                previous = torch.tensor([indices], device=device)
+            self._pending = ends
+            return [PagedLayer(x, slots, gather, (), previous, scales=scale,
+                               allow_flash_prefill=self.pool.attention != "torch", ring_prefill=True)
+                    for x, scale in zip(self.pool.layers, self.pool.scales, strict=True)]
+
+        # During one-token decode, paired K/V slots may be read in physical
+        # order. RoPE already encodes absolute positions before the write.
+        visible = [min(end, ring) for end in ends] if ring else ends
+        windows = (None,) * len(self.pool.layers) if ring else self.pool.windows
         if self.pool.attention == "metal" or (decode and self.pool.attention == "metal-decode"):
             from inference_engine.metal_attention import MetalPlan
 
-            plan = MetalPlan(self.pool, self.tables, ends, sizes, width, decode)
+            plans = {w: MetalPlan(self.pool, self.tables, visible, sizes, width, decode, w)
+                     for w in set(windows)}
             self._pending = ends
-            return [PagedLayer(x, slots, gather, (), None, plan, scale)
-                    for x, scale in zip(self.pool.layers, self.pool.scales, strict=True)]
+            return [PagedLayer(x, slots, gather, (), None, plans[w], scale)
+                    for x, scale, w in zip(self.pool.layers, self.pool.scales, windows, strict=True)]
 
-        tiles = tuple(read_tiles(self.tables, ends, size, device)) if decode else ()
+        tiles = {w: tuple(read_tiles(self.tables, visible, size, device, w)) if decode else ()
+                 for w in set(windows)}
         context = None
         if not decode and (any(starts) or layer.dtype == torch.int8):
             indices = []
@@ -179,9 +224,9 @@ class PagedKVCache:
                 indices.append([row[0]] * (max(ends) - end) + row)
             context = torch.tensor(indices, device=device)
         self._pending = ends
-        return [PagedLayer(x, slots, gather, tiles, context, scales=scale,
+        return [PagedLayer(x, slots, gather, tiles[w], context, scales=scale,
                            allow_flash_prefill=self.pool.attention == "metal-decode")
-                for x, scale in zip(self.pool.layers, self.pool.scales, strict=True)]
+                for x, scale, w in zip(self.pool.layers, self.pool.scales, windows, strict=True)]
 
     def commit(self, end):
         # Publish only after every layer and the output projection succeeded.
