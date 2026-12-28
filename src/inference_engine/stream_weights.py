@@ -2,13 +2,14 @@
 
 import torch
 
-from inference_engine.quantization import quantize_projections
+from inference_engine.moe import SparseMoE, feed_forwards
+from inference_engine.quantization import quantize_block, quantize_projections
 
 
 def _names(model, shards, packed):
     names = {}
     for key in shards.mapping:
-        target = key if packed else key.removeprefix("model.")
+        target = key if packed else model.config.tensor_name(key)
         if target in names:
             raise ValueError(f"duplicate parameter: {target}")
         names[target] = key
@@ -66,6 +67,21 @@ def stream_weights(model, shards, precision, *, scales=None, packed=False):
         _finish(model.embed_tokens, dtype)
 
     for index, layer in enumerate(model.layers):
+        if isinstance(layer.mlp, SparseMoE):
+            # A sparse block can exceed the size of the rest of a small model.
+            # Finish one expert before opening the next expert's tensors.
+            prefix = f"layers.{index}."
+            for path, module in (("input_layernorm", layer.input_layernorm),
+                                 ("post_attention_layernorm", layer.post_attention_layernorm),
+                                 ("mlp.gate", layer.mlp.gate), ("self_attn", layer.self_attn),
+                                 *feed_forwards(layer.mlp)):
+                _assign(module, prefix + path + ".", shards, names, packed)
+                if not packed:
+                    if precision in ("int4", "int8") and (
+                            path == "self_attn" or path.startswith("mlp.experts.")):
+                        quantize_block(module, precision)
+                    _finish(module, dtype)
+            continue
         _assign(layer, f"layers.{index}.", shards, names, packed)
         if not packed:
             if scales is not None:
