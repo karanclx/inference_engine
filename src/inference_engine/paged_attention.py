@@ -2,6 +2,8 @@
 
 import torch
 
+from inference_engine.kv_quantization import dequantize_kv
+
 
 def read_tiles(tables, lengths, size, device):
     """Build device indices and tail masks once per decode step across layers."""
@@ -18,7 +20,7 @@ def read_tiles(tables, lengths, size, device):
         yield pages.flatten(), invalid
 
 
-def paged_attention(q, storage, tiles):
+def paged_attention(q, storage, tiles, scales=None):
     """Read bounded groups of physical pages and merge softmax statistics."""
     batch, heads, _, dim = q.shape
     kv_heads = storage.size(-2)
@@ -28,6 +30,9 @@ def paged_attention(q, storage, tiles):
         # index_select returns a private tile. Clear stale values too, since
         # zero softmax mass times a recycled NaN would still result in NaN.
         tile = storage.index_select(0, ids).view(batch, -1, 2, kv_heads, dim)
+        if scales is not None:
+            scale = scales.index_select(0, ids).view(batch, -1, 2, kv_heads, 1)
+            tile = dequantize_kv(tile, scale)
         tile.masked_fill_(invalid[:, :, None, None, None], 0)
         k, v = tile.float().transpose(1, 3).unbind(2)
         scores = (queries @ k.transpose(-2, -1)) * (dim ** -0.5)
