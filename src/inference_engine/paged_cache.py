@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import torch
 
+from inference_engine.kv_quantization import cache_dtype, dequantize_kv, quantize_kv
 from inference_engine.paged_attention import read_tiles
 from inference_engine.prefix_cache import PrefixCache
 
@@ -12,32 +13,38 @@ from inference_engine.prefix_cache import PrefixCache
 class PagePool:
     """One worker owns this pool. Each page ID names the same slots in every layer."""
 
-    def __init__(self, model, capacity, page_size, *, prefix_cache=False, attention="torch"):
+    def __init__(self, model, capacity, page_size, *, prefix_cache=False, attention="torch",
+                 kv_cache_dtype="auto"):
         if (type(page_size) is not int or page_size < 1 or type(capacity) is not int
                 or capacity < page_size or capacity % page_size):
             raise ValueError("KV budget must be a positive multiple of a positive page size")
         if attention not in ("torch", "metal", "metal-decode"):
             raise ValueError("unknown paged attention backend")
         self.attention = attention
+        weight = model.embed_tokens.weight
+        self.activation_dtype = weight.dtype
+        self.kv_cache_dtype = kv_cache_dtype
+        dtype = cache_dtype(kv_cache_dtype, weight.dtype)
         if attention != "torch":
             from inference_engine.metal_attention import shaders
 
-            weight = model.embed_tokens.weight
             if (weight.device.type != "mps" or weight.dtype not in (torch.float16, torch.float32)
                     or model.config.head_dim not in (64, 128)):
                 raise ValueError("Metal attention requires MPS, FP16 or FP32 and head_dim of 64 or 128")
-            shaders(weight.dtype, model.config.head_dim)
+            shaders(weight.dtype, model.config.head_dim, dtype == torch.int8)
         self.prefix = PrefixCache(page_size) if prefix_cache else None
         self.model = model
         self.size = page_size
         self.count = capacity // page_size
         self.free = list(reversed(range(self.count)))
         self.peak_pages = 0
-        weight = model.embed_tokens.weight
         cfg = model.config
         shape = (self.count, self.size, 2, cfg.num_key_value_heads, cfg.head_dim)
-        self.layers = [weight.new_empty(shape) for _ in model.layers]
-        self.reserved_bytes = sum(x.numel() * x.element_size() for x in self.layers)
+        self.layers = [weight.new_empty(shape, dtype=dtype) for _ in model.layers]
+        self.scales = [weight.new_empty((*shape[:-1], 1), dtype=torch.float32)
+                       if dtype == torch.int8 else None for _ in model.layers]
+        self.reserved_bytes = (sum(x.nbytes for x in self.layers)
+                               + sum(x.nbytes for x in self.scales if x is not None))
 
     @property
     def available(self):
@@ -66,19 +73,29 @@ class PagedLayer:
     gather: torch.Tensor | None
     tiles: tuple
     context_slots: torch.Tensor | None
-    metal: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+    metal: Callable | None = None
+    scales: torch.Tensor | None = None
 
     def context(self):
         # Right-align real KV histories. Masked placeholders repeat a valid
         # slot from the same row, never an uninitialized or unrelated page.
         batch, width = self.context_slots.shape
         pairs = self.storage.flatten(0, 1).index_select(0, self.context_slots.flatten())
+        if self.scales is not None:
+            scales = self.scales.flatten(0, 1).index_select(0, self.context_slots.flatten())
+            pairs = dequantize_kv(pairs, scales)
         return pairs.view(batch, width, *pairs.shape[1:]).transpose(1, 3).unbind(2)
 
     def write(self, key, value):
         pairs = torch.stack((key.transpose(1, 2), value.transpose(1, 2)), dim=2).flatten(0, 1)
         if self.gather is not None:
             pairs = pairs.index_select(0, self.gather)
+        if self.scales is not None:
+            if self.metal is not None:
+                self.metal.write(pairs.contiguous(), self.slots, self.storage, self.scales)
+                return
+            pairs, scales = quantize_kv(pairs)
+            self.scales.flatten(0, 1).index_copy_(0, self.slots, scales)
         self.storage.flatten(0, 1).index_copy_(0, self.slots, pairs)
 
 
@@ -119,7 +136,7 @@ class PagedKVCache:
             raise ValueError("wrong model, batch or retired paged cache")
         weight = model.embed_tokens.weight
         layer = self.pool.layers[0]
-        if weight.device != layer.device or weight.dtype != layer.dtype:
+        if weight.device != layer.device or weight.dtype != self.pool.activation_dtype:
             raise ValueError("KV pool device or dtype changed")
         decode = self.length > 0 and (not self.chunked or self.length >= self.prompts[0])
         starts = self.lengths if self.length else self.starts
@@ -149,18 +166,20 @@ class PagedKVCache:
 
             plan = MetalPlan(self.pool, self.tables, ends, sizes, width, decode)
             self._pending = ends
-            return [PagedLayer(x, slots, gather, (), None, plan) for x in self.pool.layers]
+            return [PagedLayer(x, slots, gather, (), None, plan, scale)
+                    for x, scale in zip(self.pool.layers, self.pool.scales, strict=True)]
 
         tiles = tuple(read_tiles(self.tables, ends, size, device)) if decode else ()
         context = None
-        if not decode and any(starts):
+        if not decode and (any(starts) or layer.dtype == torch.int8):
             indices = []
             for table, end in zip(self.tables, ends, strict=True):
                 row = [table[i // size] * size + i % size for i in range(end)]
                 indices.append([row[0]] * (max(ends) - end) + row)
             context = torch.tensor(indices, device=device)
         self._pending = ends
-        return [PagedLayer(x, slots, gather, tiles, context) for x in self.pool.layers]
+        return [PagedLayer(x, slots, gather, tiles, context, scales=scale)
+                for x, scale in zip(self.pool.layers, self.pool.scales, strict=True)]
 
     def commit(self, end):
         # Publish only after every layer and the output projection succeeded.
