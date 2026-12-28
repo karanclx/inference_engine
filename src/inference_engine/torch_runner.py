@@ -97,8 +97,8 @@ class TorchRunner:
             if fuse_projections:
                 from inference_engine.projections import fuse_projections as pack
 
-                pack(model)
-            if model.config.model_type in ("qwen2", "qwen3", "mistral"):
+                pack(model, metal_experts=torch.device(device).type == "mps")
+            if model.config.model_type in ("qwen2", "qwen3", "mistral", "mixtral", "qwen3_moe"):
                 # Instruct checkpoints may stop on both end-of-turn and end-of-text.
                 from transformers import GenerationConfig
 
