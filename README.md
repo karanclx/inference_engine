@@ -1,6 +1,6 @@
 # Inference Engine
 
-A PyTorch inference engine with native Llama, Qwen2 and Qwen3 decoders. Follow a prompt from
+A PyTorch inference engine with native Llama, Mistral and Qwen decoders. Follow a prompt from
 an async request queue through the transformer to streamed tokens, then
 measure how batching and KV cache layout affect throughput.
 
@@ -23,8 +23,8 @@ on Apple Silicon or `--device cuda` with a CUDA-enabled PyTorch build.
 
 With `--scratch`, Transformers supplies the tokenizer and this project runs
 the decoder. Omit the flag to run the Hugging Face model instead. The custom
-loader supports dense Llama, Qwen2, Qwen2.5 and Qwen3 checkpoints with standard
-RoPE and full attention. It detects a single safetensors file or a
+loader supports dense Llama, Mistral, Qwen2, Qwen2.5 and Qwen3 checkpoints
+with standard RoPE and full, sliding or mixed attention. It detects a single safetensors file or a
 [sharded checkpoint](NOTES.md#33-streaming-sharded-safetensors) automatically.
 Pass the model directory or Hub ID to `--model`. Indexed INT4 loads pack
 one decoder block at a time to reduce peak CPU memory.
@@ -176,6 +176,14 @@ The first run uses dense storage. The second reserves 16 pages of 16 tokens
 each. When requests finish, the scheduler recycles their pages and keeps
 the remaining requests' KV data in place. Choose a token budget divisible
 by the page size.
+
+### Sliding-window attention
+
+The native decoder follows the checkpoint's [attention windows](NOTES.md#41-sliding-window-attention).
+With a uniform local window and prefix caching off, paged serving recycles
+old KV slots. Mixed layers and shared prefixes retain full storage.
+Use `--sliding-window 256` only to experiment with overriding every layer.
+It changes what the model can see and can change its answers.
 
 ### Accelerate attention on Apple Silicon
 
