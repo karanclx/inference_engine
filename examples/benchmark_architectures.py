@@ -49,8 +49,8 @@ def main(args):
     cpu = args.device == "cpu"
     precision = "fp32" if cpu else "fp16"
     attention = "torch" if cpu else "metal-decode"
-    names = {"hf": args.model} if cpu else {"llama": "HuggingFaceTB/SmolLM2-135M"}
-    names["qwen2"] = args.model
+    names = {"hf": args.model} if cpu else {"baseline": args.baseline}
+    names["native"] = args.model
     runners = {key: TorchRunner.load(
         name, device=args.device, precision=precision, local_files_only=args.offline,
         scratch=key != "hf", preallocate=key != "hf"
@@ -77,7 +77,7 @@ def main(args):
             medians={k: {m: median(r[m] for r in rows) for m in rows[0]} for k, rows in samples.items()},
             samples=samples,
         )
-    print(json.dumps(dict(config=vars(args), previous_commit="73bf64f", models=names,
+    print(json.dumps(dict(config=vars(args), models=names,
                           precision=precision, native_attention=attention, results=results,
                           torch=torch.__version__, transformers=transformers.__version__), indent=2))
 
@@ -86,6 +86,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("cpu", "mps"), default="cpu")
     parser.add_argument("--model", default="Qwen/Qwen2.5-0.5B-Instruct")
+    parser.add_argument("--baseline", default="HuggingFaceTB/SmolLM2-135M",
+                        help="native comparison checkpoint for MPS runs")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--length", type=int, default=64)
     parser.add_argument("--steps", type=int, default=16)
