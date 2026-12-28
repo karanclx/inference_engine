@@ -25,7 +25,7 @@ from inference_engine.text_generation import TextRequest
 from inference_engine.torch_runner import TorchRunner
 
 
-def make_runner():
+def make_runner(kv_cache_dtype="auto"):
     tokenizer = Tokenizer(models.WordLevel(
         {"<unk>": 0, "a": 1, "b": 2, "c": 3, "<eos>": 4}, unk_token="<unk>"
     ))
@@ -42,7 +42,7 @@ def make_runner():
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(42)
         model = LlamaDecoder(config).requires_grad_(False)
-    return TorchRunner("tiny", model, fast, preallocate=True)
+    return TorchRunner("tiny", model, fast, preallocate=True, kv_cache_dtype=kv_cache_dtype)
 
 
 class BatchTests(unittest.IsolatedAsyncioTestCase):
@@ -605,6 +605,13 @@ class PreemptionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.finish_reason, expected[-1].finish_reason)
             self.assertEqual(result.usage, {"prompt_tokens": expected[-1].prompt_tokens,
                                            "completion_tokens": len(expected)})
+
+    async def test_int8_preemption_matches_static_quantized_decode(self):
+        self.runner = make_runner("int8")
+        await self.compare(self.setup_engine(step=3), ["a", "b"], 14)
+        self.assertEqual(self.provider.pool.layers[0].dtype, torch.int8)
+        self.assertEqual(self.provider.preemptions, 1)
+        self.assertEqual(self.provider.resumptions, 1)
 
     async def test_simultaneous_growth_and_chunked_replay(self):
         await self.compare(self.setup_engine(step=3), ["a", "b"], 14)
