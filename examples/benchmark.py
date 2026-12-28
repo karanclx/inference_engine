@@ -22,6 +22,7 @@ def arguments():
     parser.add_argument("--speculative-tokens", type=int, help="verify up to K draft tokens")
     parser.add_argument("--draft-model", help="optional compatible scratch model instead of n-grams")
     parser.add_argument("--awq-scales", help="calibrated scale file for the INT4 target")
+    parser.add_argument("--kv-cache-dtype", choices=("auto", "int8"), default="auto")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--scratch", action="store_true", help="use the in-repo Llama decoder")
@@ -84,6 +85,8 @@ def arguments():
             parser.error("--batch-wait-ms must be finite and nonnegative")
     elif args.batch_tokens is not None or args.batch_wait_ms != 2.0:
         parser.error("configure --batch-size before setting batch limits")
+    if args.kv_cache_dtype == "int8" and not args.preallocate:
+        parser.error("INT8 KV cache requires --scratch --preallocate")
     if args.preallocate and (not args.scratch or args.no_cache):
         parser.error("--preallocate requires --scratch and caching")
     if not all(1 <= c <= args.requests for c in args.concurrency):
@@ -125,7 +128,7 @@ async def main(args):
             runner = await asyncio.to_thread(
                 TorchRunner.load, checkpoint, device=args.device,
                 use_cache=not args.no_cache, preallocate=args.preallocate,
-                awq_scales=args.awq_scales,
+                awq_scales=args.awq_scales, kv_cache_dtype=args.kv_cache_dtype,
                 precision=args.precision, local_files_only=args.offline, scratch=args.scratch,
             )
             if args.speculative_tokens:
