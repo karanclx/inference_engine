@@ -4,6 +4,8 @@ import torch
 from torch import nn
 
 from inference_engine.int4 import Int4Linear
+from inference_engine.metal_moe import ExpertBank, kernels
+from inference_engine.moe import SparseMoE, feed_forwards
 from inference_engine.quantization import Int8Linear
 
 
@@ -49,18 +51,27 @@ def merge(parts):
 
 
 @torch.no_grad()
-def fuse_projections(model):
+def fuse_projections(model, *, metal_experts=False):
     """Convert a loaded native decoder in place, one projection group at a time."""
     if model.training:
         raise ValueError("projection fusion requires an eval model")
     for layer in model.layers:
-        attn, mlp = layer.self_attn, layer.mlp
+        attn = layer.self_attn
         if attn.qkv_proj is None:
             attn.qkv_proj = merge((attn.q_proj, attn.k_proj, attn.v_proj))
             del attn.q_proj, attn.k_proj, attn.v_proj
-        if mlp.gate_up_proj is None:
-            mlp.gate_up_proj = merge((mlp.gate_proj, mlp.up_proj))
-            del mlp.gate_proj, mlp.up_proj
+        for _, mlp in feed_forwards(layer.mlp):
+            if mlp.gate_up_proj is None:
+                mlp.gate_up_proj = merge((mlp.gate_proj, mlp.up_proj))
+                del mlp.gate_proj, mlp.up_proj
+        group = layer.mlp
+        if (metal_experts and isinstance(group, SparseMoE)
+                and not isinstance(group.experts, ExpertBank) and kernels() is not None):
+            pair = group.experts[0].gate_up_proj
+            if (isinstance(pair, nn.Linear) and pair.weight.dtype == torch.half
+                    and not pair.in_features % 4 and not group.experts[0].width % 4
+                    and pair.weight.numel() * len(group.experts) < 2**31):
+                group.experts = ExpertBank(group.experts).eval()
     return model
 
 
@@ -71,14 +82,26 @@ def split_projection_state(model):
         layouts[f"layers.{i}.self_attn.qkv_proj"] = (
             ("q_proj", "k_proj", "v_proj"), layer.self_attn.qkv_sizes
         )
-        layouts[f"layers.{i}.mlp.gate_up_proj"] = (
-            ("gate_proj", "up_proj"), (model.config.intermediate_size,) * 2
-        )
+        if isinstance(layer.mlp, SparseMoE) and isinstance(layer.mlp.experts, ExpertBank):
+            layouts[f"layers.{i}.mlp.experts"] = None
+        for path, mlp in feed_forwards(layer.mlp):
+            layouts[f"layers.{i}.{path}.gate_up_proj"] = (
+                ("gate_proj", "up_proj"), (mlp.width,) * 2
+            )
     state = {}
     for key, tensor in model.state_dict().items():
         path, _, field = key.rpartition(".")
         if path not in layouts:
             state[key] = tensor
+            continue
+        if layouts[path] is None:
+            for i, weight in enumerate(tensor.unbind()):
+                if field == "gate_up":
+                    gate, up = weight.chunk(2, dim=0)
+                    state[f"{path}.{i}.gate_proj.weight"] = gate
+                    state[f"{path}.{i}.up_proj.weight"] = up
+                else:
+                    state[f"{path}.{i}.down_proj.weight"] = weight
             continue
         names, sizes = layouts[path]
         parent = path.rpartition(".")[0]
