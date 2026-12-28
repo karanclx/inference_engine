@@ -17,6 +17,46 @@ using storage_t = narrow_t;
 using storage_t = accum_t;
 #endif
 
+#ifdef INT8_KV
+#ifdef WIDE_HEAD
+using kv_t = char4;
+#else
+using kv_t = char2;
+#endif
+#define SCALE_ARG device const float* scales [[buffer(4)]],
+// One SIMD group owns one token, K or V, and KV head.
+kernel void store_int8(device const storage_t* pairs [[buffer(0)]],
+                       device const long* slots [[buffer(1)]],
+                       device kv_t* codes [[buffer(2)]],
+                       device float* scales [[buffer(3)]],
+                       device const uint* meta [[buffer(4)]],
+                       uint index [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    uint vectors = 2 * meta[1];
+    ulong dst = ulong(slots[index / vectors]) * vectors + index % vectors;
+    accum_t x = accum_t(pairs[ulong(index) * 32 + lane]);
+    accum_t mag = abs(x);
+    float peak = max(mag.x, mag.y);
+#ifdef WIDE_HEAD
+    peak = max(peak, max(mag.z, mag.w));
+#endif
+    float scale = max(simd_max(peak) / 127.0f, 1e-30f);
+    if (lane == 0) scales[dst] = scale;
+    codes[dst * 32 + lane] = kv_t(clamp(rint(x / scale), -127.0f, 127.0f));
+}
+#else
+using kv_t = storage_t;
+#define SCALE_ARG
+#endif
+
+inline accum_t read_kv(device const kv_t* kv, device const float* scales, ulong index) {
+#ifdef INT8_KV
+    return accum_t(kv[index]) * scales[index / 32];
+#else
+    return accum_t(kv[index]);
+#endif
+}
+
 // Metadata header: query heads, KV heads, page size, query width, row stride.
 // Each row: committed end including new keys, valid queries, physical page IDs.
 struct Accumulator {
@@ -25,7 +65,8 @@ struct Accumulator {
     accum_t weighted;
 };
 
-inline Accumulator attend(device const storage_t* kv, device const uint* row,
+inline Accumulator attend(device const kv_t* kv, device const float* scales,
+                          device const uint* row,
                           accum_t query, uint head, uint kv_heads, uint page_size,
                           uint end, uint lane, uint first, uint stride) {
     Accumulator a = {-MAXFLOAT, 0.0f, accum_t(0.0f)};
@@ -34,23 +75,27 @@ inline Accumulator attend(device const storage_t* kv, device const uint* row,
         ulong slot = ulong(page) * page_size + t % page_size;
         // KV storage is [page, token, key_or_value, kv_head, channel].
         ulong base = (slot * 2 * kv_heads + head) * 32 + lane;
-        float score = simd_sum(dot(query, accum_t(kv[base]))) * score_scale;
+        float score = simd_sum(dot(query, read_kv(kv, scales, base))) * score_scale;
         float peak = max(a.peak, score);
         float scale = exp(a.peak - peak);
         float w = exp(score - peak);
         a.mass = a.mass * scale + w;
-        a.weighted = a.weighted * scale + w * accum_t(kv[base + kv_heads * 32]);
+        a.weighted = a.weighted * scale + w * read_kv(kv, scales, base + kv_heads * 32);
         a.peak = peak;
     }
     return a;
 }
 
 kernel void causal_prefill(device const storage_t* q [[buffer(0)]],
-                           device const storage_t* kv [[buffer(1)]],
+                           device const kv_t* kv [[buffer(1)]],
                            device const uint* meta [[buffer(2)]],
                            device storage_t* out [[buffer(3)]],
+                           SCALE_ARG
                            uint index [[threadgroup_position_in_grid]],
                            uint lane [[thread_index_in_simdgroup]]) {
+#ifndef INT8_KV
+    device const float* scales = nullptr;
+#endif
     uint heads = meta[0], width = meta[3];
     uint b = index / (heads * width), h = index % heads, t = index / heads % width;
     device const uint* row = meta + 5 + b * meta[4];
@@ -77,7 +122,7 @@ kernel void causal_prefill(device const storage_t* q [[buffer(0)]],
         ulong slot = ulong(page) * meta[2] + key % meta[2];
         ulong base = (slot * 2 * meta[1] + head) * 32 + col;
         float score = 0;
-        for (uint i = 0; i < 8; ++i) score += dot(query[i], accum_t(kv[base + 4 * i]));
+        for (uint i = 0; i < 8; ++i) score += dot(query[i], read_kv(kv, scales, base + 4 * i));
         score += simd_shuffle_xor(score, 1);
         score += simd_shuffle_xor(score, 2);
         score = tile + team < end ? score * score_scale : -MAXFLOAT;
@@ -86,7 +131,7 @@ kernel void causal_prefill(device const storage_t* q [[buffer(0)]],
         float w = tile + team < end ? exp(score - next) : 0.0f;
         mass = mass * scale + w;
         for (uint i = 0; i < 8; ++i)
-            acc[i] = acc[i] * scale + w * accum_t(kv[base + meta[1] * 32 + 4 * i]);
+            acc[i] = acc[i] * scale + w * read_kv(kv, scales, base + meta[1] * 32 + 4 * i);
         peak = next;
     }
     float scale = exp(peak - simd_max(peak));
@@ -100,19 +145,23 @@ kernel void causal_prefill(device const storage_t* q [[buffer(0)]],
 }
 
 kernel void paged_decode(device const storage_t* q [[buffer(0)]],
-                         device const storage_t* kv [[buffer(1)]],
+                         device const kv_t* kv [[buffer(1)]],
                          device const uint* meta [[buffer(2)]],
                          device storage_t* out [[buffer(3)]],
+                         SCALE_ARG
                          uint index [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_simdgroup]],
                          uint part [[simdgroup_index_in_threadgroup]]) {
+#ifndef INT8_KV
+    device const float* scales = nullptr;
+#endif
     // Eight SIMD groups per query head, with one interleaved partition each.
     threadgroup float2 stats[8];
     threadgroup accum_t sums[256];
     device const uint* row = meta + 5 + (index / meta[0]) * meta[4];
     uint head = index % meta[0] / (meta[0] / meta[1]);
     ulong pos = ulong(index) * 32 + lane;
-    Accumulator a = attend(kv, row, accum_t(q[pos]), head, meta[1], meta[2], row[0], lane, part, 8);
+    Accumulator a = attend(kv, scales, row, accum_t(q[pos]), head, meta[1], meta[2], row[0], lane, part, 8);
     if (lane == 0) stats[part] = float2(a.peak, a.mass);
     sums[part * 32 + lane] = a.weighted;
     threadgroup_barrier(mem_flags::mem_threadgroup);
