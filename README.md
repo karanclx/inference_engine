@@ -24,7 +24,10 @@ on Apple Silicon or `--device cuda` with a CUDA-enabled PyTorch build.
 With `--scratch`, Transformers supplies the tokenizer and this project runs
 the decoder. Omit the flag to run the Hugging Face model instead. The custom
 loader supports dense Llama, Qwen2 and Qwen2.5 checkpoints with standard
-RoPE, full attention and one safetensors file.
+RoPE and full attention. It detects a single safetensors file or a
+[sharded checkpoint](NOTES.md#33-streaming-sharded-safetensors) automatically.
+Pass the model directory or Hub ID to `--model`. Indexed INT4 loads pack
+one decoder block at a time to reduce peak CPU memory.
 
 ### Serve the model locally
 
