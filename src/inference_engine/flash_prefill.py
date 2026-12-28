@@ -24,7 +24,7 @@ def kernels():
     return None
 
 
-def prefill(q, k, v, padding_mask=None):
+def prefill(q, k, v, padding_mask=None, window=None):
     """Read [B,H,T,D] tensors and return merged [B,T,H*D] or None."""
     batch, heads, length, dim = q.shape
     kv_heads, total = k.shape[1:3]
@@ -52,5 +52,6 @@ def prefill(q, k, v, padding_mask=None):
     # The unmasked path never dereferences the placeholder buffer.
     mask = q if padding_mask is None else padding_mask
     ops[dim](q, k, v, mask, out, heads, kv_heads, length, total, int(padding_mask is not None),
+             min(window, total) if window else total,
              threads=((length + 63) // 64 * 256, batch * heads), group_size=(256, 1))
     return out
