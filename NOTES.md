@@ -3136,3 +3136,100 @@ bundle from the earlier AWQ work.
 python examples/benchmark_int4_decode.py --offline --model Qwen/Qwen3-0.6B
 python examples/benchmark_int4_decode.py --offline --model build/int4-v1/qwen2
 ```
+
+## 39. FlashAttention-style prefill on Apple Silicon
+
+Prefill processes several queries at once. Our PyTorch path already limits
+each chunk to 128 queries, but it writes FP32 scores and probabilities for
+every visible key in that chunk. At 2,048 tokens and 16 query heads, the
+last score tensor alone takes 16 MiB for one request. This traffic repeats
+in every layer.
+
+The [Metal kernel](src/inference_engine/flash_prefill.metal) computes
+causal attention in 64-query by 32-key tiles. A group of 256 threads
+cooperatively stages K and V in 8 KiB of shared memory for 64-wide heads
+or 16 KiB for 128-wide heads. Eight SIMD groups each handle eight queries.
+They reuse the same K/V tile and multiply 8×8 matrix fragments. Each query
+head indexes its own KV group, so GQA needs no replicated heads.
+
+### Why online softmax works
+
+For one query, keep a running maximum m, denominator l and weighted value
+vector a. Initialize them to negative infinity, zero and zero. For a new
+tile of scaled, masked scores s, compute the following updates.
+
+```text
+m_new = max(m, max(s))
+c     = exp(m - m_new)
+p     = exp(s - m_new)
+l     = c * l + sum(p)
+a     = c * a + p @ V_tile
+m     = m_new
+```
+
+The factor c expresses all earlier contributions relative to the new
+maximum. Divide a by l once at the end. Entirely masked rows produce zero
+without evaluating infinity minus infinity. The maximum, sums and matrix
+accumulators use FP32. The second matrix multiply consumes FP16 weights,
+so small differences from the FP32 reference are expected. Attention still
+does quadratic arithmetic. The kernel avoids global score and probability
+buffers. Contiguous layout conversions and gathering an existing paged
+prefix can still allocate linear workspace.
+
+### Dispatch and cache behavior
+
+[GroupedAttention](src/inference_engine/llama_layers.py) writes KV before
+selecting the attention path. For Q new tokens and K total tokens, query i
+can see keys through K − Q + i, excluding left padding. This also handles
+a chunk following a cached prefix. Decode with one query keeps its existing
+path. The [launcher](src/inference_engine/flash_prefill.py) supports
+inference with FP16 Q/K/V on Apple Silicon and head widths 64 or 128.
+
+- Dense and static caches automatically try tiled prefill from 16 query
+  tokens. Set `use_flash_prefill = False` on each GroupedAttention to opt out.
+- With paged KV, select `--attention metal-decode`. The `torch` backend
+  retains PyTorch attention and `metal` keeps its existing direct page reads.
+  INT8 KV contexts dequantized to FP32 use the reference prefill path.
+- Unsupported shapes or unavailable shaders fall back to chunked PyTorch.
+
+The backend split draws on [vLLM's FlashAttention backend](https://github.com/vllm-project/vllm/blob/main/vllm/v1/attention/backends/flash_attn.py)
+and [SGLang's prefill and cache dispatch](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/attention/flashattention_backend.py).
+[MLX's matrix helpers](https://github.com/ml-explore/mlx/blob/main/mlx/backend/metal/kernels/steel/gemm/mma.h)
+document how Apple SIMD lanes map to fragment coordinates.
+
+### M4 measurements
+
+The [benchmark](examples/benchmark_flash_prefill.py) compares the previous
+chunked attention and the new kernel on one resident FP16 model with
+16-token KV pages and `metal-decode`. Timings cover the full prompt forward
+including KV writes and the final logit projection, excluding model loading,
+tokenization and decode. Each mode gets one warmup and four synchronized
+trials in alternating order. Values are medians on an M4 MacBook Air with
+PyTorch 2.16.
+
+| Model | Batch × tokens | Chunked ms | Tiled ms | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B | 1 × 64 | 29.4 | 28.5 | 1.03× |
+| | 1 × 256 | 97.5 | 90.6 | 1.08× |
+| | 1 × 1,024 | 430.5 | 369.1 | 1.17× |
+| | 1 × 2,048 | 1,113.7 | 862.3 | 1.29× |
+| | 4 × 256 | 368.3 | 331.0 | 1.11× |
+| Qwen2.5-0.5B-Instruct | 1 × 64 | 24.2 | 23.6 | 1.02× |
+| | 1 × 256 | 73.9 | 68.4 | 1.08× |
+| | 1 × 1,024 | 318.6 | 261.4 | 1.22× |
+| | 1 × 2,048 | 749.4 | 548.1 | 1.37× |
+| | 4 × 256 | 274.7 | 251.6 | 1.09× |
+
+An independent dense forward checked dispatch in every layer and compared
+the final 16 prompt positions per row. Top predictions agreed at 256/256
+positions and mean KL(chunked ‖ tiled) stayed below 1.3e-5 nats in every
+configuration. The prompts repeat short texts. These checks do not guarantee
+identical generation. Small timing differences on short prompts may be noise.
+
+Raw samples for [Qwen3](benchmarks/flash_prefill_qwen3_m4.json) and
+[Qwen2.5](benchmarks/flash_prefill_qwen2_m4.json) are included.
+
+```sh
+python examples/benchmark_flash_prefill.py --offline --model Qwen/Qwen3-0.6B
+python examples/benchmark_flash_prefill.py --offline --model Qwen/Qwen2.5-0.5B-Instruct
+```
