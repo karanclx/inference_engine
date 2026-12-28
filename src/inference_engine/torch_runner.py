@@ -70,9 +70,12 @@ class TorchRunner:
     def load(
         cls, name: str, *, device="cpu", use_cache=True, local_files_only=False, scratch=False,
         preallocate=False, precision="fp32", awq_scales=None, kv_cache_dtype="auto",
+        fuse_projections=False,
     ):
         """Load once at startup. Never execute custom repository code."""
         _check_kv(kv_cache_dtype, preallocate)
+        if fuse_projections and not scratch:
+            raise ValueError("projection fusion requires the scratch decoder")
         if preallocate and (not scratch or not use_cache):
             raise ValueError("preallocation requires a cached scratch decoder")
         if precision not in PRECISIONS or (precision != "fp32" and not scratch):
@@ -86,6 +89,10 @@ class TorchRunner:
 
             model = load_decoder(name, local_files_only=local_files_only, precision=precision,
                                  awq_scales=awq_scales)
+            if fuse_projections:
+                from inference_engine.projections import fuse_projections as pack
+
+                pack(model)
             if model.config.model_type in ("qwen2", "qwen3"):
                 # Instruct checkpoints may stop on both end-of-turn and end-of-text.
                 from transformers import GenerationConfig
