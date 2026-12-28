@@ -9,6 +9,8 @@ from torch.nn import functional as F
 
 
 MAX_WEIGHT_BYTES = 16 * 1024 * 1024
+# Qwen2.5-0.5B's combined gate/up needs 16.625 MiB for the FP16 temporary.
+FUSED_WEIGHT_BYTES = 17 * 1024 * 1024
 
 
 @lru_cache(maxsize=1)
@@ -28,21 +30,22 @@ def kernels():
     return None
 
 
-def strategy(rows, width, outputs):
+def strategy(rows, width, outputs, *, fused=False):
     # Both kernels read whole 32-channel groups. Keep index products in uint32.
     if (rows < 16 or width % 32 or outputs % 32
             or max(width * outputs, (rows + 31) * max(width, outputs)) >= 2**32):
         return None
-    if rows >= 128 and width * outputs * 2 <= MAX_WEIGHT_BYTES:
+    limit = FUSED_WEIGHT_BYTES if fused else MAX_WEIGHT_BYTES
+    if rows >= 128 and width * outputs * 2 <= limit:
         return "unpack"
     return "tiled"
 
 
-def prefill(x, packed, metadata):
+def prefill(x, packed, metadata, *, fused=False):
     """Return None for unsupported inputs. Bias is applied once by the caller."""
     k, n = x.size(-1), packed.size(0)
     rows = x.numel() // k
-    mode = strategy(rows, k, n)
+    mode = strategy(rows, k, n, fused=fused)
     if (mode is None or (x.ndim >= 3 and x.size(-2) == 1)
             or x.device.type != "mps" or x.dtype != torch.float16
             or packed.device != x.device or metadata.device != x.device
