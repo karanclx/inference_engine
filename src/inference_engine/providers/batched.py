@@ -69,6 +69,9 @@ class DynamicBatchProvider(PyTorchProvider):
                 self._schema_compiler = await asyncio.to_thread(build)
         return await asyncio.to_thread(self._schema_compiler.cursor, schema)
 
+    def _fits_kv(self, tokens):
+        return tokens <= self.max_batch_tokens
+
     async def stream(
         self, request: InferenceRequest, model: ModelSpec
     ) -> AsyncGenerator[str | ProviderResult, None]:
@@ -85,7 +88,7 @@ class DynamicBatchProvider(PyTorchProvider):
             limit = choice.longest
         if not ids or len(ids) + limit > self.runner.context:
             raise PromptLimitError("invalid token budget for this model's context window")
-        if len(ids) + limit - 1 > self.max_batch_tokens:
+        if not self._fits_kv(len(ids) + limit - 1):
             raise PromptLimitError("request exceeds the batch KV budget")
 
         schema = None
