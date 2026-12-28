@@ -3003,3 +3003,60 @@ command, use a Qwen2.5 bundle exported with clipped AWQ as in sections
 python examples/benchmark_int4_prefill.py --offline --model Qwen/Qwen3-0.6B
 python examples/benchmark_int4_prefill.py --offline --model build/int4-v1/qwen2
 ```
+
+## 37. Fused Metal decoder operations
+
+After accelerating INT4 projections, we still launched multiple GPU operations
+per layer for normalization, rotary embeddings and gating. During single-token
+decode the tensors are small. Dispatching each step and writing intermediate
+tensors can cost a significant fraction of the work.
+
+[decoder.metal](src/inference_engine/decoder.metal) implements three kernels.
+
+- **RMSNorm** assigns one 32-lane SIMD group to each row. Lanes read four
+  channels at a time and reduce squares in FP32. Each lane applies the shared
+  inverse RMS, rounds to FP16 and multiplies by the learned gain.
+- **Q/K rotation** maps each SIMD group to a token and a query or key head.
+  Qwen3 first normalizes each head with its own projection's shared gain.
+  Llama and Qwen2 skip that step. The kernel pairs channel i with i + D/2,
+  selects the token's cosine and sine, and writes directly in [B,H,T,D]
+  order. A shared table uses t. Unequal prompt lengths need the table for
+  (batch row, t) because the same storage slot can have different positions.
+  Keys enter the KV cache after rotation, so cached keys are never rotated twice.
+- **SwiGLU** consumes the separate gate and up projections, evaluates SiLU
+  using FP32 arithmetic and multiplies its FP16 result by the up value.
+  The down projection now reads the gated tensor without a separate SiLU buffer.
+
+The fusion boundaries follow [SGLang's Qwen3 Q/K normalization and RoPE](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/qwen3.py)
+and [vLLM's SiLU and multiply](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/activation.py).
+Our kernels use the existing projection layout and PyTorch's MPS shader API.
+[Dispatch](src/inference_engine/metal_decoder.py) requires FP16 inference on
+Apple Silicon with compatible contiguous buffers and zero storage offsets.
+Rotation handles 64- and 128-channel heads. Each operation can independently
+fall back to [PyTorch](src/inference_engine/llama_layers.py).
+
+### Measurements
+
+Apple M4 MacBook Air, PyTorch 2.16, FP16 weights and KV, 16-token pages,
+Metal decode attention. Same resident model, 128 prompt tokens per row and
+24 fixed decode steps. One warmup per mode, then six alternating trials per
+mode with MPS synchronization. Medians below compare eager → fused. Throughput
+counts tokens across the whole batch.
+
+| Model | Batch | Prefill ms | Decode tokens/s | Decode gain |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B | 1 | 60.4 → 51.9 | 68.7 → 75.3 | 9.7% |
+| Qwen3-0.6B | 4 | 205.0 → 172.2 | 246.9 → 272.8 | 10.5% |
+| Qwen2.5-0.5B-Instruct | 1 | 41.9 → 39.7 | 82.7 → 87.6 | 6.0% |
+| Qwen2.5-0.5B-Instruct | 4 | 142.4 → 133.9 | 309.6 → 326.8 | 5.6% |
+
+The separate batch-one check matched top-1 at 24/24 positions per model.
+Mean KL(eager ‖ fused) was 5.02e-7 nats for [Qwen3](benchmarks/fused_ops_qwen3_m4.json)
+and 1.06e-6 for [Qwen2.5](benchmarks/fused_ops_qwen2_m4.json). Floating-point
+reduction order can change logits. These short teacher-forced checks cannot
+guarantee identical free-running generations or speedups on other hardware.
+
+```sh
+python examples/benchmark_fused_ops.py --offline --model Qwen/Qwen3-0.6B
+python examples/benchmark_fused_ops.py --offline --model Qwen/Qwen2.5-0.5B-Instruct
+```
