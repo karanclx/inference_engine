@@ -24,9 +24,9 @@ class PagePool:
 
             weight = model.embed_tokens.weight
             if (weight.device.type != "mps" or weight.dtype not in (torch.float16, torch.float32)
-                    or model.config.head_dim != 64):
-                raise ValueError("Metal attention requires MPS, FP16 or FP32 and head_dim=64")
-            shaders(weight.dtype)
+                    or model.config.head_dim not in (64, 128)):
+                raise ValueError("Metal attention requires MPS, FP16 or FP32 and head_dim of 64 or 128")
+            shaders(weight.dtype, model.config.head_dim)
         self.prefix = PrefixCache(page_size) if prefix_cache else None
         self.model = model
         self.size = page_size
