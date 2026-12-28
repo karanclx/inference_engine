@@ -20,7 +20,7 @@ from inference_engine.speculative import NGramDraft, SpeculationStats, Speculati
 from inference_engine.torch_runner import TorchRunner
 
 
-def runner(seed=1, layers=2):
+def runner(seed=1, layers=2, kv_cache_dtype="auto"):
     tokenizer = Tokenizer(models.WordLevel(
         {"<unk>": 0, "a": 1, "b": 2, "c": 3, "d": 4, "e": 5}, unk_token="<unk>"
     ))
@@ -35,7 +35,7 @@ def runner(seed=1, layers=2):
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
         model = LlamaDecoder(spec).requires_grad_(False)
-    return TorchRunner("tiny", model, fast, preallocate=True)
+    return TorchRunner("tiny", model, fast, preallocate=True, kv_cache_dtype=kv_cache_dtype)
 
 
 class SpeculativeTests(unittest.TestCase):
@@ -77,6 +77,14 @@ class SpeculativeTests(unittest.TestCase):
         self.assertEqual(stats.accepted, stats.proposed)
         self.assertEqual(stats.bonus, 3)
         self.assertEqual(stats.draft_forwards, 9)
+
+    def test_int8_rollback_matches_quantized_target(self):
+        target = runner(kv_cache_dtype="int8")
+        draft = runner(29, 1, kv_cache_dtype="int8")
+        stats = SpeculationStats()
+        steps = list(SpeculativeRunner(target, 5, draft).tokens("a c b", 40, stats=stats))
+        self.assertGreater(stats.corrections, 0)
+        self.assertEqual(steps, list(target.tokens("a c b", 40)))
 
     def test_smaller_draft_rollback_matches_full_stream(self):
         spec = SpeculativeRunner(self.target, 5, runner(29, 1))
