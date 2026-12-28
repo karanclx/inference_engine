@@ -3409,3 +3409,105 @@ Raw results for [Qwen3](benchmarks/sliding_window_qwen3_m4.json) and
 python examples/benchmark_sliding_window.py --offline --model Qwen/Qwen3-0.6B
 python examples/benchmark_sliding_window.py --offline --model Qwen/Qwen2.5-0.5B-Instruct
 ```
+
+## 42. Mixture of experts
+
+A dense decoder applies the same SwiGLU to every token. A sparse block
+learns E SwiGLUs and a router. For token x, compute the router logits,
+take an FP32 softmax, and keep the k largest probabilities. If the checkpoint
+requests renormalization, divide the retained weights by their sum.
+
+```text
+p = softmax(router(x))
+S = top_k_indices(p)
+y = sum(weight[i] * expert[i](x) for i in S)
+```
+
+The residual connection, attention and KV layout stay the same. Increasing E
+at fixed k adds capacity without a proportional increase in active MLP
+arithmetic per token. All experts still occupy memory. Different tokens can
+choose different subsets, so a batch may activate every expert.
+
+### From a checkpoint to the forward pass
+
+- [Architecture parsing](src/inference_engine/architectures.py) supports
+  Qwen3-MoE and Mixtral. Qwen3-MoE can interleave dense layers using
+  decoder_sparse_step and mlp_only_layers. Mixtral renormalizes the selected
+  probabilities. Its w1, w2 and w3 map to gate, down and up respectively.
+  The router gate and each expert's SwiGLU gate perform different operations.
+- [Indexed loading](src/inference_engine/stream_weights.py) assigns and
+  finishes one expert at a time. INT8 and INT4 weight conversion covers
+  attention and each expert while retaining floating-point routers. Native
+  INT4 export restores separate projection names, including fused experts.
+  Dense AWQ calibration does not cover MoE. Use per-expert safetensors
+  in the supported Hugging Face layout or the native INT4 format.
+- [Portable dispatch](src/inference_engine/moe.py) sorts the T × k assignments
+  by expert. Assignment a belongs to token floor(a / k). Each active expert
+  runs once per routing chunk on its own rows. An inverse scatter restores
+  assignment order before FP32 weighted reduction. No tokens are dropped.
+  A chunk targets at most 4,194,304 elements per expanded hidden tensor.
+  One-token dispatch skips sorting. Both paths need a host read of routing
+  information to issue the selected PyTorch calls.
+- [Indexed Metal execution](src/inference_engine/metal_moe.py) activates for
+  eligible MPS FP16 weights with projection fusion and 1–8 routed token rows.
+  A bank stacks each layer's fused gate/up weights and down weights by expert.
+  [Two kernels](src/inference_engine/moe.metal) read the top-k IDs directly.
+  The first projects selected rows and applies SwiGLU. The second performs
+  down projection and sums the selected outputs with FP32 router weights.
+  Prefill uses grouped matrix multiplies for larger chunks. Grouped dispatch
+  also handles quantized experts. All execution is single-device. There is
+  no expert offload, cross-device dispatch or shared-expert branch.
+
+The design draws on [vLLM's Qwen3-MoE implementation](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/qwen3_moe.py)
+for separating router and expert computation and [SGLang's Qwen3-MoE implementation](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/qwen3_moe.py)
+for explicit top-k selection and checkpoint-dependent renormalization.
+
+### M4 benchmark
+
+The [benchmark](examples/benchmark_moe.py) uses seeded random weights and
+token IDs. It requires no model download. Each decoder has eight layers,
+hidden width 512, eight query heads, two KV heads and a 4,096-token vocabulary.
+The sparse model selects two of eight width-512 experts. Compare two dense
+SwiGLU widths to separate active compute from total capacity.
+
+- Width 1,024 matches the sum of the two active expert widths.
+- Width 4,096 matches all eight expert widths. The sparse model adds
+  32,768 router parameters.
+- Exhaustive MoE uses the same router and weights as sparse MoE. It evaluates
+  all eight experts on every token before selecting the top two results.
+  Only the MoE variants are expected to agree numerically.
+
+Apple M4 MacBook Air, FP16, fused projections, 16-token paged KV and Metal
+decode. One warmup, then six synchronized runs in alternating order. Each
+run prefills 128 tokens per row and decodes 16 fixed steps. Values are
+medians. Throughput counts tokens across the batch.
+
+| Decoder | Parameters | Prefill ms B=1 / B=4 | Decode tokens/s B=1 / B=4 |
+| --- | ---: | ---: | ---: |
+| Dense, matched active width | 22.03M | 2.87 / 8.05 | 696.8 / 2,502.2 |
+| Dense, matched total width | 59.78M | 6.34 / 22.16 | 451.4 / 1,632.5 |
+| Exhaustive MoE | 59.81M | 10.06 / 30.22 | 357.6 / 1,193.0 |
+| Portable sparse MoE | 59.81M | 7.59 / 14.98 | 261.3 / 824.2 |
+| Sparse MoE with indexed Metal decode | 59.81M | 7.60 / 14.94 | 657.4 / 1,990.8 |
+
+The portable dispatch saved prefill work but was slower than exhaustive
+decode on this small model. Avoiding the host routing round trip raised
+decode throughput by 2.52× at B=1 and 2.42× at B=4 over portable routing.
+The smaller dense model remained fastest. At comparable total capacity,
+indexed decode was 45.6% and 21.9% faster than dense, while single-request
+prefill took longer. These timings cannot predict a large pretrained model's
+throughput or quality.
+
+[Raw samples](benchmarks/moe_m4.json) include the dispatch counts and a
+separate cached-logit check. Portable routing matched 720/720 exhaustive
+top predictions and indexed Metal matched 719/720. The largest absolute
+logit difference was 0.001953125. FP16 reduction order can change near ties.
+[Checkpoint tests](tests/test_moe.py) use small randomly initialized Hugging
+Face models to verify logits, sparse execution, caches and INT4 round trips.
+[Metal tests](tests/test_metal_moe.py) cover device indexing and fallback.
+
+```sh
+python examples/benchmark_moe.py --device mps
+python examples/benchmark_moe.py --device cpu --repeats 2
+inference-serve --model /path/to/local-moe --offline --device mps --precision fp16 --fuse-projections
+```
