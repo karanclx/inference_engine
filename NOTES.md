@@ -2239,7 +2239,8 @@ on this checkpoint. Sampling settings remain controlled by each request.
 
 Supported checkpoints use dense full attention, standard split-half RoPE,
 SiLU and either single-file or indexed safetensors. Active sliding windows,
-scaled RoPE, MoE, Qwen3 and multimodal variants remain outside this loader. Metal attention requires 64-wide heads. Use PyTorch
+scaled RoPE, MoE and multimodal variants remain outside this loader.
+[Section 34](#34-native-qwen3) extends Metal attention to 128-wide heads alongside 64. Use PyTorch
 attention for other supported head dimensions.
 
 ### Correctness
@@ -2706,3 +2707,97 @@ changed direction across runs. These are locally resharded models with
 warm filesystem caches. Hub download time and larger models were not
 measured. Raw [SmolLM2](benchmarks/shards_smollm2_m4.json) and
 [Qwen](benchmarks/shards_qwen2_m4.json) samples include pre-load peaks.
+
+## 34. Native Qwen3
+
+The existing decoder already implements grouped-query attention, SwiGLU,
+RoPE and pre-norm residual blocks. Dense Qwen3 changes the projection
+geometry and adds learned query and key normalization. The engine selects
+`Qwen3Spec` from `model_type=qwen3`. Transformers supplies the tokenizer,
+generation settings and an independent test oracle. The forward pass uses
+the project's PyTorch layers.
+
+### Inside one block
+
+For the [Qwen3-0.6B configuration](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/config.json)
+the residual stream is 1,024 channels. There are 16 query heads, eight KV
+heads and 128 channels per head. Computing head width as 1,024 / 16
+would give 64, silently halving the intended attention width.
+
+1. After the input RMSNorm, bias-free Q, K and V projections produce
+   widths 2,048, 1,024 and 1,024 respectively. Each KV head serves two
+   query heads.
+2. Normalize each query and key over its own 128 channels. Each projection
+   has one learned 128-element gain shared across heads. Use FP32 for the
+   mean square, then apply the gain in model precision. Leave V unchanged.
+3. Apply RoPE after normalization. A learned gain can differ across the
+   two components of a rotation pair, so swapping the order changes logits.
+   Cache the rotated K and unmodified V. Score attention with
+   `Q Kᵀ / sqrt(128)`. The output projection maps 2,048 channels back to
+   1,024 for residual addition.
+4. Preserve Qwen2's projection biases and Llama's original path. The new
+   RMSNorm gains stay floating point in INT8, INT4 and AWQ. The checkpoint
+   loader and native packed format reconstruct them from the model type.
+
+The [vLLM Qwen3 implementation](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/qwen3.py)
+informed explicit attention widths and per-head gains. [SGLang's Qwen3 implementation](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/qwen3.py)
+informed the normalization and rotary ordering. Our Metal kernels specialize
+by dtype and head width. Each of 32 SIMD lanes handles two channels for
+width 64 or four for width 128. Both use FP32 accumulation and the
+corresponding inverse square root. Other supported head widths use
+`--attention torch`.
+
+At FP16, one token's KV costs 28 layers × 2 tensors × 8 heads × 128
+channels × 2 bytes = 112 KiB. A 4,096-token page pool reserves 448 MiB
+for KV alone. Weight-only INT4 leaves that budget unchanged.
+
+### Scope and verification
+
+This path supports dense, bias-free full attention and standard split-half
+RoPE. Qwen3 MoE, multimodal variants, scaled RoPE and sliding attention
+remain unsupported. The server uses the checkpoint's chat template and
+normal text stream. It does not split reasoning into a separate API field.
+
+The [offline tests](tests/test_qwen3.py) exercise deliberately different
+query and key gains, wider attention, tied and untied sharded checkpoints,
+prefix hits with ragged batches, cached decode, quantization, clipping and
+packed reloads. [Metal tests](tests/test_metal.py) cover partial pages and
+both FP16 and FP32 with 128-wide heads.
+
+On the [public 0.6B checkpoint](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca),
+the [CPU FP32 comparison](benchmarks/qwen3_parity.json) checked 28 block
+outputs on each of three prompts. All 36 greedy token IDs and decoded text
+matched Transformers. The largest absolute block error was 0.000580.
+Prefill and cached logits each differed by at most 0.000054.
+
+The local FP16 Metal chat smoke test returned HTTP 200 with
+`finish_reason="stop"` after 14 generated tokens. The runner loaded both
+stop IDs, 151645 and 151643, from the checkpoint generation config.
+
+### M4 benchmark
+
+PyTorch 2.16.0 and Transformers 4.57.6. One warm-up and four alternating
+timed runs per batch size with 64 prompt tokens and 16 greedy decode
+steps. Medians show prefill milliseconds and aggregate decode tokens/s.
+Timing includes token selection and excludes model loading and tokenization.
+
+| Path | B1 prefill ms | B1 tok/s | B4 prefill ms | B4 tok/s |
+|---|---:|---:|---:|---:|
+| CPU FP32 Transformers Qwen3-0.6B | 107.1 | 24.9 | 244.9 | 46.2 |
+| CPU FP32 native Qwen3-0.6B | 113.2 | 23.3 | 238.4 | 39.2 |
+| MPS FP16 native Qwen2.5-0.5B-Instruct | 26.3 | 77.8 | 75.4 | 292.5 |
+| MPS FP16 native Qwen3-0.6B | 35.4 | 64.3 | 109.2 | 234.5 |
+
+The [CPU comparison](benchmarks/qwen3_cpu_m4.json) uses identical weights
+with Transformers' own cache versus native paged KV. The native decoder
+trailed Transformers by 6% on single-stream decode and 15% at batch four.
+The [MPS comparison](benchmarks/qwen3_mps_m4.json) uses PyTorch prefill and
+fused Metal decode for both models. It shows the cost of switching models
+in this engine. Their sizes, head widths and KV geometry differ, so it
+cannot isolate the cost of query and key normalization.
+
+```sh
+python examples/verify_llama.py --offline --model Qwen/Qwen3-0.6B --preallocate --max-tokens 12 --json
+python examples/benchmark_architectures.py --offline --model Qwen/Qwen3-0.6B --device cpu --repeats 4
+python examples/benchmark_architectures.py --offline --model Qwen/Qwen3-0.6B --device mps --baseline Qwen/Qwen2.5-0.5B-Instruct --repeats 4
+```
