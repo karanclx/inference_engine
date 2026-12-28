@@ -50,6 +50,22 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         self.runner = make_runner()
         self.registry = ModelRegistry([ModelSpec("chat", "local", "tiny", 8)])
 
+    async def test_window_admits_prompts_longer_than_the_page_pool(self):
+        self.runner.model.set_sliding_window(5)
+        provider = ContinuousBatchProvider(
+            self.runner, page_size=4, max_batch_tokens=16, max_step_tokens=7,
+            max_batch_size=2, preempt=True, wait_ms=1,
+        )
+        engine = self.engine(provider)
+        prompts = ["a b " * 19, "b c " * 14]
+        responses = await asyncio.gather(*[
+            engine.infer(InferenceRequest("chat", prompt, max_tokens=8)) for prompt in prompts
+        ])
+        for response, prompt in zip(responses, prompts, strict=True):
+            self.assertEqual(response.output, "".join(t.text for t in self.runner.tokens(prompt, 8)))
+        self.assertLessEqual(provider.pool.peak_pages, 4)
+        self.assertEqual(provider.pool.available, provider.pool.count)
+
     def test_overlapping_choices_allow_eos_only_at_terminal(self):
         for selection, expected in [(4, 4), (2, 2)]:
             cursor = ChoiceCursor(self.runner, ("a", "a b"), 2)
