@@ -7,8 +7,8 @@ import platform
 import torch
 
 
-@lru_cache(maxsize=4)
-def shaders(dtype=torch.float32, dim=64):
+@lru_cache(maxsize=8)
+def shaders(dtype=torch.float32, dim=64, int8_kv=False):
     if (platform.machine() != "arm64" or not torch.backends.mps.is_available()
             or not hasattr(torch.mps, "compile_shader")):
         raise RuntimeError("Metal attention requires Apple Silicon and torch.mps.compile_shader")
@@ -21,6 +21,8 @@ def shaders(dtype=torch.float32, dim=64):
         source = "#define WIDE_HEAD 1\n" + source
     if dtype == torch.float16:
         source = "#define HALF_STORAGE 1\n" + source
+    if int8_kv:
+        source = "#define INT8_KV 1\n" + source
     lib = torch.mps.compile_shader(source)
     for kernel, size in ((lib.causal_prefill, 32), (lib.paged_decode, 256)):
         if kernel.thread_execution_width != 32 or kernel.max_threads_per_threadgroup < size:
@@ -48,22 +50,48 @@ class MetalPlan:
         self.meta = torch.tensor(data, device=self.device, dtype=torch.int32)
         self.shape = (len(tables), heads, width, dim)
         self.storage_shape = (pages, size, 2, kv_heads, dim)
-        self.dtype = pool.layers[0].dtype
-        library = shaders(self.dtype, dim)
+        self.dtype = pool.activation_dtype
+        self.storage_dtype = pool.layers[0].dtype
+        quantized = self.storage_dtype == torch.int8
+        library = shaders(self.dtype, dim, quantized)
+        self.writer = library.store_int8 if quantized else None
         self.kernel = library.paged_decode if decode else library.causal_prefill
         self.group = 256 if decode else 32
 
-    def __call__(self, q, storage):
-        if (q.shape != self.shape or storage.shape != self.storage_shape
-                or q.device != self.device or storage.device != self.device
-                or q.dtype != self.dtype or storage.dtype != self.dtype
+    def write(self, pairs, slots, storage, scales):
+        if (self.writer is None or slots.ndim != 1 or slots.dtype != torch.int64
+                or pairs.shape != (slots.numel(), *self.storage_shape[2:])
+                or pairs.dtype != self.dtype or pairs.device != self.device
+                or slots.device != self.device or not pairs.is_contiguous()
+                or not slots.is_contiguous() or pairs.storage_offset() or slots.storage_offset()):
+            raise ValueError("incompatible Metal KV write inputs")
+        self._check_storage(storage, scales)
+        groups = pairs.size(0) * 2 * self.storage_shape[3]
+        self.writer(pairs, slots, storage, scales, self.meta,
+                    threads=groups * 32, group_size=32)
+
+    def _check_storage(self, storage, scales):
+        if (storage.shape != self.storage_shape or storage.device != self.device
+                or storage.dtype != self.storage_dtype
                 or not storage.is_contiguous() or storage.storage_offset()):
             raise ValueError("incompatible Metal attention buffers")
+        if self.writer is not None and (
+            scales is None or scales.shape != (*self.storage_shape[:-1], 1)
+            or scales.dtype != torch.float32 or scales.device != self.device
+            or not scales.is_contiguous() or scales.storage_offset()
+        ):
+            raise ValueError("incompatible Metal KV scales")
+
+    def __call__(self, q, storage, scales=None):
+        if q.shape != self.shape or q.device != self.device or q.dtype != self.dtype:
+            raise ValueError("incompatible Metal attention buffers")
+        self._check_storage(storage, scales)
         batch, heads, width, dim = self.shape
         output = q.new_empty((batch, width, heads * dim))
         query = q.contiguous()
         if query.storage_offset():
             query = query.clone()
-        self.kernel(query, storage, self.meta, output,
+        extra = (scales,) if self.writer is not None else ()
+        self.kernel(query, storage, self.meta, output, *extra,
                     threads=batch * heads * width * self.group, group_size=self.group)
         return output
