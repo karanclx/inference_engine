@@ -46,8 +46,9 @@ class GroupedAttention(nn.Module):
     fused_ops = True
     use_flash_prefill = True
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, index=0):
         super().__init__()
+        self.window = cfg.window_for(index)
         self.dim = cfg.head_dim
         self.groups = cfg.num_attention_heads // cfg.num_key_value_heads
         q_width = cfg.num_attention_heads * self.dim
@@ -85,13 +86,16 @@ class GroupedAttention(nn.Module):
         if packed is None:
             v = heads(self.v_proj(x))
         if isinstance(past, PagedLayer):
-            past.write(k, v)
+            if past.ring_prefill:
+                k, v = past.append_window(k, v)
+            else:
+                past.write(k, v)
             if past.metal is not None:
                 return self.o_proj(past.metal(q, past.storage, past.scales)), None
             if past.tiles:
                 context = paged_attention(q, past.storage, past.tiles, past.scales)
                 return self.o_proj(context.reshape(batch, 1, -1)), None
-            if past.context_slots is not None:
+            if past.context_slots is not None and not past.ring_prefill:
                 k, v = past.context()
         elif isinstance(past, LayerBuffer):
             k, v = past.append(offset, k, v)
@@ -100,9 +104,16 @@ class GroupedAttention(nn.Module):
             v = torch.cat((past[1], v), dim=2)
 
         present = (k, v)
+        if self.window is not None:
+            # Keep W-1 preceding keys for the first query plus the current chunk.
+            span = self.window - 1 + length
+            k, v = k[:, :, -span:], v[:, :, -span:]
+            if padding_mask is not None:
+                padding_mask = padding_mask[..., -span:]
+
         if (self.use_flash_prefill and length >= 16 and q.is_mps
                 and (not isinstance(past, PagedLayer) or past.allow_flash_prefill)):
-            merged = flash_prefill.prefill(q, k, v, padding_mask)
+            merged = flash_prefill.prefill(q, k, v, padding_mask, self.window)
             if merged is not None:
                 return self.o_proj(merged), present
 
@@ -117,18 +128,22 @@ class GroupedAttention(nn.Module):
             size = queries.size(2)
             end = offset + start + size
             rows = queries.reshape(batch, k.size(1), self.groups * size, self.dim)
-            scores = rows @ k[:, :, :end].transpose(-2, -1)
+            left = max(0, end - size + 1 - self.window) if self.window else 0
+            scores = rows @ k[:, :, left:end].transpose(-2, -1)
             scores = scores * (self.dim ** -0.5)
             if size > 1:
                 # Query i sees all cached keys plus the current chunk through i.
-                future = torch.ones(size, end, dtype=torch.bool, device=x.device)
-                future = future.triu(diagonal=end - size + 1)
-                scores.view(batch, -1, size, end).masked_fill_(future, -torch.inf)
+                width = end - left
+                mask = torch.ones(size, width, dtype=torch.bool, device=x.device)
+                invalid = mask.triu(diagonal=width - size + 1)
+                if self.window and width > self.window:
+                    invalid |= mask.tril(diagonal=width - size - self.window)
+                scores.view(batch, -1, size, width).masked_fill_(invalid, -torch.inf)
             if padding_mask is not None:
                 # Padded queries see no valid causal key. A finite minimum
                 # keeps their discarded states finite in subsequent layers.
-                scores.masked_fill_(padding_mask[..., :end], torch.finfo(scores.dtype).min)
-            context = torch.softmax(scores, dim=-1) @ v[:, :, :end]
+                scores.masked_fill_(padding_mask[..., left:end], torch.finfo(scores.dtype).min)
+            context = torch.softmax(scores, dim=-1) @ v[:, :, left:end]
             chunks.append(context.reshape(batch, -1, size, self.dim))
         context = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
         merged = context.transpose(1, 2).reshape(batch, length, -1)
@@ -158,10 +173,10 @@ class SwiGLU(nn.Module):
 
 
 class DecoderBlock(nn.Module):
-    def __init__(self, cfg):
+    def __init__(self, cfg, index=0):
         super().__init__()
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.self_attn = GroupedAttention(cfg)
+        self.self_attn = GroupedAttention(cfg, index)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.mlp = SwiGLU(cfg)
 
