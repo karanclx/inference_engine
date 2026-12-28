@@ -57,7 +57,7 @@ inline accum_t read_kv(device const kv_t* kv, device const float* scales, ulong 
 #endif
 }
 
-// Metadata header: query heads, KV heads, page size, query width, row stride.
+// Metadata header: query heads, KV heads, page size, query width, row stride, window (0 = full).
 // Each row: committed end including new keys, valid queries, physical page IDs.
 struct Accumulator {
     float peak;
@@ -98,7 +98,7 @@ kernel void causal_prefill(device const storage_t* q [[buffer(0)]],
 #endif
     uint heads = meta[0], width = meta[3];
     uint b = index / (heads * width), h = index % heads, t = index / heads % width;
-    device const uint* row = meta + 5 + b * meta[4];
+    device const uint* row = meta + 6 + b * meta[4];
     ulong dst = ulong(index) * 32 + lane;
     if (t < width - row[1]) {
         out[dst] = storage_t(0.0f);
@@ -116,7 +116,8 @@ kernel void causal_prefill(device const storage_t* q [[buffer(0)]],
         acc[i] = 0.0f;
     }
     float peak = -MAXFLOAT, mass = 0.0f;
-    for (uint tile = 0; tile < end; tile += 8) {
+    uint start = meta[5] && end > meta[5] ? end - meta[5] : 0;
+    for (uint tile = start; tile < end; tile += 8) {
         uint key = min(tile + team, end - 1);
         uint page = row[2 + key / meta[2]];
         ulong slot = ulong(page) * meta[2] + key % meta[2];
@@ -158,17 +159,19 @@ kernel void paged_decode(device const storage_t* q [[buffer(0)]],
     // Eight SIMD groups per query head, with one interleaved partition each.
     threadgroup float2 stats[8];
     threadgroup accum_t sums[256];
-    device const uint* row = meta + 5 + (index / meta[0]) * meta[4];
+    device const uint* row = meta + 6 + (index / meta[0]) * meta[4];
     uint head = index % meta[0] / (meta[0] / meta[1]);
     ulong pos = ulong(index) * 32 + lane;
-    Accumulator a = attend(kv, scales, row, accum_t(q[pos]), head, meta[1], meta[2], row[0], lane, part, 8);
+    uint start = meta[5] && row[0] > meta[5] ? row[0] - meta[5] : 0;
+    Accumulator a = attend(kv, scales, row, accum_t(q[pos]), head, meta[1], meta[2],
+                           row[0], lane, start + part, 8);
     if (lane == 0) stats[part] = float2(a.peak, a.mass);
     sums[part * 32 + lane] = a.weighted;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (part != 0) return;
 
     // Rebase all partition sums to the global maximum before normalizing.
-    uint n = min(8u, row[0]);
+    uint n = min(8u, row[0] - start);
     float peak = stats[0].x;
     for (uint i = 1; i < n; ++i) peak = max(peak, stats[i].x);
     accum_t weighted = 0.0f;
