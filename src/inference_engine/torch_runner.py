@@ -31,10 +31,18 @@ def select_token(logits: torch.Tensor, temperature: float | None) -> int:
     return int(torch.multinomial(probs, num_samples=1).item())
 
 
+def _check_kv(mode, preallocate):
+    if mode not in ("auto", "int8") or (mode == "int8" and not preallocate):
+        raise ValueError("use auto or enable preallocation for int8 KV cache")
+
+
 class TorchRunner:
     def __init__(
-        self, name, model, tokenizer, *, device="cpu", use_cache=True, preallocate=False
+        self, name, model, tokenizer, *, device="cpu", use_cache=True, preallocate=False,
+        kv_cache_dtype="auto",
     ):
+        _check_kv(kv_cache_dtype, preallocate)
+        self.kv_cache_dtype = kv_cache_dtype
         if preallocate:
             from inference_engine.llama import TransformerDecoder
 
@@ -61,9 +69,12 @@ class TorchRunner:
     @classmethod
     def load(
         cls, name: str, *, device="cpu", use_cache=True, local_files_only=False, scratch=False,
-        preallocate=False, precision="fp32", awq_scales=None,
+        preallocate=False, precision="fp32", awq_scales=None, kv_cache_dtype="auto",
     ):
         """Load once at startup. Never execute custom repository code."""
+        _check_kv(kv_cache_dtype, preallocate)
+        if preallocate and (not scratch or not use_cache):
+            raise ValueError("preallocation requires a cached scratch decoder")
         if precision not in PRECISIONS or (precision != "fp32" and not scratch):
             raise ValueError("use fp32, or select the scratch backend for fp16, int8 or int4")
         if awq_scales is not None and precision != "int4":
@@ -93,7 +104,8 @@ class TorchRunner:
                 name, use_safetensors=True, dtype=torch.float32, **options
             )
         return cls(
-            name, model, tokenizer, device=device, use_cache=use_cache, preallocate=preallocate
+            name, model, tokenizer, device=device, use_cache=use_cache, preallocate=preallocate,
+            kv_cache_dtype=kv_cache_dtype,
         )
 
     @torch.inference_mode()
@@ -116,7 +128,9 @@ class TorchRunner:
             raise ValueError("invalid token budget for this model's context window")
         decoder = DecodeStream(skip_special_tokens=True)
         # The final sampled ID is returned without another forward pass.
-        storage = StaticKVCache(self.model, prompt_len + max_tokens - 1) if self.preallocate else None
+        storage = StaticKVCache(
+            self.model, prompt_len + max_tokens - 1, kv_cache_dtype=self.kv_cache_dtype
+        ) if self.preallocate else None
         cache = storage
         try:
             for count in range(1, max_tokens + 1):
