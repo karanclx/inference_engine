@@ -91,7 +91,9 @@ Silicon to halve KV storage. [INT8](NOTES.md#18-fp16-execution-and-int8-weights)
 and [INT4](NOTES.md#29-groupwise-int4-weights) also compress projection
 weights at load time. INT4 uses the least model memory and can change
 predictions. On Apple Silicon, [optimized INT4 prefill](NOTES.md#36-int4-prefill-on-apple-silicon)
-runs automatically for eligible prompts. No checkpoint conversion is needed.
+runs automatically for eligible prompts. The decoder also [fuses RMSNorm,
+RoPE and SwiGLU](NOTES.md#37-fused-metal-decoder-operations) on supported
+FP16 inputs. No checkpoint conversion is needed.
 
 ```sh
 python examples/pytorch.py --scratch --preallocate --offline --device mps --precision int4 "The planets are"
