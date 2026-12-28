@@ -2801,3 +2801,101 @@ python examples/verify_llama.py --offline --model Qwen/Qwen3-0.6B --preallocate 
 python examples/benchmark_architectures.py --offline --model Qwen/Qwen3-0.6B --device cpu --repeats 4
 python examples/benchmark_architectures.py --offline --model Qwen/Qwen3-0.6B --device mps --baseline Qwen/Qwen2.5-0.5B-Instruct --repeats 4
 ```
+
+## 35. INT8 KV cache
+
+Weight quantization reduces the fixed cost of loading a model. KV storage
+grows with live tokens across requests and with retained prefix pages.
+For Qwen3-0.6B, a single 4,096-token FP16 pool needs 448 MiB even when
+the projections have already been packed to INT4. This makes cache precision
+an independent capacity decision.
+
+### Storage and computation
+
+- `--kv-cache-dtype auto` preserves the activation dtype. `int8` selects
+  signed codes for both keys and values. Set `kv_cache_dtype="int8"` on
+  `TorchRunner.load` with `scratch=True, preallocate=True`, or directly on
+  `StaticKVCache` or `PagePool`. The server already preallocates pages.
+  The legacy concatenating tuple cache stays floating point.
+- After rotary embedding, quantize each key vector independently. Quantize
+  each value separately. For every layer, token, KV head and K/V choice,
+  compute `s = max(max(abs(x)) / 127, 1e-30)`. Store one FP32 scale and
+  signed codes `clamp(round(x / s), -127, 127)`. Read back `float(q) * s`.
+  No calibration data is required. One outlier can reduce precision within
+  its vector but cannot change scales on a shared or earlier token.
+- The static cache owns two code buffers and two scale buffers per layer.
+  Repacking copies both and zeros padding. Truncation moves the logical end,
+  so speculative rollback overwrites stale codes and scales on the next write.
+  The static path temporarily reconstructs each layer's active history.
+- The paged cache indexes codes and scales with the same physical slots.
+  Prefix reuse, admission, retirement and preemption operate on page IDs.
+  Moving a request never requires recomputing its scales. PyTorch prefill
+  gathers the active context, including the current chunk. PyTorch decode
+  dequantizes bounded tiles and clears invalid tails before attention.
+- On Metal, one SIMD group quantizes one head vector and writes directly
+  to its physical slot. Both 64- and 128-wide attention kernels multiply
+  signed codes by their scale as they read each vector. Scores, softmax
+  statistics and value accumulation remain FP32. `metal-decode` uses
+  PyTorch prefill and the Metal write and attention kernels during decode.
+  `metal` uses both kernels in both phases.
+
+The [vLLM quantized cache guide](https://docs.vllm.ai/en/stable/features/quantization/quantized_kvcache/)
+informed independent cache precision and scale granularity. [SGLang's quantized KV guide](https://github.com/sgl-project/sglang/blob/main/docs/docs/advanced_features/quantized_kv_cache.mdx)
+informed accounting for stored scales and measuring prediction changes.
+This implementation uses dynamic signed INT8 with one FP32 scale per vector.
+It does not require FP8 hardware.
+
+### Memory budget
+
+For L layers, H KV heads and D channels, FP16 needs `2 L H (2 D)` bytes
+per token. INT8 needs `2 L H (D + 4)` including scale metadata. Physical
+page allocation still rounds up to whole pages. Increasing capacity requires
+raising the token budget explicitly within the supported context length.
+
+| Model | FP16 bytes/token | INT8 bytes/token | FP16 → INT8 at 4,096 slots | Saved |
+|---|---:|---:|---:|---:|
+| Qwen2.5-0.5B-Instruct | 12,288 | 6,528 | 48 → 25.5 MiB | 46.9% |
+| Qwen3-0.6B | 114,688 | 59,136 | 448 → 231 MiB | 48.4% |
+
+The table counts reserved cache tensors. Total process memory also includes
+weights, activations, temporary reconstructions and allocator overhead.
+
+### Matched M4 measurements
+
+PyTorch 2.16.0 with FP16 model weights, 16-token pages and Metal decode.
+The same runner processes both caches. Teacher forcing keeps the input
+sequence identical even when predictions diverge. Each length and batch
+size gets a warm-up followed by four alternating trials of 16 decode steps.
+Values below are median prefill milliseconds and aggregate decode tokens/s.
+
+| Model | Prompt | Batch | FP16 prefill | INT8 prefill | FP16 tok/s | INT8 tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen2.5 | 128 | 1 | 44.56 | 45.45 | 77.68 | 76.71 |
+| Qwen2.5 | 128 | 4 | 152.77 | 151.31 | 288.03 | 280.19 |
+| Qwen2.5 | 512 | 1 | 161.48 | 163.64 | 74.24 | 73.55 |
+| Qwen2.5 | 512 | 4 | 637.34 | 652.24 | 262.98 | 253.13 |
+| Qwen3 | 128 | 1 | 62.48 | 65.12 | 62.56 | 64.82 |
+| Qwen3 | 128 | 4 | 220.37 | 237.76 | 217.94 | 223.11 |
+| Qwen3 | 512 | 1 | 249.09 | 247.34 | 58.69 | 61.31 |
+| Qwen3 | 512 | 4 | 954.35 | 1041.20 | 209.30 | 202.56 |
+
+The separate quality check prefills eight tokens and scores the remaining
+cached next-token predictions on four short texts. Both models had 85
+positions. Relative to FP16 cache, Qwen2.5 agreed on 80 top choices
+(94.1%, mean KL 0.0225 nats). Qwen3 agreed on 77 (90.6%, mean KL
+0.0246 nats). These small samples cannot establish task accuracy. Timings
+varied between runs, including the direction of Qwen3 single-stream changes.
+At 512 tokens and batch four both models lost some throughput. Prefer INT8
+when cache capacity is limiting and check the target workload first.
+
+The [Qwen3 samples](benchmarks/kv_int8_qwen3_m4.json) and
+[Qwen2.5 samples](benchmarks/kv_int8_qwen2_m4.json) include raw timings
+and mean next-token loss. The local Qwen3 server also returned identical
+12-token completions on repeated 73-token prompts with prefix caching,
+chunked prefill and preemption enabled.
+
+```sh
+python examples/benchmark_kv_int8.py --offline --device mps --attention metal-decode
+python examples/benchmark_kv_int8.py --offline --device mps --attention metal-decode --model Qwen/Qwen2.5-0.5B-Instruct
+python examples/pytorch.py --scratch --preallocate --offline --model Qwen/Qwen3-0.6B --device mps --precision fp16 --kv-cache-dtype int8 "The planets are"
+```
