@@ -1,4 +1,4 @@
-"""Verify the in-repo Llama or Qwen2 decoder against an independent Transformers model."""
+"""Verify the in-repo Llama or Qwen decoder against an independent Transformers model."""
 
 import argparse
 import json
