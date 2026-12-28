@@ -33,11 +33,11 @@ def shaders(dtype=torch.float32, dim=64, int8_kv=False):
 class MetalPlan:
     """Validate host indices and upload the block table once for all layers."""
 
-    def __init__(self, pool, tables, ends, sizes, width, decode):
+    def __init__(self, pool, tables, ends, sizes, width, decode, window=None):
         heads = pool.model.config.num_attention_heads
         pages, size, _, kv_heads, dim = pool.layers[0].shape
         stride = max(map(len, tables)) + 2
-        data = [heads, kv_heads, size, width, stride]
+        data = [heads, kv_heads, size, width, stride, window or 0]
         if (dim not in (64, 128) or heads < 1 or heads % kv_heads or width < 1
                 or (decode and width != 1)):
             raise ValueError("invalid Metal attention layout")
