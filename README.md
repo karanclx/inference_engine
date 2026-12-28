@@ -173,11 +173,13 @@ each. When requests finish, the scheduler recycles their pages and keeps
 the remaining requests' KV data in place. Choose a token budget divisible
 by the page size.
 
-### Accelerate decode on Apple Silicon
+### Accelerate attention on Apple Silicon
 
-For SmolLM2 on MPS, try `metal-decode` to keep PyTorch prefill and
-use fused Metal attention for generation. Choose `metal` to fuse both stages.
-The default is `torch`. [M4 results and requirements](NOTES.md#17-fused-metal-attention).
+For paged inference, `--attention metal-decode` combines
+[FlashAttention-style prefill](NOTES.md#39-flashattention-style-prefill-on-apple-silicon)
+on eligible FP16 prompts with fused Metal decode. Choose `metal` for
+[direct paged Metal attention](NOTES.md#17-fused-metal-attention) in both
+stages. The default paged backend is `torch`.
 
 ```sh
 python examples/continuous.py --offline --device mps --page-size 16 --batch-tokens 256 --attention metal-decode
