@@ -25,7 +25,7 @@ inline simdgroup_half8x8 load_queries(device const half* src, uint start, uint l
 template <uint D>
 inline void attention(device const half* q, device const half* k, device const half* v,
                       device const bool* mask, device half* out,
-                      uint nq, uint nk, uint length, uint total, uint masked,
+                      uint nq, uint nk, uint length, uint total, uint masked, uint window,
                       uint2 tile, uint lane, uint tid, threadgroup half* buf) {
     uint row = (lane / 2) % 4 + (lane / 16) * 4;
     uint col = (lane % 2) * 2 + ((lane / 8) % 2) * 4;
@@ -46,7 +46,10 @@ inline void attention(device const half* q, device const half* k, device const h
     // Eight SIMD groups share 32 K/V pairs. All threads, including tail
     // queries, must execute the same barriers before reusing the buffer.
     uint end = min(total, prefix + tile.x * 64 + 64);
-    for (uint base = 0; base < end; base += 32) {
+    // Skip keys too old even for the first query in this threadgroup.
+    uint begin = prefix + tile.x * 64 + 1;
+    begin = begin > window ? begin - window : 0;
+    for (uint base = begin; base < end; base += 32) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint t = tid; t < 32 * D / 4; t += 256) {
             uint i = base * D / 4 + t;
@@ -70,7 +73,7 @@ inline void attention(device const half* q, device const half* k, device const h
             }
             for (uint i = 0; i < 2; ++i) {
                 uint pos = start + col + i;
-                bool valid = pos < end && pos <= prefix + query &&
+                bool valid = pos < end && pos <= prefix + query && pos + window > prefix + query &&
                              (!masked || !mask[batch * total + pos]);
                 float s = valid ? dot.thread_elements()[i] * rsqrt(float(D)) : -INFINITY;
                 scores[j][i] = s;
@@ -122,10 +125,10 @@ inline void attention(device const half* q, device const half* k, device const h
 kernel void prefill##D(device const half* q, device const half* k, device const half* v, \
                        device const bool* mask, device half* out, constant uint& nq, \
                        constant uint& nk, constant uint& length, constant uint& total, \
-                       constant uint& masked, uint2 tile [[threadgroup_position_in_grid]], \
+                       constant uint& masked, constant uint& window, uint2 tile [[threadgroup_position_in_grid]], \
                        uint tid [[thread_index_in_threadgroup]]) { \
     threadgroup half buf[64 * D]; \
-    attention<D>(q, k, v, mask, out, nq, nk, length, total, masked, tile, tid % 32, tid, buf); \
+    attention<D>(q, k, v, mask, out, nq, nk, length, total, masked, window, tile, tid % 32, tid, buf); \
 }
 
 PREFILL(64)
