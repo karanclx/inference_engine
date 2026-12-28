@@ -22,6 +22,8 @@ def arguments(argv=None):
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--awq-scales", help="calibrated scale file for the INT4 target")
     parser.add_argument("--kv-cache-dtype", choices=("auto", "int8"), default="auto")
+    parser.add_argument("--sliding-window", type=int,
+                        help="override all attention layers with a local window including self")
     parser.add_argument("--fuse-projections", action="store_true",
                         help="pack QKV and gate/up once in the native decoder")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
@@ -38,6 +40,8 @@ def arguments(argv=None):
     parser.add_argument("--queue", type=int, default=32)
     parser.add_argument("--timeout", type=float, default=120)
     args = parser.parse_args(argv)
+    if args.sliding_window is not None and (args.echo or args.sliding_window < 1):
+        parser.error("--sliding-window requires a positive size and a native decoder")
     if args.fuse_projections and args.echo:
         parser.error("--fuse-projections requires a native decoder model")
     if args.echo and args.kv_cache_dtype != "auto":
@@ -69,7 +73,7 @@ def build_engine(args):
             args.model, scratch=True, preallocate=True, device=args.device,
             awq_scales=args.awq_scales, kv_cache_dtype=args.kv_cache_dtype,
             precision=args.precision, fuse_projections=args.fuse_projections,
-            local_files_only=args.offline,
+            sliding_window=args.sliding_window, local_files_only=args.offline,
         )
         tokenizer = runner.tokenizer
         provider = ContinuousBatchProvider(
