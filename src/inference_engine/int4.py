@@ -6,6 +6,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from inference_engine.int4_prefill import prefill
+
 
 GROUP_SIZE = 32
 
@@ -32,6 +34,8 @@ def _metal_layout(outputs, width):
 
 class Int4Linear(nn.Module):
     """Each output row has an independent affine range per 32 input channels."""
+
+    use_metal_prefill = True
 
     @classmethod
     def checkpoint_shell(cls, linear):
@@ -91,6 +95,10 @@ class Int4Linear(nn.Module):
         if x.dtype != torch.float16 or x.size(-1) != self.in_features:
             raise ValueError("INT4 projection expects matching FP16 input")
         if x.numel() and self.uses_metal():
+            if self.use_metal_prefill and x.numel() >= 16 * self.in_features:
+                y = prefill(x, self.packed, self.metadata)
+                if y is not None:
+                    return y if self.bias is None else y + self.bias
             packed = self.packed.view(torch.int32).view(
                 self.out_features // 8, self.in_features // 32, 32, 1
             )
