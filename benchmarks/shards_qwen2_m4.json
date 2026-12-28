@@ -1,0 +1,70 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "precision": "int4",
+  "shard_mib": 64,
+  "shards": 13,
+  "repeats": 4,
+  "platform": "darwin",
+  "parity": {
+    "state_sha256": "310da3ed1880ac7343565930dcbf3f4e2996d1edd9e0da025cc74e418c21ca1d",
+    "logits_sha256": "271308525273776542da99e524401d7cba4a70ed377abbe0561e8f5ed371b0be"
+  },
+  "medians": {
+    "single": {
+      "load_ms": 843.9475000050152,
+      "peak_mib": 1762.5703125,
+      "before_mib": 215.0390625
+    },
+    "indexed": {
+      "load_ms": 835.5969164986163,
+      "peak_mib": 848.71875,
+      "before_mib": 215.0859375
+    }
+  },
+  "samples": {
+    "single": [
+      {
+        "load_ms": 921.2574160192162,
+        "peak_mib": 1761.96875,
+        "before_mib": 215.015625
+      },
+      {
+        "load_ms": 831.4543750020675,
+        "peak_mib": 1859.6875,
+        "before_mib": 215.09375
+      },
+      {
+        "load_ms": 844.8205830063671,
+        "peak_mib": 1763.171875,
+        "before_mib": 215.015625
+      },
+      {
+        "load_ms": 843.0744170036633,
+        "peak_mib": 1761.59375,
+        "before_mib": 215.0625
+      }
+    ],
+    "indexed": [
+      {
+        "load_ms": 863.3776670030784,
+        "peak_mib": 855.734375,
+        "before_mib": 216.421875
+      },
+      {
+        "load_ms": 807.8161659941543,
+        "peak_mib": 847.4375,
+        "before_mib": 215.015625
+      },
+      {
+        "load_ms": 893.7226250127424,
+        "peak_mib": 850.0,
+        "before_mib": 215.15625
+      },
+      {
+        "load_ms": 789.1140409919899,
+        "peak_mib": 847.421875,
+        "before_mib": 214.921875
+      }
+    ]
+  }
+}
