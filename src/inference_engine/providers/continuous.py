@@ -54,6 +54,11 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         self.refilled_rows = 0
         self.forward_sizes = Counter()
 
+    def _fits_kv(self, tokens):
+        if self.pool is None:
+            return super()._fits_kv(tokens)
+        return self.pool.pages(tokens) <= self.pool.count
+
     def _page_count(self, rows):
         # Optimistic scheduling checks actual decode growth before each write.
         def cost(row):
