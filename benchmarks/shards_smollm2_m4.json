@@ -1,0 +1,70 @@
+{
+  "model": "HuggingFaceTB/SmolLM2-135M",
+  "precision": "int4",
+  "shard_mib": 64,
+  "shards": 5,
+  "repeats": 4,
+  "platform": "darwin",
+  "parity": {
+    "state_sha256": "fd46638a3256424e76a03dfd1a7ea0d0b1ae0d28d14f00c1eba3b7a1abdeedba",
+    "logits_sha256": "ee93fb6c55275fedca61290da6f77b811403a0461c8715fcf80cac5a707f9439"
+  },
+  "medians": {
+    "single": {
+      "load_ms": 331.3652085053036,
+      "peak_mib": 661.65625,
+      "before_mib": 215.2578125
+    },
+    "indexed": {
+      "load_ms": 330.7837709871819,
+      "peak_mib": 400.625,
+      "before_mib": 215.09375
+    }
+  },
+  "samples": {
+    "single": [
+      {
+        "load_ms": 329.4076670135837,
+        "peak_mib": 652.71875,
+        "before_mib": 215.28125
+      },
+      {
+        "load_ms": 333.3227499970235,
+        "peak_mib": 650.75,
+        "before_mib": 215.234375
+      },
+      {
+        "load_ms": 314.5183330052532,
+        "peak_mib": 670.59375,
+        "before_mib": 215.125
+      },
+      {
+        "load_ms": 348.2180419960059,
+        "peak_mib": 685.203125,
+        "before_mib": 215.40625
+      }
+    ],
+    "indexed": [
+      {
+        "load_ms": 318.0428750056308,
+        "peak_mib": 400.5,
+        "before_mib": 215.0
+      },
+      {
+        "load_ms": 348.9944160101004,
+        "peak_mib": 401.296875,
+        "before_mib": 215.0625
+      },
+      {
+        "load_ms": 333.1300839781761,
+        "peak_mib": 400.640625,
+        "before_mib": 215.140625
+      },
+      {
+        "load_ms": 328.43745799618773,
+        "peak_mib": 400.609375,
+        "before_mib": 215.125
+      }
+    ]
+  }
+}
