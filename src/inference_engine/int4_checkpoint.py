@@ -14,6 +14,7 @@ from torch import nn
 from inference_engine.checkpoint_files import Shards
 from inference_engine.int4 import GROUP_SIZE, Int4Linear
 from inference_engine.llama import TransformerDecoder
+from inference_engine.moe import feed_forwards
 from inference_engine.projections import split_projection_state
 
 
@@ -32,7 +33,7 @@ def _shell(spec):
     for child in model.children():
         child.half()
     for layer in model.layers:
-        for block in (layer.self_attn, layer.mlp):
+        for block in (layer.self_attn, *(m for _, m in feed_forwards(layer.mlp))):
             for name, projection in block.named_children():
                 if isinstance(projection, nn.Linear):
                     setattr(block, name, Int4Linear.checkpoint_shell(projection))
@@ -62,6 +63,8 @@ def save_int4(model, directory, *, tokenizer=None):
     spec = model.config
     config = dict(asdict(spec), model_type=spec.model_type, architectures=[spec.causal_lm],
                   native_int4=FORMAT)
+    if spec.model_type == "mixtral":
+        config["num_local_experts"] = config.pop("num_experts")
     # Transformers uses the original version when identifying local tokenizers.
     if getattr(model, "source_transformers_version", None):
         config["transformers_version"] = model.source_transformers_version
