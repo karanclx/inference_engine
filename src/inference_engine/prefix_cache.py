@@ -23,9 +23,9 @@ class PrefixCache:
         self.idle.pop(page, None)
         self.refs[page] += 1
 
-    def _matches(self, ids):
+    def _matches(self, ids, adapter=None):
         """Leave at least one token to compute the next-token logits."""
-        parent = None
+        parent = adapter  # String roots never collide with integer page IDs.
         for end in range(self.size, len(ids), self.size):
             page = self.edges.get((parent, tuple(ids[end - self.size:end])))
             if page is None:
@@ -33,12 +33,12 @@ class PrefixCache:
             yield page
             parent = page
 
-    def match_tokens(self, ids):
+    def match_tokens(self, ids, adapter=None):
         """Probe without pinning, touching eviction order or counting a lookup."""
-        return sum(self.size for _ in self._matches(ids))
+        return sum(self.size for _ in self._matches(ids, adapter))
 
-    def acquire(self, ids):
-        pages = list(self._matches(ids))
+    def acquire(self, ids, adapter=None):
+        pages = list(self._matches(ids, adapter))
         for page in pages:
             self._pin(page)
         self.requests += 1
@@ -46,9 +46,9 @@ class PrefixCache:
         self.reused_tokens += len(pages) * self.size
         return pages
 
-    def publish(self, ids, table, reused, free):
+    def publish(self, ids, table, reused, free, adapter=None):
         """Index complete prompt pages only after a successful forward."""
-        parent = table[reused - 1] if reused else None
+        parent = table[reused - 1] if reused else adapter
         for i in range(reused, len(ids) // self.size):
             key = (parent, tuple(ids[i * self.size:(i + 1) * self.size]))
             page = table[i]
