@@ -246,6 +246,16 @@ The scheduler can move cache hits ahead of misses. FIFO remains the default.
 
 ### Handle KV memory pressure
 
+Add `--cpu-kv-tokens 4096` to keep a bounded [CPU KV tier](NOTES.md#46-hierarchical-kv-caching-and-cpu-offloading).
+With `--prefix-cache` it retains complete prompt pages. With `--preempt` it
+can save paused requests. Both features share the budget. Leave it off
+by default on Apple Silicon, where expanding the device pool can make
+better use of the same unified memory.
+
+```sh
+inference-serve --prefix-cache --cpu-kv-tokens 4096 --step-tokens 256 --preempt --enable-metrics
+```
+
 Set `preempt=True` with `page_size` and `max_step_tokens` to admit requests
 based on prompt size. If KV fills up, the scheduler can pause a stream and
 rebuild its history later. This can shorten the initial wait but cause a
