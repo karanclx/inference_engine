@@ -31,6 +31,15 @@ class PolicyTests(unittest.TestCase):
     def plan(self, pending, slots=1, available=8):
         return prioritize(pending, slots, available, lambda row: row.pages, self.cache)
 
+    def test_host_only_hit_survives_empty_device_index(self):
+        secondary = self.cache
+        self.cache = PrefixCache(2, secondary)
+        queue = deque([self.cold, self.hot])
+        self.assertEqual(self.plan(queue), 1)
+        self.assertEqual(queue[0], self.hot)
+        self.assertEqual(secondary.requests, 0)
+        self.assertEqual(list(secondary.idle), [1, 0])
+
     def test_probe_is_read_only_and_leaves_final_token(self):
         for _ in range(3):
             self.assertEqual(self.cache.match_tokens([1, 2, 3, 4]), 2)
