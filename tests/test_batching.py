@@ -623,6 +623,28 @@ class PreemptionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.usage, {"prompt_tokens": expected[-1].prompt_tokens,
                                            "completion_tokens": len(expected)})
 
+    async def test_disk_snapshot_and_corrupt_replay(self):
+        for fail in (False, True):
+            self.runner = make_runner("int8")
+            engine = self.setup_engine(step=3, host=4, disk_kv_tokens=8, async_kv=True)
+            host = self.provider.pool.host
+            self.addCleanup(host.close)
+            disk = host.disk
+            original = disk._read
+
+            def read(slot):
+                if fail and disk.read:
+                    raise OSError("second page unreadable")
+                original(slot)
+
+            with patch.object(disk, "_read", side_effect=read):
+                await self.compare(engine, ["a", "b"], 14)
+                await self.provider._worker
+            self.assertEqual(self.provider.recomputed_tokens, 8 if fail else 0)
+            self.assertEqual((disk.snapshots, disk.resumes, disk.errors), (1, int(not fail), int(fail)))
+            self.assertEqual(len(disk.free), disk.count)
+            self.assertEqual(host.available, host.count)
+
     async def test_adaptive_replay_without_prefix_cache(self):
         engine = self.setup_engine(step=3, host=16, async_kv=True, offload_policy="adaptive")
         host = self.provider.pool.host
