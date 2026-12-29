@@ -3952,3 +3952,100 @@ otherwise. All four modes agreed on prefix top predictions and greedy
 preemption outputs for each KV format. Timing differences from four trials
 are workload observations, not a universal speedup. The safest starting
 point for alternating documents is still first-use admission.
+
+## 48. Adaptive KV offloading
+
+A CPU backup only pays for itself if a later request needs the pages after
+device eviction and restoring them costs less than prefill. The same tradeoff
+applies to a preempted request, except we expect it to resume. A fixed token
+cutoff cannot see the current cost of moving KV.
+
+[vLLM's offloading guide](https://docs.vllm.ai/en/latest/features/kv_offloading_usage/)
+describes a lookup threshold for storing blocks.
+[SGLang HiCache](https://www.sglang.io/blog/hicache) describes write-through,
+selective write-through and write-back. We keep the existing write-through
+path and add our own online cost model for admission, restore and preemption.
+
+```bash
+inference-serve --prefix-cache --cpu-kv-tokens 4096 --async-kv \
+  --offload-policy adaptive --preempt --step-tokens 256 --enable-metrics
+```
+
+### How the controller learns
+
+Each pool owns a [KVFeedback](src/inference_engine/kv_feedback.py) instance
+in adaptive mode. Three exponentially weighted averages track milliseconds
+per page for cold prefill, backup and restore. Each new observation gets 25%
+weight. We poll up to eight pending GPU event pairs without waiting on the
+device for timing. Copy workers report elapsed wall time through a bounded
+queue. For pipelined reads we sum time spent copying layers. These are
+estimates of work, and overlap can hide some of it from request latency.
+
+1. **Estimate demand.** For each eligible prompt, count repeated leading
+   pages beyond the device hit and divide by eligible pages. Give this sample
+   35% weight. A repeated prompt entirely on device contributes zero.
+   Bounded hashes guide admission. Exact tokens and adapter generation
+   still determine cache identity.
+2. **Choose backups.** Allow the first two prompts if free slots suffice.
+   Later, consider unseen prefixes at demand of 25% or higher with free room.
+   A repeated device miss gives reuse probability a floor of 75%. Admit when
+   probability times the difference between prefill and read cost exceeds
+   write cost multiplied by one plus the estimated fraction needing eviction.
+   With incomplete timing data rely on reuse and capacity.
+3. **Choose restores.** If reads cost as much as prefill, recompute the
+   missing suffix. Longest-prefix scheduling discounts those CPU matches
+   without changing the controller state.
+4. **Handle preemption.** Compare the round trip for physical pages plus
+   estimated lost reuse from evictions against replay of valid tokens.
+   Before the first read, use write cost for both directions. The configured
+   minimum spill length remains binding. Under a half-full copy queue or
+   higher, skip new backups and replay preempted histories.
+
+Each action probes on its eighth consecutive cost rejection. This lets
+estimates recover when transfer costs fall. Pool recreation resets history.
+With metrics enabled, inspect `inference_cpu_kv_adaptive_` gauges ending in
+`prefill_ms`, `write_ms`, `read_ms`, `demand` and counters ending in
+`probes_total` and `bypassed_total`. Zero timing means no sample yet.
+
+### Local comparison
+
+```bash
+python examples/benchmark_adaptive_kv.py --offline
+python examples/benchmark_adaptive_kv.py --offline --kv-cache-dtype int8
+```
+
+Qwen3-0.6B on Apple M4, FP16 weights, PyTorch 2.16, 16-token pages and
+asynchronous transfers in all modes. Median elapsed milliseconds over three
+trials after one warmup, rotating policy order. Each trial starts with an
+empty pool. Prefix times include draining pending writes. Preemption uses
+two concurrent 65-token prompts generating 40 tokens each with 160 tokens
+per tier. Only the reuse baseline sets a 128-token spill floor, so its
+preemption result measures that configuration as a whole.
+
+| KV | Workload | Always | Reuse | Adaptive |
+|---|---|---:|---:|---:|
+| FP16 | Hot | 195 | 193 | 194 |
+| FP16 | Alternating | 336 | 484 | 338 |
+| FP16 | Unique | 667 | 619 | 637 |
+| FP16 | Changing | 1313 | 1375 | 1388 |
+| FP16 | Preemption | 999 | 964 | 995 |
+| INT8 | Hot | 215 | 215 | 214 |
+| INT8 | Alternating | 408 | 550 | 407 |
+| INT8 | Unique | 769 | 692 | 719 |
+| INT8 | Changing | 1543 | 1554 | 1574 |
+| INT8 | Preemption | 1050 | 975 | 1010 |
+
+Six unique 257-token prompts wrote 32 pages with adaptive admission,
+96 with always and zero with reuse. Alternating two documents retained all
+four CPU hits under adaptive admission. The changing trace runs four unique
+prompts, eight alternating requests for two new documents, then four more
+unique prompts in one pool. Adaptive wrote 64 pages versus 160 with always
+but missed early reuse in the middle phase and took 5.8% longer with FP16.
+On preemption, median adaptive replay was zero tokens with FP16 and 80 with
+INT8. These short trials favor keeping always as the default. For a known
+stream of unique prompts, reuse avoided even the calibration writes.
+
+All policies agreed on prefix argmax tokens and greedy preemption text
+within each format. The benchmark checks finite logits and completed
+transfers. See the raw [FP16](benchmarks/adaptive_kv_qwen3_m4.json) and
+[INT8](benchmarks/adaptive_kv_int8_qwen3_m4.json) samples.
