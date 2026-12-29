@@ -272,6 +272,10 @@ and optionally `--disk-kv-dir /private/tmp` to the CPU configuration.
 The worker uses a temporary file for prefixes and overflow snapshots.
 [SSD benchmarks and limitations](NOTES.md#49-disk-backed-kv-caching-and-ssd-offloading).
 
+Add `--async-disk` to queue SSD transfers. With prefix caching enabled,
+`--kv-prefetch` reads the next queued prompt’s missing pages into CPU
+memory during inference. [How it works and when it helps](NOTES.md#50-asynchronous-disk-transfers-and-kv-prefetching).
+
 Set `preempt=True` with `page_size` and `max_step_tokens` to admit requests
 based on prompt size. If KV fills up, the scheduler can pause a stream and
 rebuild its history later. This can shorten the initial wait but cause a
