@@ -11,7 +11,8 @@ class PrefixCache:
     ID cannot be recycled while a child still uses it as a key.
     """
 
-    def __init__(self, page_size):
+    def __init__(self, page_size, secondary=None):
+        self.secondary = secondary
         self.size = page_size
         self.edges = {}
         self.keys = {}
@@ -23,10 +24,10 @@ class PrefixCache:
         self.idle.pop(page, None)
         self.refs[page] += 1
 
-    def _matches(self, ids, adapter=None):
-        """Leave at least one token to compute the next-token logits."""
+    def _matches(self, ids, adapter=None, complete=False):
+        """Only backup lookups can include the final prompt token."""
         parent = adapter  # String roots never collide with integer page IDs.
-        for end in range(self.size, len(ids), self.size):
+        for end in range(self.size, len(ids) + int(complete), self.size):
             page = self.edges.get((parent, tuple(ids[end - self.size:end])))
             if page is None:
                 break
@@ -35,10 +36,13 @@ class PrefixCache:
 
     def match_tokens(self, ids, adapter=None):
         """Probe without pinning, touching eviction order or counting a lookup."""
-        return sum(self.size for _ in self._matches(ids, adapter))
+        local = sum(self.size for _ in self._matches(ids, adapter))
+        if self.secondary is None:
+            return local
+        return max(local, self.secondary.match_tokens(ids, adapter))
 
-    def acquire(self, ids, adapter=None):
-        pages = list(self._matches(ids, adapter))
+    def acquire(self, ids, adapter=None, *, complete=False):
+        pages = list(self._matches(ids, adapter, complete))
         for page in pages:
             self._pin(page)
         self.requests += 1
