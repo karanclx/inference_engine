@@ -87,7 +87,10 @@ class BatchDecoder:
             length = len(ids) - 1
             self.cache = PagedKVCache(self.pool, [length], adapters=self.adapters)
             self.pool.grow(self.cache.tables, [length])
-            self.pool.host.resume(self.cache.tables[0], self.host_slots)
+            if self.pool.host.transfers:
+                self.cache.loads.append((self.cache.tables[0].copy(), self.host_slots, None))
+            else:
+                self.pool.host.resume(self.cache.tables[0], self.host_slots)
             self.cache.lengths = [length]
             self.host_slots = None
         if self.cache is None:
