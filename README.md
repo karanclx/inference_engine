@@ -4,7 +4,10 @@ A PyTorch inference engine with native Llama, Mistral, Mixtral and Qwen decoders
 an async request queue through the transformer to streamed tokens, then
 measure how batching and KV cache layout affect throughput.
 
-[Technical walkthrough](NOTES.md) · [Examples](examples/) · [Benchmark data](benchmarks/) · [MIT license](LICENSE)
+[Technical walkthrough](NOTES.md) · [Examples](examples/) · [Public benchmarks](benchmarks/README.md) · [MIT license](LICENSE)
+
+Compare streaming performance with MLX LM, llama.cpp and Ollama on Apple Silicon.
+After [one-time setup](benchmarks/README.md), run `bash examples/run_public.sh`.
 
 ## Run a model
 
