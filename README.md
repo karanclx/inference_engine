@@ -263,6 +263,10 @@ to defer CPU backups until the second observation. Keep the default
 replays shorter histories. Benchmark locally with
 `python examples/benchmark_async_kv.py --offline`.
 
+For changing workloads, `--offload-policy adaptive` uses measured prefill
+and transfer times, recent device misses and CPU pressure to decide when
+to copy or recompute. [See the tradeoffs and benchmarks](NOTES.md#48-adaptive-kv-offloading).
+
 Set `preempt=True` with `page_size` and `max_step_tokens` to admit requests
 based on prompt size. If KV fills up, the scheduler can pause a stream and
 rebuild its history later. This can shorten the initial wait but cause a
