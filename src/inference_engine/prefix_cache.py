@@ -11,7 +11,8 @@ class PrefixCache:
     ID cannot be recycled while a child still uses it as a key.
     """
 
-    def __init__(self, page_size, secondary=None):
+    def __init__(self, page_size, secondary=None, *, allow_secondary=None):
+        self.allow_secondary = allow_secondary
         self.secondary = secondary
         self.size = page_size
         self.edges = {}
@@ -37,7 +38,7 @@ class PrefixCache:
     def match_tokens(self, ids, adapter=None):
         """Probe without pinning, touching eviction order or counting a lookup."""
         local = sum(self.size for _ in self._matches(ids, adapter))
-        if self.secondary is None:
+        if self.secondary is None or (self.allow_secondary and not self.allow_secondary()):
             return local
         return max(local, self.secondary.match_tokens(ids, adapter))
 
