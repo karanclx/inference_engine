@@ -58,10 +58,13 @@ class ModelSpec:
     provider: str
     upstream_model: str
     max_tokens: int = 4096
+    adapter: str | None = None
 
     def __post_init__(self) -> None:
         for key in ("name", "provider", "upstream_model"):
             _require_text(key, getattr(self, key))
+        if self.adapter is not None:
+            _require_text("adapter", self.adapter)
         _check_limit(self.max_tokens)
 
 
