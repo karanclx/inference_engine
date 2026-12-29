@@ -3845,3 +3845,110 @@ without establishing the numerical cause of the output difference.
 The benchmark requires equality between both preempting paths and
 reports the larger-pool comparison separately. FP16 passed the original
 stricter three-way check.
+
+## 47. Asynchronous KV transfers and selective offloading
+
+Milestone 46 copied every complete prefix to CPU before returning from
+prefill. That work pays off only if the page is reused after device eviction.
+This milestone separates **when to copy** from **which pages to keep**.
+The previous synchronous, always-back-up configuration remains the default.
+
+[vLLM's KV offloading guide](https://docs.vllm.ai/en/latest/features/kv_offloading_usage/)
+describes asynchronous copies and a store threshold based on prior lookups.
+[SGLang HiCache](https://www.sglang.io/blog/hicache) illustrates consuming
+one layer while the next loads. Here a single background thread per enabled
+pool runs blocking PyTorch copies. We overlap host-side work and allow
+the decoder to advance once its inputs arrive. Hardware copy and compute
+overlap depends on the backend. The tests exercise CPU and MPS.
+
+### Ownership and synchronization
+
+- [TransferQueue](src/inference_engine/kv_transfers.py) records a producer
+  event on accelerators and reserves at most four pending prefix writes.
+  The scheduler owns both tries. It publishes a CPU path only after
+  successful completion. If the queue is full it skips an optional backup.
+  A failed copy releases its slots without publishing partial data.
+- Device pages remain readable during backup. Before the allocator
+  overwrites a recycled page, it waits through the last queued copy that
+  reads that page. This preserves admission capacity without treating every
+  in-flight page as a pinned request. The provider drains its writes at
+  batch completion. Direct pool users can call `pool.host.drain()` to
+  publish completed writes and `pool.host.close()` when finished.
+- [PagedKVCache](src/inference_engine/paged_cache.py) holds CPU source
+  paths for the duration of restoration. A single task copies the requested
+  pages across rows in layer order. Each layer signals readiness after K,
+  V and any INT8 scales arrive. [The decoder](src/inference_engine/llama.py)
+  waits at the corresponding layer. Failed reads abort the request.
+  Closing the cache joins outstanding reads before releasing the slots.
+- Private preemption snapshots use the same pipelined restore path.
+  The initial spill still finishes before the scheduler releases its
+  source pages, since other sequences need those slots immediately.
+
+### Choosing the policy
+
+`--async-kv` enables the queue and layer waits. It works with either policy.
+`--offload-policy always` admits the first occurrence. Use it for valuable
+documents with predictable recurrence. `--offload-policy reuse` waits for
+a second recent observation of each complete leading page. This filters
+one-off traffic but can lose the first hit after device eviction.
+
+[OffloadPolicy](src/inference_engine/kv_policy.py) keeps at most four
+rolling fingerprints per host page of capacity in a least-recently-used
+history. Adapter generation and preceding tokens influence the fingerprint.
+Collisions can influence admission only. Both tries still require exact token
+and adapter matches. The history is process-local and independent of the
+KV tensor budget.
+
+With preemption, `--min-spill-tokens N` replays histories shorter than N.
+The comparison uses valid cached positions, excluding the pending token
+and unused page space. Zero preserves the previous capacity-based decision.
+Tune N for the actual device and workload. The example uses 128 to exercise
+both policies, without claiming an optimal crossover.
+
+```sh
+inference-serve --offline --model Qwen/Qwen3-0.6B --device mps --precision fp16 \
+  --attention metal-decode --fuse-projections --prefix-cache --cpu-kv-tokens 4096 \
+  --async-kv --offload-policy reuse --preempt --step-tokens 256 \
+  --min-spill-tokens 128 --enable-metrics
+python examples/benchmark_async_kv.py --offline
+python examples/benchmark_async_kv.py --offline --kv-cache-dtype int8
+```
+
+Python provider settings are `async_kv`, `offload_policy` and
+`min_spill_tokens`. Metrics under `inference_cpu_kv_` expose pending
+pages, submissions, failures, stalls, dropped backups, skipped pages and
+skipped snapshots. A stall counts a wait for an unfinished write, including
+the final drain. It does not measure time blocked.
+
+### M4 measurements
+
+The [benchmark](examples/benchmark_async_kv.py) reuses milestone 46's
+Qwen3-0.6B workloads. Both [FP16 KV](benchmarks/async_kv_qwen3_m4.json)
+and [INT8 KV](benchmarks/async_kv_int8_qwen3_m4.json) use FP16 weights.
+The four columns isolate asynchronous transfer and the selective policy
+bundle (second observation for prefixes, 128-token snapshot threshold).
+Each cell is the median elapsed time in ms over four rotating trials after
+warmup. Lower is better. Prompt rows report `drained_ms`, including the
+final queue drain and logits readback. Preemption reports `total_ms`
+through worker completion. Model and pool initialization are excluded.
+
+| KV | Workload | Sync | Async | Selective | Both |
+| --- | --- | ---: | ---: | ---: | ---: |
+| FP16 | Repeated | 210.21 | 209.29 | 204.20 | 204.70 |
+| FP16 | Alternating | 358.91 | 350.13 | 502.17 | 496.87 |
+| FP16 | Unique | 725.57 | 700.83 | 647.30 | 643.95 |
+| FP16 | Preemption | 1022.55 | 1051.30 | 1022.18 | 1031.94 |
+| INT8 | Repeated | 230.51 | 227.19 | 223.94 | 229.06 |
+| INT8 | Alternating | 410.72 | 428.35 | 578.94 | 577.99 |
+| INT8 | Unique | 789.60 | 778.51 | 690.92 | 703.18 |
+| INT8 | Preemption | 1067.36 | 1081.31 | 1012.14 | 974.04 |
+
+Six unique 257-token prompts avoided all 96 prefix writes under selective
+admission. With both settings enabled this reduced time by 11.2% for FP16.
+Alternating two documents cut host hits from four to two because each
+needed a second observation. With both settings FP16 time rose 38.4%.
+The short preemption case replays 80 positions when selective and zero
+otherwise. All four modes agreed on prefix top predictions and greedy
+preemption outputs for each KV format. Timing differences from four trials
+are workload observations, not a universal speedup. The safest starting
+point for alternating documents is still first-use admission.
