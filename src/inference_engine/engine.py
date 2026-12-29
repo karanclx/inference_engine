@@ -53,6 +53,10 @@ class InferenceEngine:
         self._timeout_seconds = timeout_seconds
         self._capacity = asyncio.Semaphore(max_concurrency)
 
+    @property
+    def models(self) -> tuple[ModelSpec, ...]:
+        return tuple(self._registry.get(name) for name in self._registry.names())
+
     def _resolve(
         self, request: InferenceRequest
     ) -> tuple[InferenceRequest, ModelSpec, Provider]:
