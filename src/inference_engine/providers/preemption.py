@@ -54,7 +54,7 @@ class Preemption:
         while needed > self.pool.available:
             # A single request must fit the pool, as checked at submission.
             i = keep.pop()
-            slots = self.pool.host.spill(cache.tables[i]) if self.pool.host else None
+            slots = self.pool.host.spill(cache.tables[i], cache.lengths[i]) if self.pool.host else None
             self.paused[jobs[i]] = Checkpoint(decode.history[i], decode.decoders[i], slots)
             victims.append(jobs[i])
             needed -= growth[i]
