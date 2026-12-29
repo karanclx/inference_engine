@@ -3,6 +3,7 @@
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -62,12 +63,134 @@ class DiskTests(unittest.TestCase):
             self.assertTrue(disk.file.closed)
             self.assertFalse(list(self.directory.iterdir()))
 
+    def test_queued_write_holds_cpu_source_until_publication(self):
+        pool = self.pool(async_disk=True)
+        host = pool.host
+        disk = host.disk
+        entered, release = Event(), Event()
+        write = disk._write
+
+        def slow(slot):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError()
+            write(slot)
+
+        for x in pool.layers:
+            x.fill_(1)
+        with patch.object(disk, "_write", side_effect=slow):
+            try:
+                host.backup([1] * 8, None, [0, 1])
+                self.assertTrue(entered.wait(2))
+                self.assertFalse(disk.prefix.edges)
+                self.assertEqual(host.available, 0)
+                host.backup([2] * 8, None, [1, 2])
+                self.assertEqual(host.io.pending_pages, 2)
+            finally:
+                release.set()
+                host.drain()
+        self.assertEqual(host.available, host.count)
+        self.assertEqual(disk.prefix.match_tokens([1] * 9), 8)
+        self.assertEqual(host.io.submitted, 1)
+
+    def test_prefetch_is_private_until_verified_and_deduplicated(self):
+        pool = self.pool(async_disk=True, kv_prefetch=True, async_kv=True, kv_cache_dtype="int8")
+        host = pool.host
+        disk = host.disk
+        _, expected = self.run_prompt(pool, 1)
+        self.run_prompt(pool, 2)
+        ids = [1] * 9
+        entered, release = Event(), Event()
+        read = disk._read
+
+        def slow(slot):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError()
+            read(slot)
+
+        with patch.object(disk, "_read", side_effect=slow):
+            try:
+                self.assertFalse(pool.prefetch(ids, "another"))
+                self.assertTrue(pool.prefetch(ids))
+                self.assertTrue(entered.wait(2))
+                self.assertFalse(pool.prefetch(ids))
+                self.assertFalse(host.prefix.edges)
+                self.assertEqual(host.available, 0)
+                self.assertEqual(host.io.pending_pages, 2)
+                host.io.poll(demand=(ids, "different"))
+                self.assertEqual(host.io.waits, 0)
+            finally:
+                release.set()
+            start, actual = self.run_prompt(pool, 1)
+        self.assertEqual((start, disk.read, disk.hits), (8, 2, 0))
+        self.assertEqual((host.io.prefetches, host.io.completed), (1, 1))
+        torch.testing.assert_close(actual, expected)
+        self.assertFalse(pool.prefetch(ids))
+
+    def test_abandoned_prefetch_and_close_release_reservations(self):
+        pool = self.pool(async_disk=True, kv_prefetch=True)
+        host = pool.host
+        self.run_prompt(pool, 1)
+        self.run_prompt(pool, 2)
+        self.assertTrue(pool.prefetch([1] * 9))
+        host.io.pending[0][0].result(timeout=3)
+        host.io.poll()
+        self.assertEqual(host.available, 0)
+        host.close()
+        self.assertEqual(host.available, host.count)
+        self.assertEqual(host.disk.available, host.disk.count)
+        self.assertIsNone(host.io.ready)
+        self.assertTrue(host.disk.file.closed)
+
+    def test_submit_failure_rolls_back_pins(self):
+        pool = self.pool(async_disk=True, kv_prefetch=True)
+        host = pool.host
+        self.run_prompt(pool, 1)
+        self.run_prompt(pool, 2)
+        with patch.object(host.io.executor, "submit", side_effect=RuntimeError("stopped")):
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                pool.prefetch([1] * 9)
+        self.assertEqual(host.available, host.count)
+        self.assertEqual(host.disk.available, host.disk.count)
+        self.assertFalse(host.io.pending)
+
+    def test_failed_prefetch_releases_both_paths_and_recomputes(self):
+        pool = self.pool(async_disk=True, kv_prefetch=True)
+        host = pool.host
+        _, expected = self.run_prompt(pool, 1)
+        self.run_prompt(pool, 2)
+        with patch.object(host.disk, "_read", side_effect=OSError("unavailable")):
+            self.assertTrue(pool.prefetch([1] * 9))
+            host.drain()
+        self.assertEqual(host.io.failed, 1)
+        self.assertEqual(host.io.pending_pages, 0)
+        self.assertEqual(host.available, host.count)
+        self.assertEqual(host.disk.available, host.disk.count)
+        start, actual = self.run_prompt(pool, 1)
+        self.assertEqual(start, 0)
+        torch.testing.assert_close(actual, expected)
+
+    def test_speculative_write_pressure_and_failure(self):
+        pool = self.pool(async_disk=True)
+        host = pool.host
+        host.io.limit = 0
+        self.run_prompt(pool, 1)
+        self.assertEqual(host.io.dropped, 1)
+        host.io.limit = 1
+        with patch.object(host.disk, "_write", side_effect=OSError("full")):
+            self.run_prompt(pool, 2)
+        self.assertEqual((host.io.failed, host.disk.errors), (1, 1))
+        self.assertEqual(len(host.disk.free), host.disk.count)
+        self.assertEqual(host.available, host.count)
+
     def test_adaptive_bypass_prevents_disk_io(self):
-        pool = self.pool(offload_policy="adaptive", async_kv=True)
+        pool = self.pool(offload_policy="adaptive", async_kv=True, async_disk=True, kv_prefetch=True)
         self.run_prompt(pool, 1)
         self.run_prompt(pool, 2)
         host = pool.host
         host.feedback.read_ms = 1e6
+        self.assertFalse(pool.prefetch([1] * 9))
         self.assertEqual(pool.prefix.match_tokens([1] * 9), 0)
         self.assertEqual(self.run_prompt(pool, 1)[0], 0)
         self.assertEqual(host.disk.read, 0)
@@ -86,6 +209,8 @@ class DiskTests(unittest.TestCase):
 
     def test_invalid_disk_budgets(self):
         for options in (dict(disk_kv_tokens=16), dict(cpu_kv_tokens=8, disk_kv_tokens=3),
+                        dict(cpu_kv_tokens=8, async_disk=True),
+                        dict(cpu_kv_tokens=8, disk_kv_tokens=16, kv_prefetch=True),
                         dict(cpu_kv_tokens=8, disk_kv_dir=self.directory)):
             with self.assertRaises(ValueError):
                 PagePool(self.model, 12, 4, prefix_cache=True, **options)
