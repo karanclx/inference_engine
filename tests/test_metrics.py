@@ -136,3 +136,27 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.value("cpu_kv_prefix_pages"), 2)
         self.assertEqual(self.value("cpu_kv_pages_restored_total"), 4)
         self.assertEqual(self.value("cpu_kv_reserved_bytes"), 4096)
+
+    def test_transfer_flags_and_metrics(self):
+        from contextlib import redirect_stderr
+        import io
+
+        for flags in (["--async-kv"], ["--offload-policy", "reuse"],
+                      ["--cpu-kv-tokens", "16", "--prefix-cache", "--min-spill-tokens", "8"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                arguments(flags)
+        args = arguments(["--cpu-kv-tokens", "32", "--prefix-cache", "--async-kv",
+                          "--offload-policy", "reuse", "--step-tokens", "8", "--preempt",
+                          "--min-spill-tokens", "128"])
+        self.assertTrue(args.async_kv)
+        queue = SimpleNamespace(pending_pages=3, submitted=2, failed=1, stalls=0, dropped=0)
+        host = SimpleNamespace(count=8, free=[0], reserved_bytes=4096, written=12, restored=4,
+                               hits=2, snapshots=1, resumes=1, fallbacks=0, transfers=queue,
+                               policy=SimpleNamespace(skipped_pages=12, skipped_snapshots=3),
+                               prefix=SimpleNamespace(edges={1: 2, 2: 3}, evictions=5))
+        pool = SimpleNamespace(count=4, available=2, reserved_bytes=2048, host=host, prefix=None)
+        self.metrics = ServingMetrics(SimpleNamespace(pool=pool, preemptions=1, recomputed_tokens=0))
+        self.assertEqual(self.value("cpu_kv_private_pages"), 2)
+        self.assertEqual(self.value("cpu_kv_pending_pages"), 3)
+        self.assertEqual(self.value("cpu_kv_backup_failed_total"), 1)
+        self.assertEqual(self.value("cpu_kv_skipped_pages_total"), 12)
