@@ -46,9 +46,15 @@ class BatchDecoder:
         self.history = [[] for _ in rows] if remember else None
         self.replay_ids = None
         self.host_slots = None
+        self.lookahead = None
         self.cache = None
         self.padding = None
         self.inputs = None
+
+    def _look_ahead(self):
+        if self.lookahead is not None:
+            row, self.lookahead = self.lookahead, None
+            self.pool.prefetch(row.ids, row.adapter)
 
     def _prefill(self):
         prompts = [row.ids for row in self.rows]
@@ -56,6 +62,7 @@ class BatchDecoder:
             self.cache = PagedKVCache(self.pool, list(map(len, prompts)), adapters=self.adapters)
             if self.pool.prefix is not None:
                 prompts = self.cache.match(prompts)
+                self._look_ahead()
         width = max(map(len, prompts))
         pads = [width - len(ids) for ids in prompts]
         if self.pool is None and any(pads):
@@ -108,6 +115,7 @@ class BatchDecoder:
             # Replay contains generated tokens, which must stay private.
             if self.pool.prefix is not None and self.replay_ids is None:
                 self.cache.match([ids])
+                self._look_ahead()
         start = self.cache.length or self.cache.starts[0]
         end = min(len(ids), start + budget)
         self.inputs = torch.tensor([ids[start:end]], device=self.runner.device)
