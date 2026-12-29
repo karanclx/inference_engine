@@ -13,7 +13,9 @@ def prioritize(pending, slots, available, cost, prefix):
     Never replace a FIFO row with a more expensive reservation. Once a job has
     been skipped four times, no younger job may cross it until it is admitted.
     """
-    if slots < 1 or len(pending) < 2 or not prefix.edges:
+    if slots < 1 or len(pending) < 2:
+        return 0
+    if not prefix.edges and not (prefix.secondary and prefix.secondary.edges):
         return 0
     window = list(islice(pending, LOOKAHEAD))
     costs = {job: cost(job.row) for job in window}
