@@ -29,7 +29,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         if async_kv or offload_policy != "always" or min_spill_tokens:
             if not cpu_kv_tokens:
                 raise ValueError("transfer settings require a CPU KV budget")
-            if (offload_policy != "always" and not prefix_cache) or (min_spill_tokens and not preempt):
+            if (offload_policy == "reuse" and not prefix_cache) or (min_spill_tokens and not preempt):
                 raise ValueError("admission requires prefixes and spill thresholds require preemption")
         if cpu_kv_tokens and not (prefix_cache or preempt):
             raise ValueError("CPU KV offload requires prefix caching or preemption")
