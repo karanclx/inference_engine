@@ -77,6 +77,8 @@ class DynamicBatchProvider(PyTorchProvider):
     ) -> AsyncGenerator[str | ProviderResult, None]:
         if model.upstream_model != self.runner.name:
             raise ValueError("requested model differs from the loaded checkpoint")
+        if model.adapter is not None and model.adapter not in self.runner.adapters:
+            raise ValueError("unknown LoRA adapter")
         ids = await asyncio.to_thread(
             self.runner.tokenizer.encode, request.prompt,
             add_special_tokens=not isinstance(request, TextRequest) or request.add_special_tokens,
@@ -105,7 +107,7 @@ class DynamicBatchProvider(PyTorchProvider):
         # Each step produces at most one message per row. A slow reader can
         # buffer up to its requested limit without blocking unrelated streams.
         job = _Job(
-            BatchInput(ids, limit, request.temperature, sampler, constraint),
+            BatchInput(ids, limit, request.temperature, sampler, constraint, model.adapter),
             asyncio.get_running_loop().time() + self._wait,
             asyncio.Queue(maxsize=limit),
             stop=StopBuffer(request.stop) if isinstance(request, TextRequest) and request.stop else None,
