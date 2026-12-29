@@ -159,4 +159,10 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.value("cpu_kv_private_pages"), 2)
         self.assertEqual(self.value("cpu_kv_pending_pages"), 3)
         self.assertEqual(self.value("cpu_kv_backup_failed_total"), 1)
+        args = arguments(["--cpu-kv-tokens", "32", "--prefix-cache", "--offload-policy", "adaptive"])
+        self.assertEqual(args.offload_policy, "adaptive")
+        host.policy.feedback = SimpleNamespace(prefill_ms=2, write_ms=1, read_ms=.5,
+                                               demand=.25, probes=4, bypassed=7)
+        self.assertEqual(self.value("cpu_kv_adaptive_demand"), .25)
+        self.assertEqual(self.value("cpu_kv_adaptive_bypassed_total"), 7)
         self.assertEqual(self.value("cpu_kv_skipped_pages_total"), 12)
