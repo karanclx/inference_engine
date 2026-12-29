@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 
 from aiohttp import web
 
@@ -16,6 +17,8 @@ def arguments(argv=None):
     source.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
     source.add_argument("--echo", action="store_true", help="offline transport check without weights")
     parser.add_argument("--served-model-name", default="local")
+    parser.add_argument("--lora-modules", nargs="+", action="extend", default=[],
+                        metavar="NAME=DIR", help="local PEFT adapters served as model names")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--enable-metrics", action="store_true", help="serve Prometheus at /metrics")
     parser.add_argument("--offline", action="store_true")
@@ -40,6 +43,16 @@ def arguments(argv=None):
     parser.add_argument("--queue", type=int, default=32)
     parser.add_argument("--timeout", type=float, default=120)
     args = parser.parse_args(argv)
+    if args.lora_modules and (args.echo or args.awq_scales):
+        parser.error("--lora-modules requires a native model without AWQ folding")
+    args.adapters = {}
+    for item in args.lora_modules:
+        alias, _, path = item.partition("=")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", alias) or not path.strip():
+            parser.error("expected --lora-modules NAME=DIR")
+        if alias in args.adapters or alias == args.served_model_name:
+            parser.error(f"duplicate served model name {alias!r}")
+        args.adapters[alias] = path
     if args.sliding_window is not None and (args.echo or args.sliding_window < 1):
         parser.error("--sliding-window requires a positive size and a native decoder")
     if args.fuse_projections and args.echo:
@@ -74,6 +87,7 @@ def build_engine(args):
             awq_scales=args.awq_scales, kv_cache_dtype=args.kv_cache_dtype,
             precision=args.precision, fuse_projections=args.fuse_projections,
             sliding_window=args.sliding_window, local_files_only=args.offline,
+            lora_adapters=args.adapters,
         )
         tokenizer = runner.tokenizer
         provider = ContinuousBatchProvider(
@@ -83,13 +97,15 @@ def build_engine(args):
         )
     model = ModelSpec(args.served_model_name, "local", "echo" if args.echo else args.model,
                       args.max_tokens)
+    variants = [ModelSpec(name, "local", args.model, args.max_tokens, adapter=name)
+                for name in args.adapters]
     metrics = None
     if args.enable_metrics:
         from inference_engine.metrics import ServingMetrics
 
         metrics = ServingMetrics(provider)
     engine = InferenceEngine(
-        ModelRegistry([model]), {"local": provider}, max_concurrency=args.slots,
+        ModelRegistry([model, *variants]), {"local": provider}, max_concurrency=args.slots,
         max_queue_size=args.queue, timeout_seconds=args.timeout, metrics=metrics,
     )
     return engine, model, tokenizer
