@@ -102,7 +102,8 @@ def load_adapter(model, directory, *, base_name):
         for t in (pair["A"], pair["B"]):
             if not t.is_floating_point() or not torch.isfinite(t.to(base.dtype)).all():
                 raise ValueError(f"invalid LoRA weights for {target}")
-            factors.append(t.to(base).contiguous())
+            # Own a snapshot even on CPU when the source is memory mapped.
+            factors.append(t.to(base, copy=True).contiguous())
         updates.setdefault(module, []).append(Update(slice(start, start + outputs), *factors, scale))
     return updates
 
