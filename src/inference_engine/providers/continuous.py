@@ -22,10 +22,10 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         self, runner, *, page_size=None, prefix_cache=False, max_step_tokens=None,
         preempt=False, attention="torch", schedule_policy="fifo", cpu_kv_tokens=0,
         async_kv=False, offload_policy="always", min_spill_tokens=0,
-        disk_kv_tokens=0, disk_kv_dir=None, **options
+        disk_kv_tokens=0, disk_kv_dir=None, async_disk=False, kv_prefetch=False, **options
     ):
         super().__init__(runner, **options)
-        if (disk_kv_tokens or disk_kv_dir is not None) and page_size is None:
+        if (disk_kv_tokens or disk_kv_dir is not None or async_disk or kv_prefetch) and page_size is None:
             raise ValueError("disk KV requires paging")
         if attention != "torch" and page_size is None:
             raise ValueError("Metal attention requires paging")
@@ -61,6 +61,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
             runner.model, self.max_batch_tokens, page_size,
             prefix_cache=prefix_cache, attention=attention, kv_cache_dtype=runner.kv_cache_dtype,
             cpu_kv_tokens=cpu_kv_tokens, async_kv=async_kv, offload_policy=offload_policy,
+            async_disk=async_disk, kv_prefetch=kv_prefetch,
             min_spill_tokens=min_spill_tokens, disk_kv_tokens=disk_kv_tokens, disk_kv_dir=disk_kv_dir,
         )
         self.repacked_tokens = 0
@@ -116,6 +117,15 @@ class ContinuousBatchProvider(DynamicBatchProvider):
                 break
         return count
 
+    def _prefetch(self, waiting=(), batch=None):
+        if self.pool and self.pool.kv_prefetch:
+            job = waiting[0] if waiting else (self._pending[0] if self._pending else None)
+            if job and job.active:
+                if batch is not None and batch.cache is None:
+                    batch.lookahead = job.row
+                else:
+                    self.pool.prefetch(job.row.ids, job.row.adapter)
+
     async def _step(self, batch, jobs):
         self.forward_sizes[len(jobs)] += 1
         steps = await asyncio.to_thread(batch.step, [job.active for job in jobs])
@@ -125,7 +135,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         try:
             await self._run_batch(jobs)
         finally:
-            if self.pool and self.pool.host and self.pool.host.transfers:
+            if self.pool and self.pool.host and (self.pool.host.transfers or self.pool.host.io):
                 await asyncio.to_thread(self.pool.host.drain)
 
     async def _run_batch(self, jobs):
@@ -134,6 +144,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         batch = BatchDecoder(self.runner, [job.row for job in jobs], self.pool)
         try:
             while any(job.active for job in jobs):
+                self._prefetch(batch=batch)
                 await self._step(batch, jobs)
                 live = [i for i, job in enumerate(jobs) if job.active]
                 if not live:
