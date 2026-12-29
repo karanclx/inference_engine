@@ -29,7 +29,7 @@ def prioritize(pending, slots, available, cost, prefix):
         for index, job in enumerate(window):
             if costs[job] <= min(available, costs[head]):
                 if job not in scores:
-                    scores[job] = prefix.match_tokens(job.row.ids)
+                    scores[job] = prefix.match_tokens(job.row.ids, getattr(job.row, "adapter", None))
                 if scores[job] > best_score:
                     best, best_score = index, scores[job]
             if job.bypasses >= MAX_BYPASSES:
