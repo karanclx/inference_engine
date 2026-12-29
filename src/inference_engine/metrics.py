@@ -71,10 +71,16 @@ class _Scheduler:
                     yield CounterMetricFamily(f"inference_cpu_kv_{name}", f"Policy {name}.",
                                               value=getattr(policy, name))
             if disk := getattr(host, "disk", None):
+                if io := getattr(disk, "queue", None):
+                    yield GaugeMetricFamily("inference_disk_kv_pending_pages", "Queued disk pages.",
+                                            value=io.pending_pages)
+                    for name in ("submitted", "dropped", "failed", "prefetches", "completed", "waits"):
+                        yield CounterMetricFamily(f"inference_disk_kv_io_{name}",
+                                                  f"Disk queue {name}.", value=getattr(io, name))
                 for name, value in (
                     ("capacity_bytes", disk.count * disk.page_bytes),
                     ("prefix_pages", len(disk.prefix.edges)),
-                    ("private_pages", disk.count - disk.available),
+                    ("private_pages", disk.private_pages),
                 ):
                     yield GaugeMetricFamily(f"inference_disk_kv_{name}", f"Disk KV {name}.", value=value)
                 for name, value in (
@@ -89,7 +95,8 @@ class _Scheduler:
                                     value=len(host.prefix.edges))
             yield GaugeMetricFamily("inference_cpu_kv_private_pages", "Preempted CPU pages.",
                                     value=host.count - len(host.free) - len(host.prefix.edges)
-                                    - (queue.pending_pages if queue else 0))
+                                    - (queue.pending_pages if queue else 0)
+                                    - (host.io.read_pages if getattr(host, "io", None) else 0))
             for name, value in (
                 ("pages_written", host.written), ("pages_restored", host.restored),
                 ("prefix_hits", host.hits), ("evictions", host.prefix.evictions),
