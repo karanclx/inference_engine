@@ -12,9 +12,20 @@ class ModelRegistry:
     def __init__(self, models: Iterable[ModelSpec]) -> None:
         self._models: dict[str, ModelSpec] = {}
         for model in models:
-            if model.name in self._models:
-                raise ValueError(f"duplicate model name: {model.name}")
-            self._models[model.name] = model
+            self.register(model)
+
+    def register(self, model: ModelSpec) -> None:
+        if model.name in self._models:
+            raise ValueError(f"duplicate model name: {model.name}")
+        self._models[model.name] = model
+
+    def unregister(self, name: str) -> ModelSpec:
+        model = self.get(name)
+        del self._models[name]
+        return model
+
+    def find(self, name: str) -> ModelSpec | None:
+        return self._models.get(name)
 
     def get(self, name: str) -> ModelSpec:
         try:
