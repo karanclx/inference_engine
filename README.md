@@ -267,6 +267,11 @@ For changing workloads, `--offload-policy adaptive` uses measured prefill
 and transfer times, recent device misses and CPU pressure to decide when
 to copy or recompute. [See the tradeoffs and benchmarks](NOTES.md#48-adaptive-kv-offloading).
 
+If reused documents exceed CPU capacity, add `--disk-kv-tokens 8192`
+and optionally `--disk-kv-dir /private/tmp` to the CPU configuration.
+The worker uses a temporary file for prefixes and overflow snapshots.
+[SSD benchmarks and limitations](NOTES.md#49-disk-backed-kv-caching-and-ssd-offloading).
+
 Set `preempt=True` with `page_size` and `max_step_tokens` to admit requests
 based on prompt size. If KV fills up, the scheduler can pause a stream and
 rebuild its history later. This can shorten the initial wait but cause a
