@@ -1,0 +1,644 @@
+{
+  "config": {
+    "model": "Qwen/Qwen3-0.6B",
+    "device": "mps",
+    "kv_cache_dtype": "int8",
+    "length": 256,
+    "repeats": 3,
+    "offline": true,
+    "attention": "metal-decode",
+    "precision": "fp16"
+  },
+  "torch": "2.16.0",
+  "results": {
+    "hot": {
+      "medians": {
+        "device": {
+          "total_ms": 211.59491600701585,
+          "later_ms": 18.382333015324548,
+          "device_bytes": 16084992,
+          "host_bytes": 0,
+          "reused_tokens": 1280,
+          "device_evictions": 0,
+          "host_hits": 0,
+          "written_pages": 0,
+          "restored_pages": 0,
+          "host_evictions": 0
+        },
+        "tiered": {
+          "total_ms": 220.34037500270642,
+          "later_ms": 17.403395992005244,
+          "device_bytes": 16084992,
+          "host_bytes": 30277632,
+          "reused_tokens": 1280,
+          "device_evictions": 0,
+          "host_hits": 0,
+          "written_pages": 16,
+          "restored_pages": 0,
+          "host_evictions": 0
+        },
+        "larger_device": {
+          "total_ms": 198.93041806062683,
+          "later_ms": 16.974646016024053,
+          "device_bytes": 46362624,
+          "host_bytes": 0,
+          "reused_tokens": 1280,
+          "device_evictions": 0,
+          "host_hits": 0,
+          "written_pages": 0,
+          "restored_pages": 0,
+          "host_evictions": 0
+        }
+      },
+      "samples": {
+        "device": [
+          {
+            "total_ms": 205.4492070164997,
+            "later_ms": 18.382333015324548,
+            "device_bytes": 16084992,
+            "host_bytes": 0,
+            "reused_tokens": 1280,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 213.93875096691772,
+            "later_ms": 18.7020004959777,
+            "device_bytes": 16084992,
+            "host_bytes": 0,
+            "reused_tokens": 1280,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 211.59491600701585,
+            "later_ms": 17.582083004526794,
+            "device_bytes": 16084992,
+            "host_bytes": 0,
+            "reused_tokens": 1280,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          }
+        ],
+        "tiered": [
+          {
+            "total_ms": 208.6993349948898,
+            "later_ms": 16.96354198793415,
+            "device_bytes": 16084992,
+            "host_bytes": 30277632,
+            "reused_tokens": 1280,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 16,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 224.30020797764882,
+            "later_ms": 18.643500006874092,
+            "device_bytes": 16084992,
+            "host_bytes": 30277632,
+            "reused_tokens": 1280,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 16,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 220.34037500270642,
+            "later_ms": 17.403395992005244,
+            "device_bytes": 16084992,
+            "host_bytes": 30277632,
+            "reused_tokens": 1280,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 16,
+            "restored_pages": 0,
+            "host_evictions": 0
+          }
+        ],
+        "larger_device": [
+          {
+            "total_ms": 197.7241259883158,
+            "later_ms": 16.87243749620393,
+            "device_bytes": 46362624,
+            "host_bytes": 0,
+            "reused_tokens": 1280,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 211.80516699678265,
+            "later_ms": 18.447604496032,
+            "device_bytes": 46362624,
+            "host_bytes": 0,
+            "reused_tokens": 1280,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 198.93041806062683,
+            "later_ms": 16.974646016024053,
+            "device_bytes": 46362624,
+            "host_bytes": 0,
+            "reused_tokens": 1280,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          }
+        ]
+      }
+    },
+    "alternating": {
+      "medians": {
+        "device": {
+          "total_ms": 663.4166660078336,
+          "later_ms": 110.53641651233193,
+          "device_bytes": 16084992,
+          "host_bytes": 0,
+          "reused_tokens": 0,
+          "device_evictions": 80,
+          "host_hits": 0,
+          "written_pages": 0,
+          "restored_pages": 0,
+          "host_evictions": 0
+        },
+        "tiered": {
+          "total_ms": 382.44058200507425,
+          "later_ms": 35.564500009058975,
+          "device_bytes": 16084992,
+          "host_bytes": 30277632,
+          "reused_tokens": 1024,
+          "device_evictions": 80,
+          "host_hits": 4,
+          "written_pages": 32,
+          "restored_pages": 64,
+          "host_evictions": 0
+        },
+        "larger_device": {
+          "total_ms": 296.7310400563292,
+          "later_ms": 17.387104002409615,
+          "device_bytes": 46362624,
+          "host_bytes": 0,
+          "reused_tokens": 1024,
+          "device_evictions": 0,
+          "host_hits": 0,
+          "written_pages": 0,
+          "restored_pages": 0,
+          "host_evictions": 0
+        }
+      },
+      "samples": {
+        "device": [
+          {
+            "total_ms": 687.5607089605182,
+            "later_ms": 114.70131250098348,
+            "device_bytes": 16084992,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 80,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 658.8109559961595,
+            "later_ms": 110.53641651233193,
+            "device_bytes": 16084992,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 80,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 663.4166660078336,
+            "later_ms": 110.30031248810701,
+            "device_bytes": 16084992,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 80,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          }
+        ],
+        "tiered": [
+          {
+            "total_ms": 440.9676249488257,
+            "later_ms": 40.42264599411283,
+            "device_bytes": 16084992,
+            "host_bytes": 30277632,
+            "reused_tokens": 1024,
+            "device_evictions": 80,
+            "host_hits": 4,
+            "written_pages": 32,
+            "restored_pages": 64,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 373.70845800614916,
+            "later_ms": 35.564500009058975,
+            "device_bytes": 16084992,
+            "host_bytes": 30277632,
+            "reused_tokens": 1024,
+            "device_evictions": 80,
+            "host_hits": 4,
+            "written_pages": 32,
+            "restored_pages": 64,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 382.44058200507425,
+            "later_ms": 34.20091650332324,
+            "device_bytes": 16084992,
+            "host_bytes": 30277632,
+            "reused_tokens": 1024,
+            "device_evictions": 80,
+            "host_hits": 4,
+            "written_pages": 32,
+            "restored_pages": 64,
+            "host_evictions": 0
+          }
+        ],
+        "larger_device": [
+          {
+            "total_ms": 305.13720895396546,
+            "later_ms": 18.549728993093595,
+            "device_bytes": 46362624,
+            "host_bytes": 0,
+            "reused_tokens": 1024,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 296.7310400563292,
+            "later_ms": 17.057791003026068,
+            "device_bytes": 46362624,
+            "host_bytes": 0,
+            "reused_tokens": 1024,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 289.5170830306597,
+            "later_ms": 17.387104002409615,
+            "device_bytes": 46362624,
+            "host_bytes": 0,
+            "reused_tokens": 1024,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          }
+        ]
+      }
+    },
+    "miss": {
+      "medians": {
+        "device": {
+          "total_ms": 661.5896249713842,
+          "later_ms": 109.6672704879893,
+          "device_bytes": 16084992,
+          "host_bytes": 0,
+          "reused_tokens": 0,
+          "device_evictions": 80,
+          "host_hits": 0,
+          "written_pages": 0,
+          "restored_pages": 0,
+          "host_evictions": 0
+        },
+        "tiered": {
+          "total_ms": 743.8822500116657,
+          "later_ms": 121.50058349652681,
+          "device_bytes": 16084992,
+          "host_bytes": 30277632,
+          "reused_tokens": 0,
+          "device_evictions": 80,
+          "host_hits": 0,
+          "written_pages": 96,
+          "restored_pages": 0,
+          "host_evictions": 64
+        },
+        "larger_device": {
+          "total_ms": 659.1365399654023,
+          "later_ms": 109.80491650116164,
+          "device_bytes": 46362624,
+          "host_bytes": 0,
+          "reused_tokens": 0,
+          "device_evictions": 48,
+          "host_hits": 0,
+          "written_pages": 0,
+          "restored_pages": 0,
+          "host_evictions": 0
+        }
+      },
+      "samples": {
+        "device": [
+          {
+            "total_ms": 659.417789982399,
+            "later_ms": 109.6672704879893,
+            "device_bytes": 16084992,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 80,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 661.9874160096515,
+            "later_ms": 110.01481200219132,
+            "device_bytes": 16084992,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 80,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 661.5896249713842,
+            "later_ms": 109.66202049166895,
+            "device_bytes": 16084992,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 80,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          }
+        ],
+        "tiered": [
+          {
+            "total_ms": 723.4228749875911,
+            "later_ms": 120.78312449739315,
+            "device_bytes": 16084992,
+            "host_bytes": 30277632,
+            "reused_tokens": 0,
+            "device_evictions": 80,
+            "host_hits": 0,
+            "written_pages": 96,
+            "restored_pages": 0,
+            "host_evictions": 64
+          },
+          {
+            "total_ms": 745.9265000070445,
+            "later_ms": 121.50058349652681,
+            "device_bytes": 16084992,
+            "host_bytes": 30277632,
+            "reused_tokens": 0,
+            "device_evictions": 80,
+            "host_hits": 0,
+            "written_pages": 96,
+            "restored_pages": 0,
+            "host_evictions": 64
+          },
+          {
+            "total_ms": 743.8822500116657,
+            "later_ms": 123.72625000716653,
+            "device_bytes": 16084992,
+            "host_bytes": 30277632,
+            "reused_tokens": 0,
+            "device_evictions": 80,
+            "host_hits": 0,
+            "written_pages": 96,
+            "restored_pages": 0,
+            "host_evictions": 64
+          }
+        ],
+        "larger_device": [
+          {
+            "total_ms": 656.7219179996755,
+            "later_ms": 109.50993749429472,
+            "device_bytes": 46362624,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 48,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 659.491831989726,
+            "later_ms": 109.80491650116164,
+            "device_bytes": 46362624,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 48,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 659.1365399654023,
+            "later_ms": 109.92016649106517,
+            "device_bytes": 46362624,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 48,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          }
+        ]
+      }
+    },
+    "preempt": {
+      "medians": {
+        "device": {
+          "total_ms": 945.1237919856794,
+          "replay": 80,
+          "device_bytes": 9461760,
+          "host_bytes": 0,
+          "reused_tokens": 0,
+          "device_evictions": 5,
+          "host_hits": 0,
+          "written_pages": 0,
+          "restored_pages": 0,
+          "host_evictions": 0
+        },
+        "tiered": {
+          "total_ms": 998.8044579804409,
+          "replay": 0,
+          "device_bytes": 9461760,
+          "host_bytes": 9461760,
+          "reused_tokens": 0,
+          "device_evictions": 5,
+          "host_hits": 0,
+          "written_pages": 13,
+          "restored_pages": 5,
+          "host_evictions": 3
+        },
+        "larger_device": {
+          "total_ms": 611.1801669758279,
+          "replay": 0,
+          "device_bytes": 18923520,
+          "host_bytes": 0,
+          "reused_tokens": 0,
+          "device_evictions": 0,
+          "host_hits": 0,
+          "written_pages": 0,
+          "restored_pages": 0,
+          "host_evictions": 0
+        }
+      },
+      "samples": {
+        "device": [
+          {
+            "total_ms": 958.4364579932299,
+            "replay": 80,
+            "device_bytes": 9461760,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 5,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 944.3333329982124,
+            "replay": 80,
+            "device_bytes": 9461760,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 5,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 945.1237919856794,
+            "replay": 80,
+            "device_bytes": 9461760,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 5,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          }
+        ],
+        "tiered": [
+          {
+            "total_ms": 1000.6481249874923,
+            "replay": 0,
+            "device_bytes": 9461760,
+            "host_bytes": 9461760,
+            "reused_tokens": 0,
+            "device_evictions": 5,
+            "host_hits": 0,
+            "written_pages": 13,
+            "restored_pages": 5,
+            "host_evictions": 3
+          },
+          {
+            "total_ms": 998.4758339996915,
+            "replay": 0,
+            "device_bytes": 9461760,
+            "host_bytes": 9461760,
+            "reused_tokens": 0,
+            "device_evictions": 5,
+            "host_hits": 0,
+            "written_pages": 13,
+            "restored_pages": 5,
+            "host_evictions": 3
+          },
+          {
+            "total_ms": 998.8044579804409,
+            "replay": 0,
+            "device_bytes": 9461760,
+            "host_bytes": 9461760,
+            "reused_tokens": 0,
+            "device_evictions": 5,
+            "host_hits": 0,
+            "written_pages": 13,
+            "restored_pages": 5,
+            "host_evictions": 3
+          }
+        ],
+        "larger_device": [
+          {
+            "total_ms": 613.1279580004048,
+            "replay": 0,
+            "device_bytes": 18923520,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 611.1801669758279,
+            "replay": 0,
+            "device_bytes": 18923520,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          },
+          {
+            "total_ms": 610.5952910147607,
+            "replay": 0,
+            "device_bytes": 18923520,
+            "host_bytes": 0,
+            "reused_tokens": 0,
+            "device_evictions": 0,
+            "host_hits": 0,
+            "written_pages": 0,
+            "restored_pages": 0,
+            "host_evictions": 0
+          }
+        ]
+      },
+      "completion_matches_vs_device": {
+        "total": 6,
+        "tiered": 6,
+        "larger_device": 3
+      }
+    }
+  }
+}
