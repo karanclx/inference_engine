@@ -121,3 +121,18 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.value("prefix_hits_total"), 3)
         self.assertEqual(self.value("prefix_promotions_total"), 4)
         self.assertEqual(self.value("preemptions_total"), 2)
+
+    def test_cpu_tier_counters_and_cli(self):
+        args = arguments(["--prefix-cache", "--cpu-kv-tokens", "128"])
+        self.assertEqual(args.cpu_kv_tokens, 128)
+        args = arguments(["--step-tokens", "8", "--preempt", "--cpu-kv-tokens", "16"])
+        self.assertFalse(args.prefix_cache)
+        host = SimpleNamespace(count=8, free=[0], reserved_bytes=4096, written=12, restored=4,
+                               hits=2, snapshots=1, resumes=1, fallbacks=0,
+                               prefix=SimpleNamespace(edges={1: 2, 2: 3}, evictions=5))
+        pool = SimpleNamespace(count=4, available=2, reserved_bytes=2048, host=host, prefix=None)
+        self.metrics = ServingMetrics(SimpleNamespace(pool=pool, preemptions=1, recomputed_tokens=0))
+        self.assertEqual(self.value("cpu_kv_private_pages"), 5)
+        self.assertEqual(self.value("cpu_kv_prefix_pages"), 2)
+        self.assertEqual(self.value("cpu_kv_pages_restored_total"), 4)
+        self.assertEqual(self.value("cpu_kv_reserved_bytes"), 4096)
