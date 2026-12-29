@@ -4,12 +4,14 @@ from dataclasses import dataclass
 
 from tokenizers.decoders import DecodeStream
 
+from inference_engine.disk_kv import DiskSnapshot
+
 
 @dataclass
 class Checkpoint:
     tokens: list[int]
     decoder: DecodeStream
-    slots: list[int] | None = None
+    slots: list[int] | DiskSnapshot | None = None
 
 
 class Preemption:
@@ -23,7 +25,7 @@ class Preemption:
     def discard(self, job):
         saved = self.paused.pop(job)
         if saved.slots is not None:
-            self.pool.host.free.extend(saved.slots)
+            self.pool.host.discard(saved.slots)
 
     def close(self):
         for job in list(self.paused):
