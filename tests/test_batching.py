@@ -594,10 +594,11 @@ class PreemptionTests(unittest.IsolatedAsyncioTestCase):
         self.runner = make_runner()
         self.registry = ModelRegistry([ModelSpec("chat", "local", "tiny", 32)])
 
-    def setup_engine(self, capacity=16, slots=2, step=4, prefix=False):
+    def setup_engine(self, capacity=16, slots=2, step=4, prefix=False, host=0):
         self.provider = ContinuousBatchProvider(
             self.runner, max_batch_size=slots, wait_ms=100, page_size=4,
             max_batch_tokens=capacity, max_step_tokens=step, prefix_cache=prefix, preempt=True,
+            cpu_kv_tokens=host,
         )
         return InferenceEngine(self.registry, {"local": self.provider}, timeout_seconds=5)
 
@@ -621,6 +622,54 @@ class PreemptionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.finish_reason, expected[-1].finish_reason)
             self.assertEqual(result.usage, {"prompt_tokens": expected[-1].prompt_tokens,
                                            "completion_tokens": len(expected)})
+
+    async def test_cpu_snapshot_and_recompute_fallback(self):
+        for dtype in ("auto", "int8"):
+            self.runner = make_runner(dtype)
+            for host_tokens, prefix in ((4, True), (8, True), (8, False)):
+                engine = self.setup_engine(step=3, prefix=prefix, host=host_tokens)
+                await self.compare(engine, ["a", "b"], 14)
+                await self.provider._worker
+                host = self.provider.pool.host
+                self.assertEqual(self.provider.preemptions, 1)
+                self.assertEqual(host.available, host.count)
+                if host_tokens == 4:
+                    self.assertEqual((host.fallbacks, self.provider.recomputed_tokens), (1, 8))
+                else:
+                    self.assertEqual((host.snapshots, host.resumes), (1, 1))
+                    self.assertEqual(self.provider.recomputed_tokens, 0)
+                    self.assertFalse(host.prefix.edges)
+
+    async def test_snapshot_cleanup_on_cancel_and_restore_failure(self):
+        from inference_engine.providers.preemption import Preemption
+
+        for cancel in (True, False):
+            engine = self.setup_engine(prefix=True, host=16)
+            host = self.provider.pool.host
+            original = Preemption.protect_decode
+            loop = asyncio.get_running_loop()
+            tasks = {}
+
+            def cancel_paused(policy, *args):
+                partial = original(policy, *args)
+                if policy.paused:
+                    victim = next(iter(policy.paused))
+                    loop.call_soon_threadsafe(tasks[victim.row.ids[0]].cancel)
+                return partial
+
+            hook = (patch.object(Preemption, "protect_decode", cancel_paused) if cancel else
+                    patch.object(host, "resume", side_effect=RuntimeError("restore failed")))
+            with hook:
+                for i, prompt in enumerate(("a", "b"), 1):
+                    tasks[i] = asyncio.create_task(engine.infer(
+                        InferenceRequest("chat", prompt, max_tokens=15)))
+                results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+                await self.provider._worker
+            expected = asyncio.CancelledError if cancel else ProviderError
+            self.assertTrue(any(isinstance(r, expected) for r in results))
+            self.assertEqual(host.snapshots, 1)
+            self.assertEqual(host.available, host.count)
+            self.assertEqual(self.provider.pool.available, self.provider.pool.count)
 
     async def test_int8_preemption_matches_static_quantized_decode(self):
         self.runner = make_runner("int8")
