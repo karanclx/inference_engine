@@ -60,6 +60,13 @@ class _Scheduler:
                     yield CounterMetricFamily(f"inference_cpu_kv_backup_{name}",
                                               f"KV backup {name}.", value=getattr(queue, name))
             if policy := getattr(host, "policy", None):
+                if feedback := getattr(policy, "feedback", None):
+                    for name in ("prefill_ms", "write_ms", "read_ms", "demand"):
+                        yield GaugeMetricFamily(f"inference_cpu_kv_adaptive_{name}",
+                                                f"Adaptive KV estimate {name}.", value=getattr(feedback, name))
+                    for name in ("probes", "bypassed"):
+                        yield CounterMetricFamily(f"inference_cpu_kv_adaptive_{name}",
+                                                  f"Adaptive KV {name}.", value=getattr(feedback, name))
                 for name in ("skipped_pages", "skipped_snapshots"):
                     yield CounterMetricFamily(f"inference_cpu_kv_{name}", f"Policy {name}.",
                                               value=getattr(policy, name))
