@@ -3511,3 +3511,100 @@ python examples/benchmark_moe.py --device mps
 python examples/benchmark_moe.py --device cpu --repeats 2
 inference-serve --model /path/to/local-moe --offline --device mps --precision fp16 --fuse-projections
 ```
+
+## 43. LoRA adapter serving
+
+A separate merged checkpoint per fine-tune duplicates almost all of the
+weights. It also splits traffic into smaller batches. We now load one native
+decoder, one tokenizer and a set of local adapters at startup. Each request
+selects one adapter or the base. All rows share the continuous scheduler.
+
+The public interface follows [vLLM's named LoRA modules](https://docs.vllm.ai/en/latest/features/lora/).
+[SGLang's LoRA manager](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/lora/lora_manager.py)
+informed the separation between resident factors and batch-specific routing.
+Our implementation uses ordinary PyTorch operations on contiguous runs of
+rows. Disjoint runs for the same adapter incur additional kernel launches.
+
+### Try it
+
+Use adapters trained for the exact checkpoint and tokenizer you serve. Each
+directory must contain `adapter_config.json` and `adapter_model.safetensors`.
+Replace the example names and local directories with your own.
+
+```sh
+inference-serve --model Qwen/Qwen3-0.6B --device mps --precision fp16 \
+  --attention metal-decode --fuse-projections --prefix-cache \
+  --lora-modules math=./adapters/math code=./adapters/code
+
+# In another terminal
+curl http://127.0.0.1:8000/v1/models
+curl http://127.0.0.1:8000/v1/completions -H 'Content-Type: application/json' \
+  -d '{"model":"math","prompt":"The derivative of x squared is","max_tokens":16}'
+```
+
+Use `local` for the base unless you set `--served-model-name`. The same
+aliases work in streaming and chat requests. Clients can only choose a
+registered name. Restart the server to change adapters. The Python path is
+`TorchRunner.load(name, scratch=True, lora_adapters={"math": path})`
+followed by `runner.tokens(prompt, 16, adapter="math")`.
+
+### From a request to a projection
+
+1. [The loader](src/inference_engine/lora.py) checks the declared base ID
+   when present, rank, alpha, projection sizes, finite values and A/B pairs.
+   It maps logical targets onto the live modules after packing and places
+   factors alongside the model using its activation dtype.
+2. [BatchDecoder](src/inference_engine/batch_decoder.py) builds a row plan.
+   A projection computes the base output for everyone. For the selected
+   rows it adds `s (X Aᵀ) Bᵀ`, with A shaped [r, in], B shaped [out, r],
+   and s equal to alpha/r or alpha/sqrt(r) for rsLoRA. This avoids writing
+   shared parameters or allocating a dense weight delta. A packed V update
+   starts after Q and K, whose widths can differ under grouped-query attention.
+3. [Paged KV](src/inference_engine/paged_cache.py) moves the adapter ID with
+   each row. Compaction rebuilds the plan and preemption replays the original
+   request with its adapter. A mismatch fails before a KV write.
+4. [Prefix matching](src/inference_engine/prefix_cache.py) starts at a
+   distinct trie root for each alias, including during scheduling probes.
+   Even a change to the first MLP can alter later layers' keys and values
+   for the same text. Sharing those pages would silently corrupt predictions.
+
+Supported targets are attention Q/K/V/O and dense SwiGLU gate/up/down.
+Adapters can have different ranks, each uniform internally. FP32, FP16 and
+on-load INT8/INT4 bases are supported. AWQ folding changes the projection
+basis and exported INT4 files lack the metadata to undo that transformation.
+Those paths, expert weights, DoRA, saved extra modules, adapter-specific
+tokenizers and speculative decoding are outside this implementation. All
+adapters must fit in memory. No adapter training or live replacement.
+
+### M4 benchmark
+
+[Raw samples](benchmarks/lora_qwen3_m4.json) use the pretrained Qwen3-0.6B
+FP16 decoder, fused projections and paged Metal decode. The two synthetic
+rank-8 adapters target Q and V in all layers. Each adds 2.19 MiB of factor
+tensors to 1,137 MiB of base tensors. These counts exclude KV, temporary
+activations and allocator overhead.
+
+| Four requests | Prefill ms | Aggregate decode tokens/s |
+| --- | ---: | ---: |
+| Existing base path | 159.29 | 273.21 |
+| A, A, A, A | 163.38 | 264.25 |
+| Base, A, B, A together | 162.41 | 258.15 |
+| Same mix grouped into three sequential batches | 184.48 | 98.23 |
+
+Each row uses 128 prompt tokens and 16 teacher-forced decode steps.
+Times are medians over five runs after warmup, alternating execution order.
+The separate case sums the three batch times per trial. Mixed decode was
+5.5% below base-only throughput and 2.63× as fast as separate execution.
+Mixed and separate runs agreed on 68/68 next-token argmaxes, including
+prefill. Maximum absolute logit difference was 0.0625. These are decoder
+measurements with synthetic adapters. They exclude startup, HTTP and queue
+latency and say nothing about fine-tuning quality.
+
+[Projection tests](tests/test_lora.py) compare against independently
+merged weights. [Serving tests](tests/test_lora_server.py) check actual
+localhost requests, cold and warm prefixes, streaming and forced preemption.
+
+```sh
+python -m unittest discover -s tests -p 'test_lora*.py'
+python examples/benchmark_lora.py --offline
+```
