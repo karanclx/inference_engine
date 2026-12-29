@@ -52,12 +52,24 @@ class _Scheduler:
                                   value=p.recomputed_tokens)
         host = getattr(pool, "host", None)
         if host is not None:
+            queue = getattr(host, "transfers", None)
+            if queue:
+                yield GaugeMetricFamily("inference_cpu_kv_pending_pages", "Pending backup pages.",
+                                        value=queue.pending_pages)
+                for name in ("submitted", "failed", "stalls", "dropped"):
+                    yield CounterMetricFamily(f"inference_cpu_kv_backup_{name}",
+                                              f"KV backup {name}.", value=getattr(queue, name))
+            if policy := getattr(host, "policy", None):
+                for name in ("skipped_pages", "skipped_snapshots"):
+                    yield CounterMetricFamily(f"inference_cpu_kv_{name}", f"Policy {name}.",
+                                              value=getattr(policy, name))
             yield GaugeMetricFamily("inference_cpu_kv_reserved_bytes", "CPU KV tensor bytes.",
                                     value=host.reserved_bytes)
             yield GaugeMetricFamily("inference_cpu_kv_prefix_pages", "Cached CPU prefix pages.",
                                     value=len(host.prefix.edges))
             yield GaugeMetricFamily("inference_cpu_kv_private_pages", "Preempted CPU pages.",
-                                    value=host.count - len(host.free) - len(host.prefix.edges))
+                                    value=host.count - len(host.free) - len(host.prefix.edges)
+                                    - (queue.pending_pages if queue else 0))
             for name, value in (
                 ("pages_written", host.written), ("pages_restored", host.restored),
                 ("prefix_hits", host.hits), ("evictions", host.prefix.evictions),
