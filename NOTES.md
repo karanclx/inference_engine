@@ -3544,7 +3544,7 @@ curl http://127.0.0.1:8000/v1/completions -H 'Content-Type: application/json' \
 
 Use `local` for the base unless you set `--served-model-name`. The same
 aliases work in streaming and chat requests. Clients can only choose a
-registered name. Restart the server to change adapters. The Python path is
+registered name. For live changes, see [milestone 44](#44-dynamic-lora-loading-and-unloading). The Python path is
 `TorchRunner.load(name, scratch=True, lora_adapters={"math": path})`
 followed by `runner.tokens(prompt, 16, adapter="math")`.
 
@@ -3574,7 +3574,7 @@ on-load INT8/INT4 bases are supported. AWQ folding changes the projection
 basis and exported INT4 files lack the metadata to undo that transformation.
 Those paths, expert weights, DoRA, saved extra modules, adapter-specific
 tokenizers and speculative decoding are outside this implementation. All
-adapters must fit in memory. No adapter training or live replacement.
+adapters must fit in memory. Adapter training remains external.
 
 ### M4 benchmark
 
@@ -3607,4 +3607,104 @@ localhost requests, cold and warm prefixes, streaming and forced preemption.
 ```sh
 python -m unittest discover -s tests -p 'test_lora*.py'
 python examples/benchmark_lora.py --offline
+```
+
+## 44. Dynamic LoRA loading and unloading
+
+Previously, adding one adapter meant rebuilding the worker, loading all base
+weights and losing warm KV pages. A live worker now accepts a new adapter,
+replaces one under its current name, or retires it while other requests run.
+
+The load and unload routes and `load_inplace` flag follow
+[vLLM's runtime LoRA API](https://docs.vllm.ai/en/latest/features/lora/).
+[SGLang's HTTP server](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/entrypoints/http_server.py)
+also separates management operations from inference. This engine uses a
+single local worker and assigns each successful load a new generation.
+
+### Try it locally
+
+Use a trusted directory containing PEFT subdirectories for the exact base.
+Only the operator should be able to change these files. Set a separate
+administrator key in the shell where you launch the server. The example
+runs the worker in the background so the same shell can make admin calls.
+
+```sh
+export INFERENCE_LORA_ADMIN_KEY="$(openssl rand -hex 32)"
+inference-serve --model Qwen/Qwen3-0.6B --device mps --precision fp16 \
+  --fuse-projections --prefix-cache --lora-root ./adapters &
+```
+
+Once the server is ready, substitute your own adapter directories for
+`math-v1` and `math-v2`. Each needs `adapter_config.json` and
+`adapter_model.safetensors`. Paths resolve under the configured root.
+
+```sh
+admin_lora() {
+  curl -sS "http://127.0.0.1:8000/v1/$1" \
+    -H "Authorization: Bearer $INFERENCE_LORA_ADMIN_KEY" \
+    -H 'Content-Type: application/json' -d "$2"
+}
+admin_lora load_lora_adapter '{"lora_name":"math","lora_path":"math-v1"}'
+curl http://127.0.0.1:8000/v1/models
+curl http://127.0.0.1:8000/v1/completions -H 'Content-Type: application/json' \
+  -d '{"model":"math","prompt":"The derivative of x squared is","max_tokens":16}'
+admin_lora load_lora_adapter '{"lora_name":"math","lora_path":"math-v2","load_inplace":true}'
+admin_lora unload_lora_adapter '{"lora_name":"math"}'
+```
+
+If `INFERENCE_API_KEY` is configured, use it as a bearer token for discovery
+and inference. The admin key only authorizes management. Without
+`--lora-root` the two management routes are absent. The Python equivalents
+are `await engine.lora_runtime.load("math", "math-v1")`,
+`await engine.lora_runtime.load("math", "math-v2", load_inplace=True)`
+and `await engine.lora_runtime.unload("math")` on the serving event loop.
+
+### Why requests stay consistent
+
+- [LoRARuntime](src/inference_engine/lora_runtime.py) serializes writers.
+  Loading and validation happen on a thread. The old alias remains available
+  until the new snapshot is published without yielding the event loop.
+  Invalid weights or cancellation during staging preserve the old mapping.
+  Duplicate names require explicit replacement. The base is protected.
+- [HTTP handling](src/inference_engine/http_api.py) checks the live registry.
+  A change during prompt parsing returns 409 so the caller can retry.
+  After resolution, even a queued request holds the original snapshot.
+  [Batch rows](src/inference_engine/batch_decoder.py) carry the factors
+  through chunking, compaction and replay. The base weights never change.
+- Prefix roots use a generation string such as `math#2`. Overwriting the
+  same directory and reloading cannot hit pages from `math#1`. Old pages
+  age out through normal eviction and hold no references to adapter tensors.
+- Unloading removes discovery and future access immediately. Existing work
+  keeps its factors until its last reference disappears. Allocators may
+  retain freed storage. Plan for both generations during replacement.
+  There is no automatic weight eviction or persistence across restarts.
+  Use `--lora-modules` for aliases that should return on startup.
+
+### M4 benchmark
+
+[Benchmark script](examples/benchmark_dynamic_lora.py) and
+[raw timings](benchmarks/dynamic_lora_qwen3_m4.json) use cached Qwen3-0.6B,
+FP16, fused projections, Metal decode and two synthetic rank-8 Q/V adapters.
+Medians cover five trials after warmup with alternating mode order.
+The startup baseline rebuilds the engine in the same process. Timings
+exclude process launch, teardown, downloads and HTTP. Live operations
+start with an already loaded base. Each timed boundary synchronizes MPS.
+
+| Operation | Startup-only worker | Live worker |
+| --- | ---: | ---: |
+| Add A | 596.78 ms | 24.69 ms |
+| Change A to B | 637.98 ms | 23.05 ms |
+| Remove alias | Requires rebuild | 0.046 ms |
+| Warm generation after B, up to 16 tokens | 237.17 ms | 236.57 ms |
+
+Rebuilding took **27.7× as long** as live replacement. Warm generation was similar.
+All 10 measured greedy completions matched across modes. This tests
+serving consistency with synthetic factors. It does not evaluate accuracy
+of a trained adapter or latency under sustained traffic. Unload measures
+alias removal, with no active requests, and does not measure physical
+device memory reclamation.
+
+```sh
+python -m unittest discover -s tests -p 'test_lora*.py'
+python examples/benchmark_dynamic_lora.py
 ```
