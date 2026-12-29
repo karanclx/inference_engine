@@ -63,6 +63,8 @@ async def run_budgeted(provider, jobs):
                 provider.batch_sizes[count] += 1
                 provider.refilled_rows += count
 
+            if decode and (not recovery or not recovery.paused):
+                provider._prefetch(jobs[n + int(partial is not None):])
             used = n
             if decode:
                 await provider._step(decode, jobs[:n])
@@ -82,6 +84,8 @@ async def run_budgeted(provider, jobs):
                                            remember=provider.preempt)
                     if saved:
                         partial.restore(saved)
+                if not decode and (not recovery or not recovery.paused):
+                    provider._prefetch(jobs[n + (size or 1):], batch=partial)
                 if size:
                     await provider._step(partial, jobs[n:n + size])
                     used += size * max(
