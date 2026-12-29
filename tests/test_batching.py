@@ -50,6 +50,32 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         self.runner = make_runner()
         self.registry = ModelRegistry([ModelSpec("chat", "local", "tiny", 8)])
 
+    async def test_waiting_job_prefetch_in_both_scheduler_loops(self):
+        for step in (None, 3):
+            provider = ContinuousBatchProvider(
+                self.runner, page_size=4, max_batch_tokens=12, max_step_tokens=step,
+                max_batch_size=1, wait_ms=0, prefix_cache=True, cpu_kv_tokens=8,
+                disk_kv_tokens=24, async_disk=True, kv_prefetch=True, async_kv=True,
+            )
+            host = provider.pool.host
+            self.addCleanup(host.close)
+            engine = self.engine(provider)
+
+            async def request(word):
+                return await engine.infer(InferenceRequest("chat", " ".join([word] * 9), max_tokens=2))
+
+            expected = await request("a")
+            await request("b")
+            _, actual = await asyncio.gather(request("c"), request("a"))
+            await provider._worker
+            self.assertEqual(actual.output, expected.output)
+            self.assertEqual(host.io.completed, 1)
+            self.assertEqual(host.disk.hits, 0)
+            self.assertEqual(host.hits, 1)
+            self.assertFalse(host.io.pending)
+            self.assertEqual(host.available, host.count)
+            self.assertEqual(host.disk.available, host.disk.count)
+
     async def test_window_admits_prompts_longer_than_the_page_pool(self):
         self.runner.model.set_sliding_window(5)
         provider = ContinuousBatchProvider(
@@ -624,18 +650,19 @@ class PreemptionTests(unittest.IsolatedAsyncioTestCase):
                                            "completion_tokens": len(expected)})
 
     async def test_disk_snapshot_and_corrupt_replay(self):
-        for fail in (False, True):
+        for asynchronous, fail in ((False, False), (False, True), (True, False), (True, True)):
             self.runner = make_runner("int8")
-            engine = self.setup_engine(step=3, host=4, disk_kv_tokens=8, async_kv=True)
+            engine = self.setup_engine(step=3, host=4, disk_kv_tokens=8, async_kv=True,
+                                       async_disk=asynchronous)
             host = self.provider.pool.host
             self.addCleanup(host.close)
             disk = host.disk
             original = disk._read
 
-            def read(slot):
+            def read(slot, *args):
                 if fail and disk.read:
                     raise OSError("second page unreadable")
-                original(slot)
+                original(slot, *args)
 
             with patch.object(disk, "_read", side_effect=read):
                 await self.compare(engine, ["a", "b"], 14)
