@@ -623,6 +623,18 @@ class PreemptionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.usage, {"prompt_tokens": expected[-1].prompt_tokens,
                                            "completion_tokens": len(expected)})
 
+    async def test_adaptive_replay_without_prefix_cache(self):
+        engine = self.setup_engine(step=3, host=16, async_kv=True, offload_policy="adaptive")
+        host = self.provider.pool.host
+        self.addCleanup(host.close)
+        host.feedback.write_ms = 1e6
+        host.feedback.prefill_ms = 1
+        await self.compare(engine, ["a", "b"], 14)
+        await self.provider._worker
+        self.assertEqual(self.provider.recomputed_tokens, 8)
+        self.assertEqual(host.policy.skipped_snapshots, 1)
+        self.assertEqual(host.available, host.count)
+
     async def test_async_int8_snapshot_and_small_history_policy(self):
         self.runner = make_runner("int8")
         for threshold in (8, 9):
