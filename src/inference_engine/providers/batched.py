@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from inference_engine.batch_decoder import BatchDecoder, BatchInput
 from inference_engine.choices import ChoiceCursor
 from inference_engine.errors import PromptLimitError
+from inference_engine.lora_runtime import ResidentAdapter
 from inference_engine.models import InferenceRequest, ModelSpec
 from inference_engine.provider import ProviderResult
 from inference_engine.providers.pytorch import PyTorchProvider
@@ -77,7 +78,8 @@ class DynamicBatchProvider(PyTorchProvider):
     ) -> AsyncGenerator[str | ProviderResult, None]:
         if model.upstream_model != self.runner.name:
             raise ValueError("requested model differs from the loaded checkpoint")
-        if model.adapter is not None and model.adapter not in self.runner.adapters:
+        factors = model.factors if isinstance(model, ResidentAdapter) else None
+        if model.adapter is not None and factors is None and model.adapter not in self.runner.adapters:
             raise ValueError("unknown LoRA adapter")
         ids = await asyncio.to_thread(
             self.runner.tokenizer.encode, request.prompt,
@@ -107,7 +109,7 @@ class DynamicBatchProvider(PyTorchProvider):
         # Each step produces at most one message per row. A slow reader can
         # buffer up to its requested limit without blocking unrelated streams.
         job = _Job(
-            BatchInput(ids, limit, request.temperature, sampler, constraint, model.adapter),
+            BatchInput(ids, limit, request.temperature, sampler, constraint, model.adapter, factors),
             asyncio.get_running_loop().time() + self._wait,
             asyncio.Queue(maxsize=limit),
             stop=StopBuffer(request.stop) if isinstance(request, TextRequest) and request.stop else None,
