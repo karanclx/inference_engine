@@ -39,8 +39,11 @@ class PyTorchProvider:
     ) -> AsyncGenerator[str | ProviderResult, None]:
         if model.upstream_model != self.runner.name:
             raise ValueError("requested model differs from the loaded checkpoint")
+        if model.adapter is not None and not isinstance(self.runner, TorchRunner):
+            raise ValueError("speculation with LoRA is unsupported")
         steps = self.runner.tokens(
-            request.prompt, request.max_tokens or model.max_tokens, request.temperature
+            request.prompt, request.max_tokens or model.max_tokens, request.temperature,
+            **({"adapter": model.adapter} if model.adapter is not None else {}),
         )
         while True:
             step = await self._advance(steps)
