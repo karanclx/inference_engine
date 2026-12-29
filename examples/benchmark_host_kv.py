@@ -67,6 +67,14 @@ def transfer_stats(host):
         raise AssertionError("unfinished or failed KV copies")
     result = dict(stalls=queue.stalls if queue else 0, dropped=queue.dropped if queue else 0,
                   skipped_pages=host.policy.skipped_pages, skipped_spills=host.policy.skipped_snapshots)
+    if disk := host.disk:
+        if disk.available != disk.count:
+            raise AssertionError("leaked disk KV slots")
+        result.update(nocache=int(disk.nocache), disk_hits=disk.hits, disk_written=disk.written, disk_read=disk.read,
+                      disk_bytes=disk.count * disk.page_bytes, disk_errors=disk.errors,
+                      disk_resumes=disk.resumes, disk_evictions=disk.prefix.evictions)
+        if disk.errors:
+            raise AssertionError("disk KV I/O failure")
     if host.feedback:
         host.feedback.collect()
         result.update({key: getattr(host.feedback, key) for key in (
@@ -77,10 +85,11 @@ def transfer_stats(host):
 async def pressure(runner, args, mode, **options):
     host = mode == "tiered"
     large = mode == "larger_device"
+    host_budget = options.pop("cpu_kv_tokens", 160 if host else 0)
     provider = ContinuousBatchProvider(
         runner, max_batch_size=2, wait_ms=100, page_size=16, max_step_tokens=160,
         max_batch_tokens=320 if large else 160, prefix_cache=True, preempt=True, attention=args.attention,
-        cpu_kv_tokens=160 if host else 0, **options,
+        cpu_kv_tokens=host_budget, **options,
     )
     engine = InferenceEngine(ModelRegistry([ModelSpec("local", "local", runner.name, 40)]),
                              {"local": provider})
