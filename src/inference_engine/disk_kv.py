@@ -7,6 +7,7 @@ from zlib import crc32
 
 import torch
 
+from inference_engine.disk_transfers import DiskTransfers
 from inference_engine.prefix_cache import PrefixCache
 
 
@@ -18,7 +19,7 @@ class DiskSnapshot:
 class DiskKV:
     """Fixed offsets, one staging page and a separate trie of complete prefixes."""
 
-    def __init__(self, storage, page_size, tokens, directory):
+    def __init__(self, storage, page_size, tokens, directory, *, asynchronous=False):
         self.count = tokens // page_size
         self.size = page_size
         self.page_bytes = sum(x[0].nbytes for x in storage)
@@ -33,9 +34,10 @@ class DiskKV:
         self.free = list(reversed(range(self.count)))
         self.checks = {}
         self.written = self.read = self.hits = self.errors = 0
-        self.snapshots = self.resumes = 0
+        self.snapshots = self.resumes = self.private_pages = 0
         # The file grows on demand. Never open or deserialize an existing cache.
         self.file = TemporaryFile(dir=directory, buffering=0)
+        self.queue = DiskTransfers() if asynchronous else None
         self.nocache = False
         if sys.platform == "darwin":
             import fcntl
@@ -55,37 +57,128 @@ class DiskKV:
             self.free.append(self.prefix.evict())
         return [self.free.pop() for _ in range(count)]
 
-    def _write(self, slot):
+    def _write(self, slot, data=None):
+        data = self.buffer if data is None else data
         self.file.seek(slot * self.page_bytes)
-        if self.file.write(self.buffer) != self.page_bytes:
+        if self.file.write(data) != self.page_bytes:
             raise OSError("short KV write")
-        self.checks[slot] = crc32(self.buffer)
+        self.checks[slot] = crc32(data)
         self.written += 1
 
-    def _read(self, slot):
+    def _read(self, slot, data=None):
+        data = self.buffer if data is None else data
         self.file.seek(slot * self.page_bytes)
-        if (self.file.readinto(self.buffer) != self.page_bytes
-                or crc32(self.buffer) != self.checks[slot]):
+        if (self.file.readinto(data) != self.page_bytes
+                or crc32(data) != self.checks[slot]):
             raise OSError("incomplete or corrupt KV page")
         self.read += 1
 
+    def close(self):
+        try:
+            if self.queue:
+                self.queue.close()
+        finally:
+            self.file.close()
+
     @torch.inference_mode()
-    def backup(self, ids, adapter, storage, slots):
+    def _store(self, storage, slots, path, reused):
+        for i in range(reused, len(path)):
+            for target, source in zip(self.stage, storage, strict=True):
+                target[0].copy_(source[slots[i]])
+            self._write(path[i])
+
+    def backup(self, ids, adapter, host, slots):
+        queue = self.queue
+        if queue:
+            queue.poll()
+            if len(queue.pending) >= queue.limit:
+                queue.dropped += 1
+                return
         count = min(len(slots), self.available)
         tokens = ids[:count * self.size]
         path = self.prefix.acquire(tokens, adapter, complete=True)
         reused = len(path)
-        try:
-            path.extend(self._allocate(count - reused))
-            for i in range(reused, count):
-                for target, source in zip(self.stage, storage, strict=True):
-                    target[0].copy_(source[slots[i]])
-                self._write(path[i])
-            self.prefix.publish(tokens, path, reused, self.free, adapter)
-        except OSError:
-            self.errors += 1
-        finally:
+        if reused == count:
             self.prefix.release(path, self.free)
+            return
+        path.extend(self._allocate(count - reused))
+        # The caller releases its CPU path immediately after submission.
+        held = host.prefix.acquire(tokens, adapter, complete=True) if queue else slots
+
+        def finish(success):
+            try:
+                if success:
+                    self.prefix.publish(tokens, path, reused, self.free, adapter)
+                else:
+                    self.errors += 1
+            finally:
+                self.prefix.release(path, self.free)
+                if queue:
+                    host.prefix.release(held, host.free)
+
+        if queue:
+            queue.submit(count - reused, lambda: self._store(host.storage, held, path, reused), finish)
+            return
+        try:
+            self._store(host.storage, held, path, reused)
+        except OSError:
+            finish(False)
+        except BaseException:
+            finish(False)
+            raise
+        else:
+            finish(True)
+
+    @torch.inference_mode()
+    def _load(self, storage, pages, added):
+        for page, slot in zip(pages, added, strict=True):
+            self._read(page)
+            for target, source in zip(storage, self.stage, strict=True):
+                target[slot].copy_(source[0])
+
+    def prefetch(self, ids, adapter, host, device_hit):
+        """Reserve one complete missing CPU suffix without touching device pages."""
+        queue = self.queue
+        queue.poll()
+        if queue.read_key is not None or queue.ready is not None or len(queue.pending) >= queue.limit:
+            return False
+        length = self.prefix.match_tokens(ids, adapter)
+        if length <= device_hit:
+            return False
+        slots = host.prefix.acquire(ids, adapter)
+        start = len(slots)
+        end = length // self.size
+        if end <= start or end - start > host.available:
+            host.prefix.release(slots, host.free)
+            return False
+        path = self.prefix.acquire(ids, adapter)
+        added = host._allocate(end - start)
+        tokens = tuple(ids[:length])
+
+        def finish(success):
+            self.prefix.release(path, self.free)
+            try:
+                if success:
+                    slots.extend(added)
+                    host.prefix.publish(tokens, slots, start, host.free, adapter)
+                    # A competing backup must not evict the next prompt before handoff.
+                    queue.ready = host.prefix, slots, host.free
+                else:
+                    host.free.extend(added)
+                    self.errors += 1
+                    self._invalidate()
+            finally:
+                if queue.ready is None:
+                    host.prefix.release(slots, host.free)
+
+        queue.submit(len(added), lambda: self._load(host.storage, path[start:], added),
+                     finish, key=(tokens, adapter))
+        return True
+
+    def _invalidate(self):
+        # In-flight paths and private snapshots remain reserved.
+        while self.prefix.idle:
+            self.free.append(self.prefix.evict())
 
     @torch.inference_mode()
     def promote(self, ids, adapter, host, slots, device_hit):
@@ -98,10 +191,11 @@ class DiskKV:
                 return
             added = host._allocate(end - start)
             try:
-                for page, slot in zip(path[start:end], added, strict=True):
-                    self._read(page)
-                    for target, source in zip(host.storage, self.stage, strict=True):
-                        target[slot].copy_(source[0])
+                args = host.storage, path[start:end], added
+                if self.queue:
+                    self.queue.executor.submit(self._load, *args).result()
+                else:
+                    self._load(*args)
             except BaseException as error:
                 host.free.extend(added)
                 if not isinstance(error, OSError):
@@ -110,8 +204,7 @@ class DiskKV:
                 # Drop descendants too. Private snapshot slots stay reserved.
                 self.prefix.release(path, self.free)
                 path.clear()
-                while self.prefix.idle:
-                    self.free.append(self.prefix.evict())
+                self._invalidate()
                 return
             slots.extend(added)
             host.prefix.publish(ids[:end * self.size], slots, start, host.free, adapter)
@@ -124,6 +217,7 @@ class DiskKV:
         if len(pages) > self.available:
             return None
         slots = self._allocate(len(pages))
+        pending = None
         try:
             for i, page in enumerate(pages):
                 host._transfer([page], [0], storage=self.stage)
@@ -131,24 +225,48 @@ class DiskKV:
                 if valid < self.size:
                     for x in self.stage:
                         x[0, valid:].zero_()
-                self._write(slots[i])
+                if self.queue:
+                    if pending:
+                        pending.result()
+                    pending = self.queue.executor.submit(self._write, slots[i], bytes(self.buffer))
+                else:
+                    self._write(slots[i])
+            if pending:
+                pending.result()
         except BaseException as error:
+            if pending:
+                pending.exception()
             self.free.extend(slots)
             if not isinstance(error, OSError):
                 raise
             self.errors += 1
             return None
+        self.private_pages += len(slots)
         self.snapshots += 1
         return DiskSnapshot(tuple(slots))
 
     @torch.inference_mode()
     def resume(self, host, pages, snapshot):
+        pending = None
+        if self.queue:
+            self.queue.poll(drain=True)
+            scratch = bytearray(self.page_bytes)
+            pending = self.queue.executor.submit(self._read, snapshot.slots[0], scratch)
         try:
-            for page, slot in zip(pages, snapshot.slots, strict=True):
-                self._read(slot)
+            for i, (page, slot) in enumerate(zip(pages, snapshot.slots, strict=True)):
+                if pending:
+                    pending.result()
+                    self.buffer[:] = scratch
+                    if i + 1 < len(pages):
+                        pending = self.queue.executor.submit(self._read, snapshot.slots[i + 1], scratch)
+                else:
+                    self._read(slot)
                 host._transfer([page], [0], storage=self.stage, restore=True)
         except OSError:
             self.errors += 1
             return False
+        finally:
+            if pending:
+                pending.exception()
         self.resumes += 1
         return True
