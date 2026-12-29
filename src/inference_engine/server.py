@@ -39,6 +39,8 @@ def arguments(argv=None):
     parser.add_argument("--preempt", action="store_true")
     parser.add_argument("--schedule-policy", choices=("fifo", "lpm"), default="fifo")
     parser.add_argument("--prefix-cache", action="store_true")
+    parser.add_argument("--cpu-kv-tokens", type=int, default=0,
+                        help="host KV capacity in tokens for prefix reuse and preemption")
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--slots", type=int, default=8)
     parser.add_argument("--queue", type=int, default=32)
@@ -72,6 +74,9 @@ def arguments(argv=None):
         parser.error("--preempt requires --step-tokens")
     if args.page_size < 1 or args.batch_tokens < 1 or args.batch_tokens % args.page_size:
         parser.error("choose a positive batch token budget divisible by the page size")
+    if (args.cpu_kv_tokens < 0 or args.cpu_kv_tokens % args.page_size
+            or (args.cpu_kv_tokens and (args.echo or not (args.prefix_cache or args.preempt)))):
+        parser.error("--cpu-kv-tokens requires a model, page alignment and --prefix-cache or --preempt")
     return args
 
 
@@ -97,6 +102,7 @@ def build_engine(args):
             runner, max_batch_size=args.batch_size, max_batch_tokens=args.batch_tokens,
             page_size=args.page_size, max_step_tokens=args.step_tokens, preempt=args.preempt,
             prefix_cache=args.prefix_cache, attention=args.attention, schedule_policy=args.schedule_policy,
+            cpu_kv_tokens=args.cpu_kv_tokens,
         )
     model = ModelSpec(args.served_model_name, "local", "echo" if args.echo else args.model,
                       args.max_tokens)
