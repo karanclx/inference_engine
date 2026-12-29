@@ -101,7 +101,10 @@ class TransformerDecoder(nn.Module):
         x = self.embed_tokens(input_ids)
         tables = tuple(t.to(x.dtype) for t in tables)
         present = []
+        transfer = storage.transfer if isinstance(storage, PagedKVCache) else None
         for index, layer in enumerate(self.layers):
+            if transfer:
+                transfer.wait(index)
             x, kv = layer(x, tables, None if past is None else past[index], offset, padding_mask, project)
             if use_cache and storage is None:
                 if past is None and layer.self_attn.qkv_proj is not None:
