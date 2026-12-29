@@ -111,3 +111,158 @@ class AdapterServing(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(events and all(e["model"] == "blue" for e in events))
                 self.assertEqual("".join(e["choices"][0]["delta"].get("content", "")
                                          for e in events), reference["blue"])
+
+    async def test_runtime_http(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self.fixture(root)
+            args.lora_root = directory
+            engine, model, tok = build_engine(args)
+            for invalid in (None, "client"):
+                with self.assertRaises(ValueError):
+                    create_app(engine, model, api_key="client", admin_key=invalid)
+            app = create_app(engine, model, tokenizer=tok, api_key="client", admin_key="admin")
+            user = {"Authorization": "Bearer client"}
+            admin = {"Authorization": "Bearer admin"}
+            load, unload = "/v1/load_lora_adapter", "/v1/unload_lora_adapter"
+            alias = dict(lora_name="math")
+            payload = dict(**alias, lora_path="red")
+            async with TestClient(TestServer(app)) as client:
+                for headers in ({}, user):
+                    self.assertEqual((await client.post(load, headers=headers, json=payload)).status, 401)
+                async def change(url, body, status=200):
+                    response = await client.post(url, headers=admin, json=body)
+                    self.assertEqual(response.status, status, await response.text())
+
+                await change(load, payload)
+                await change(load, payload, 409)
+                await change(unload, dict(lora_name="local"), 409)
+                await change(load, dict(payload, load_inplace="true"), 400)
+                listing = await (await client.get("/v1/models", headers=user)).json()
+                self.assertIn("math", [item["id"] for item in listing["data"]])
+                prompt = "word1 word2 word3 word4 word5 word6 word7"
+
+                async def generate(status=200):
+                    response = await client.post("/v1/completions", headers=user, json=dict(
+                        model="math", prompt=prompt, max_tokens=5, temperature=0))
+                    self.assertEqual(response.status, status)
+                    if status == 200:
+                        return (await response.json())["choices"][0]["text"]
+
+                prefix = engine._providers["local"].pool.prefix
+                first = await generate()
+                await change(load, dict(payload, lora_path="missing", load_inplace=True), 400)
+                self.assertEqual(await generate(), first)
+                self.assertEqual(prefix.hits, 1)
+                await change(load, dict(payload, lora_path="blue", load_inplace=True))
+                self.assertNotEqual(await generate(), first)
+                self.assertEqual(prefix.hits, 1)
+                await change(unload, alias)
+                await change(unload, alias, 404)
+                await generate(404)
+                self.assertEqual((await client.get("/v1/models/math", headers=user)).status, 404)
+                await change(load, payload)
+                self.assertEqual(await generate(), first)
+                self.assertEqual(prefix.hits, 1)
+
+    async def test_queued_snapshot_survives_unload_and_name_reuse(self):
+        with TemporaryDirectory() as directory:
+            args = self.fixture(Path(directory))
+            args.lora_root = directory
+            args.slots = 1
+            engine, _, _ = build_engine(args)
+            runtime = engine.lora_runtime
+            prompt = "word1 word2 word3 word4 word5 word6 word7"
+            request = InferenceRequest("red", prompt, max_tokens=5)
+            expected = (await engine.infer(request)).output
+            async with engine._capacity:
+                queued = asyncio.create_task(engine.infer(request))
+                await asyncio.sleep(0)
+                self.assertEqual(engine._pending, 1)
+                await runtime.unload("red")
+                await runtime.load("red", "blue")
+            self.assertEqual((await queued).output, expected)
+            self.assertNotEqual((await engine.infer(request)).output, expected)
+
+    async def test_stream_snapshot_after_unload(self):
+        with TemporaryDirectory() as directory:
+            args = self.fixture(Path(directory))
+            args.lora_root = directory
+            engine, _, _ = build_engine(args)
+            request = InferenceRequest("red", "word1 word2", max_tokens=12)
+            expected = (await engine.infer(request)).output
+            async with engine.stream(request) as events:
+                await engine.lora_runtime.unload("red")
+                self.assertEqual("".join([item.delta async for item in events]), expected)
+            self.assertNotIn("red", engine.lora_runtime.runner.adapters)
+
+    async def test_runtime_paths_and_concurrent_writers(self):
+        from inference_engine.lora_runtime import AdapterError
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self.fixture(root)
+            args.lora_root = str(root / "red")
+            (root / "red" / "escape").symlink_to(root / "blue", target_is_directory=True)
+            runtime = build_engine(args)[0].lora_runtime
+            for path in ("../blue", "escape", str(root / "blue"), ""):
+                with self.assertRaises(AdapterError):
+                    await runtime.load("new", path)
+            results = await asyncio.gather(runtime.load("new", "."), runtime.load("new", "."),
+                                           return_exceptions=True)
+            self.assertEqual(sum(isinstance(r, AdapterError) for r in results), 1)
+            self.assertIn("new", runtime.runner.adapters)
+
+    async def test_cancelled_replace_leaves_old_generation_live(self):
+        import threading
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as directory:
+            args = self.fixture(Path(directory))
+            args.lora_root = directory
+            engine, _, _ = build_engine(args)
+            runtime = engine.lora_runtime
+            old = engine.find_model("red")
+            read = runtime._read
+            started = threading.Event()
+            release = threading.Event()
+
+            def delayed(path):
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError
+                return read(path)
+
+            with patch.object(runtime, "_read", delayed):
+                swap = asyncio.create_task(runtime.load("red", "blue", load_inplace=True))
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                    await engine.infer(InferenceRequest("red", "word1", max_tokens=2))
+                    swap.cancel()
+                finally:
+                    release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await swap
+            self.assertIs(engine.find_model("red"), old)
+
+    async def test_same_path_reload_releases_old_factors(self):
+        import gc
+        import shutil
+        import weakref
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self.fixture(root)
+            args.lora_root = directory
+            engine, _, _ = build_engine(args)
+            runtime = engine.lora_runtime
+            tensor = weakref.ref(next(iter(runtime.runner.adapters["red"].values()))[0].a)
+            request = InferenceRequest("red", "word1 word2 word3 word4 word5 word6 word7", max_tokens=5)
+            expected = (await engine.infer(request)).output
+            filename = "adapter_model.safetensors"
+            shutil.copyfile(root / "blue" / filename, root / "red" / filename)
+            self.assertEqual((await engine.infer(request)).output, expected)
+            await runtime.load("red", "red", load_inplace=True)
+            self.assertNotEqual((await engine.infer(request)).output, expected)
+            gc.collect()
+            self.assertIsNone(tensor())
