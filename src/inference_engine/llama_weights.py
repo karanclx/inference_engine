@@ -34,6 +34,7 @@ def load_decoder(name: str | Checkpoint, *, local_files_only: bool = False,
         if precision != "int4" or awq_scales is not None:
             raise ValueError("prequantized checkpoints require int4 precision without AWQ scales")
         decoder = load_int4(spec, raw, checkpoint.weights)
+        decoder.prequantized = True
         decoder.source_transformers_version = raw.get("transformers_version")
         return decoder
 
