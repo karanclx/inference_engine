@@ -346,3 +346,117 @@ class ChunkedCacheTests(unittest.TestCase):
             start = end
         cache.close()
         self.assertEqual(len(pool.prefix.idle), 19)
+
+
+class HostCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.model = decoder()
+
+    def prefill(self, pool, ids, *, chunks=False):
+        cache = PagedKVCache(pool, [len(ids)], chunked=chunks)
+        try:
+            tail, = cache.match([ids])
+            width = 3 if chunks else len(tail)
+            for start in range(0, len(tail), width):
+                x = torch.tensor([tail[start:start + width]])
+                y = self.model(x, use_cache=True, past_key_values=cache).logits
+            return cache.starts[0], y[:, -1]
+        finally:
+            cache.close()
+
+    def test_cpu_capacity_and_int8_roundtrip(self):
+        for bad in (-4, True, 2, 1.0):
+            with self.assertRaises(ValueError):
+                PagePool(self.model, 12, 4, prefix_cache=True, cpu_kv_tokens=bad)
+        for dtype in ("auto", "int8"):
+            pool = PagePool(self.model, 12, 4, prefix_cache=True, cpu_kv_tokens=24,
+                            kv_cache_dtype=dtype)
+            host = pool.host
+            self.assertEqual(host.reserved_bytes, 2 * pool.reserved_bytes)
+            self.assertTrue(all(x.device.type == "cpu" for x in host.storage))
+            a = list(range(12))
+            self.prefill(pool, a)
+            self.prefill(pool, [18] * 12)
+            self.assertEqual(pool.prefix.match_tokens(a), 8)
+            self.assertEqual(pool.prefix.match_tokens(a, "different#2"), 0)
+            self.assertEqual((host.hits, host.restored), (0, 0))
+            start, logits = self.prefill(pool, a, chunks=True)
+            self.assertEqual(start, 8)  # An aligned prompt still needs its last page.
+            ref = PagePool(self.model, 12, 4, prefix_cache=True, kv_cache_dtype=dtype)
+            _, expected = self.prefill(ref, a)
+            torch.testing.assert_close(logits, expected, atol=1e-5, rtol=1e-4)
+            self.assertEqual((host.hits, host.restored), (1, 2))
+            self.assertEqual(pool.available, pool.count)
+            self.assertEqual(host.available, host.count)
+
+    def test_partial_promotion_and_branching_under_pressure(self):
+        pool = PagePool(self.model, 16, 4, prefix_cache=True, cpu_kv_tokens=32)
+        a = list(range(12))
+        self.prefill(pool, a)
+        self.prefill(pool, [9] * 8)
+        self.assertEqual(len(list(pool.prefix._matches(a + [1]))), 2)
+        start, _ = self.prefill(pool, a + [1])
+        self.assertEqual((start, pool.host.restored), (12, 1))
+        rng = random.Random(46)
+        for i in range(50):
+            row = [rng.randrange(3)] * 4 + [rng.randrange(4)] * 4 + [rng.randrange(6)] * 5
+            _, logits = self.prefill(pool, row, chunks=bool(i % 2))
+            expected = self.model(torch.tensor([row])).logits[:, -1]
+            torch.testing.assert_close(logits, expected, atol=1e-5, rtol=1e-4)
+            for tier in (pool, pool.host):
+                self.assertEqual(sorted(tier.free + list(tier.prefix.idle)), list(range(tier.count)))
+        self.assertGreater(pool.host.prefix.evictions, 0)
+
+    def test_failed_transfers_release_reservations(self):
+        pool = PagePool(self.model, 12, 4, prefix_cache=True, cpu_kv_tokens=24)
+        host = pool.host
+        ids = list(range(9))
+        with patch.object(host, "_transfer", side_effect=RuntimeError("copy")):
+            with self.assertRaises(RuntimeError):
+                self.prefill(pool, ids)
+            self.assertFalse(host.prefix.edges)
+            with self.assertRaises(RuntimeError):
+                host.spill([0, 1])
+        self.prefill(pool, ids)
+        self.prefill(pool, [19] * 12)
+        with patch.object(host, "_transfer", side_effect=RuntimeError("copy")):
+            with self.assertRaises(RuntimeError):
+                self.prefill(pool, ids)
+        self.assertEqual(pool.available, pool.count)
+        self.assertEqual(host.available, host.count)
+        self.assertEqual(self.prefill(pool, ids)[0], 8)
+
+    def test_noncontiguous_int8_data_and_scale_copies(self):
+        pool = PagePool(self.model, 16, 4, prefix_cache=True, cpu_kv_tokens=8, kv_cache_dtype="int8")
+        host = pool.host
+        for layer in host.device:
+            layer[3].fill_(7)
+            layer[1].fill_(5)
+        slots = host.spill([3, 1])
+        self.assertIsNone(host.spill([0]))
+        self.assertEqual(host.available, 0)
+        host.resume([0, 2], slots)
+        for layer in host.device:
+            self.assertTrue((layer[0] == 7).all())
+            self.assertTrue((layer[2] == 5).all())
+        self.assertFalse(host.prefix.edges)
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "requires Metal")
+    @torch.inference_mode()
+    def test_mps_snapshot_exact_codes_and_scales(self):
+        pool = PagePool(self.model.half().to("mps"), 16, 4, cpu_kv_tokens=12,
+                        kv_cache_dtype="int8")
+        host = pool.host
+        saved = []
+        for tensor in host.device:
+            source = torch.randint(-127, 128, tensor.shape, dtype=torch.int8)
+            if tensor.dtype == torch.float32:
+                source = source.float().abs() / 47
+            tensor.copy_(source)
+            saved.append(source[[2, 3, 0]])
+        slots = host.spill([2, 3, 0])
+        for tensor in host.device:
+            tensor.zero_()
+        host.resume([1, 0, 3], slots)
+        for tensor, original in zip(host.device, saved, strict=True):
+            self.assertTrue(torch.equal(tensor.cpu()[[1, 0, 3]], original))
