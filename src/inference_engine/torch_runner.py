@@ -52,6 +52,7 @@ class TorchRunner:
         if model.config.is_encoder_decoder or not tokenizer.is_fast:
             raise ValueError("expected a decoder-only model and fast tokenizer")
         self.name = name
+        self.adapters = {}
         self.model = model.to(device).eval()
         self.tokenizer = tokenizer
         self.device = torch.device(device)
@@ -70,7 +71,7 @@ class TorchRunner:
     def load(
         cls, name: str, *, device="cpu", use_cache=True, local_files_only=False, scratch=False,
         preallocate=False, precision="fp32", awq_scales=None, kv_cache_dtype="auto",
-        fuse_projections=False, sliding_window=None,
+        fuse_projections=False, sliding_window=None, lora_adapters=None,
     ):
         """Load once at startup. Never execute custom repository code."""
         _check_kv(kv_cache_dtype, preallocate)
@@ -85,6 +86,8 @@ class TorchRunner:
             raise ValueError("use fp32, or select the scratch backend for fp16, int8 or int4")
         if awq_scales is not None and precision != "int4":
             raise ValueError("AWQ scales require int4 precision")
+        if lora_adapters and (not scratch or awq_scales is not None):
+            raise ValueError("LoRA requires a native decoder without AWQ folding")
         options = dict(local_files_only=local_files_only, trust_remote_code=False)
         tokenizer = AutoTokenizer.from_pretrained(name, use_fast=True, **options)
         if scratch:
@@ -115,25 +118,42 @@ class TorchRunner:
             model = AutoModelForCausalLM.from_pretrained(
                 name, use_safetensors=True, dtype=torch.float32, **options
             )
-        return cls(
+        runner = cls(
             name, model, tokenizer, device=device, use_cache=use_cache, preallocate=preallocate,
             kv_cache_dtype=kv_cache_dtype,
         )
 
+        if lora_adapters:
+            from inference_engine.lora import load_adapter
+
+            if getattr(model, "prequantized", False):
+                raise ValueError("prequantized INT4 checkpoints lack LoRA scaling metadata")
+            for alias, path in lora_adapters.items():
+                if not isinstance(alias, str) or not alias.strip():
+                    raise ValueError("expected a nonempty adapter name")
+                runner.adapters[alias] = load_adapter(model, path, base_name=name)
+        return runner
+
     @torch.inference_mode()
-    def forward(self, ids: list[int], cache=None):
+    def forward(self, ids: list[int], cache=None, *, lora=None):
         """Prefill with the full prompt, then evaluate only uncached IDs."""
         inputs = torch.tensor([ids], dtype=torch.long, device=self.device)
         result = self.model(
             input_ids=inputs, use_cache=self.use_cache, past_key_values=cache,
+            **({"lora": lora} if lora is not None else {}),
             **({"logits_to_keep": 1} if self._last_only else {}),
         )
         return result.logits[0, -1], result.past_key_values
 
     def tokens(
-        self, prompt: str, max_tokens: int, temperature: float | None = None
+        self, prompt: str, max_tokens: int, temperature: float | None = None, *, adapter=None
     ) -> Iterator[TokenStep]:
         """All mutable state, including the KV cache, belongs to this request."""
+        options = {}
+        if adapter is not None:
+            from inference_engine.lora import LoRABatch
+
+            options["lora"] = LoRABatch(self.adapters, [adapter])
         ids = self.tokenizer.encode(prompt, add_special_tokens=True)
         prompt_len = len(ids)
         if not prompt_len or max_tokens < 1 or prompt_len + max_tokens > self.context:
@@ -146,7 +166,7 @@ class TorchRunner:
         cache = storage
         try:
             for count in range(1, max_tokens + 1):
-                logits, cache = self.forward(ids if count == 1 or cache is None else ids[-1:], cache)
+                logits, cache = self.forward(ids if count == 1 or cache is None else ids[-1:], cache, **options)
                 token = select_token(logits, temperature)
                 del logits
                 ids.append(token)
