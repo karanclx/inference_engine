@@ -256,6 +256,13 @@ better use of the same unified memory.
 inference-serve --prefix-cache --cpu-kv-tokens 4096 --step-tokens 256 --preempt --enable-metrics
 ```
 
+For [asynchronous KV transfers](NOTES.md#47-asynchronous-kv-transfers-and-selective-offloading),
+add `--async-kv`. With mostly unique prompts, try `--offload-policy reuse`
+to defer CPU backups until the second observation. Keep the default
+`always` for alternating documents. With preemption, `--min-spill-tokens 128`
+replays shorter histories. Benchmark locally with
+`python examples/benchmark_async_kv.py --offline`.
+
 Set `preempt=True` with `page_size` and `max_step_tokens` to admit requests
 based on prompt size. If KV fills up, the scheduler can pause a stream and
 rebuild its history later. This can shorten the initial wait but cause a
