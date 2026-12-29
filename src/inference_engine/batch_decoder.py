@@ -1,6 +1,6 @@
 """Scratch-model batch steps with independent generation state for each row."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 import torch
@@ -25,6 +25,7 @@ class BatchInput:
     sampler: RowSampler | None = None
     constraint: Constraint | None = None
     adapter: str | None = None
+    factors: dict | None = field(default=None, repr=False, compare=False)
 
 
 class BatchDecoder:
@@ -35,7 +36,10 @@ class BatchDecoder:
         self.runner = runner
         self.rows = rows
         self.adapters = tuple(row.adapter for row in rows)
-        self.lora = LoRABatch(runner.adapters, self.adapters) if any(a is not None for a in self.adapters) else None
+        # Rows retain their generation through compaction and preemption.
+        factors = {row.adapter: row.factors if row.factors is not None else runner.adapters[row.adapter]
+                   for row in rows if row.adapter is not None}
+        self.lora = LoRABatch(factors, self.adapters) if factors else None
         self.decoders = [DecodeStream(skip_special_tokens=True) for _ in rows]
         self.counts = [0] * len(rows)
         self.history = [[] for _ in rows] if remember else None
