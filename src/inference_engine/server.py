@@ -39,6 +39,11 @@ def arguments(argv=None):
     parser.add_argument("--preempt", action="store_true")
     parser.add_argument("--schedule-policy", choices=("fifo", "lpm"), default="fifo")
     parser.add_argument("--prefix-cache", action="store_true")
+    parser.add_argument("--async-kv", action="store_true", help="pipeline CPU KV transfers")
+    parser.add_argument("--offload-policy", choices=("always", "reuse"), default="always",
+                        help="back up every prefix or only recently repeated pages")
+    parser.add_argument("--min-spill-tokens", type=int, default=0,
+                        help="recompute shorter preempted histories instead of copying them")
     parser.add_argument("--cpu-kv-tokens", type=int, default=0,
                         help="host KV capacity in tokens for prefix reuse and preemption")
     parser.add_argument("--max-tokens", type=int, default=512)
@@ -77,6 +82,12 @@ def arguments(argv=None):
     if (args.cpu_kv_tokens < 0 or args.cpu_kv_tokens % args.page_size
             or (args.cpu_kv_tokens and (args.echo or not (args.prefix_cache or args.preempt)))):
         parser.error("--cpu-kv-tokens requires a model, page alignment and --prefix-cache or --preempt")
+    if (args.async_kv or args.offload_policy != "always" or args.min_spill_tokens) and not args.cpu_kv_tokens:
+        parser.error("transfer settings require --cpu-kv-tokens")
+    if args.offload_policy == "reuse" and not args.prefix_cache:
+        parser.error("reuse requires --prefix-cache")
+    if args.min_spill_tokens < 0 or (args.min_spill_tokens and not args.preempt):
+        parser.error("--min-spill-tokens requires --preempt and a nonnegative threshold")
     return args
 
 
@@ -102,7 +113,8 @@ def build_engine(args):
             runner, max_batch_size=args.batch_size, max_batch_tokens=args.batch_tokens,
             page_size=args.page_size, max_step_tokens=args.step_tokens, preempt=args.preempt,
             prefix_cache=args.prefix_cache, attention=args.attention, schedule_policy=args.schedule_policy,
-            cpu_kv_tokens=args.cpu_kv_tokens,
+            cpu_kv_tokens=args.cpu_kv_tokens, async_kv=args.async_kv,
+            offload_policy=args.offload_policy, min_spill_tokens=args.min_spill_tokens,
         )
     model = ModelSpec(args.served_model_name, "local", "echo" if args.echo else args.model,
                       args.max_tokens)
