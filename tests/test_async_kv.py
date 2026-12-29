@@ -42,6 +42,23 @@ class TransferTests(unittest.TestCase):
         finally:
             cache.close()
 
+    def test_adaptive_bypass_and_recovery(self):
+        pool = self.pool(offload_policy="adaptive")
+        host = pool.host
+        _, expected = self.prefill(pool, self.ids)
+        host.drain()
+        for token, cost, hit in ((22, 1e6, 0), (23, 1e-9, 8)):
+            self.prefill(pool, [token] * 12)
+            host.drain()
+            host.feedback.read_ms = cost
+            self.assertEqual(pool.prefix.match_tokens(self.ids, None), hit)
+            start, actual = self.prefill(pool, self.ids)
+            host.drain()
+            self.assertEqual(start, hit)
+            torch.testing.assert_close(actual, expected)
+        self.assertEqual(host.feedback.bypassed, 1)
+        self.assertEqual(host.hits, 1)
+
     def test_reuse_admits_only_repeated_path_and_isolates_generations(self):
         pool = self.pool(offload_policy="reuse")
         host = pool.host
