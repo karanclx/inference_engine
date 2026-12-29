@@ -44,6 +44,9 @@ def arguments(argv=None):
                         help="CPU KV policy: always, repeated prefixes, or measured costs and reuse")
     parser.add_argument("--min-spill-tokens", type=int, default=0,
                         help="recompute shorter preempted histories instead of copying them")
+    parser.add_argument("--disk-kv-tokens", type=int, default=0,
+                        help="worker-local disk capacity in tokens behind CPU KV")
+    parser.add_argument("--disk-kv-dir", help="existing directory for the temporary KV file")
     parser.add_argument("--cpu-kv-tokens", type=int, default=0,
                         help="host KV capacity in tokens for prefix reuse and preemption")
     parser.add_argument("--max-tokens", type=int, default=512)
@@ -82,6 +85,10 @@ def arguments(argv=None):
     if (args.cpu_kv_tokens < 0 or args.cpu_kv_tokens % args.page_size
             or (args.cpu_kv_tokens and (args.echo or not (args.prefix_cache or args.preempt)))):
         parser.error("--cpu-kv-tokens requires a model, page alignment and --prefix-cache or --preempt")
+    if (args.disk_kv_tokens < 0 or args.disk_kv_tokens % args.page_size
+            or (args.disk_kv_tokens and not args.cpu_kv_tokens)
+            or (args.disk_kv_dir is not None and (not args.disk_kv_tokens or not os.path.isdir(args.disk_kv_dir)))):
+        parser.error("disk KV requires --cpu-kv-tokens, a page-aligned disk budget and a valid directory")
     if (args.async_kv or args.offload_policy != "always" or args.min_spill_tokens) and not args.cpu_kv_tokens:
         parser.error("transfer settings require --cpu-kv-tokens")
     if args.offload_policy == "reuse" and not args.prefix_cache:
@@ -113,6 +120,7 @@ def build_engine(args):
             runner, max_batch_size=args.batch_size, max_batch_tokens=args.batch_tokens,
             page_size=args.page_size, max_step_tokens=args.step_tokens, preempt=args.preempt,
             prefix_cache=args.prefix_cache, attention=args.attention, schedule_policy=args.schedule_policy,
+            disk_kv_tokens=args.disk_kv_tokens, disk_kv_dir=args.disk_kv_dir,
             cpu_kv_tokens=args.cpu_kv_tokens, async_kv=args.async_kv,
             offload_policy=args.offload_policy, min_spill_tokens=args.min_spill_tokens,
         )
@@ -147,6 +155,16 @@ def main():
     engine, model, tokenizer = build_engine(args)
     app = create_app(engine, model, tokenizer=tokenizer, api_key=os.getenv("INFERENCE_API_KEY"),
                      admin_key=admin_key)
+    if args.cpu_kv_tokens:
+        async def close_cache(app):
+            provider = engine._providers[model.provider]
+            try:
+                if provider._worker:
+                    await provider._worker
+            finally:
+                provider.pool.host.close()
+
+        app.on_cleanup.append(close_cache)
     web.run_app(app, host="127.0.0.1", port=args.port, handler_cancellation=True, access_log=None)
 
 
