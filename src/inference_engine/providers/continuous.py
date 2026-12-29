@@ -20,11 +20,13 @@ class ContinuousBatchProvider(DynamicBatchProvider):
 
     def __init__(
         self, runner, *, page_size=None, prefix_cache=False, max_step_tokens=None,
-        preempt=False, attention="torch", schedule_policy="fifo", **options
+        preempt=False, attention="torch", schedule_policy="fifo", cpu_kv_tokens=0, **options
     ):
         super().__init__(runner, **options)
         if attention != "torch" and page_size is None:
             raise ValueError("Metal attention requires paging")
+        if cpu_kv_tokens and not (prefix_cache or preempt):
+            raise ValueError("CPU KV offload requires prefix caching or preemption")
         if prefix_cache and page_size is None:
             raise ValueError("prefix caching requires a page size")
         if schedule_policy not in ("fifo", "lpm"):
@@ -49,6 +51,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         self.pool = None if page_size is None else PagePool(
             runner.model, self.max_batch_tokens, page_size,
             prefix_cache=prefix_cache, attention=attention, kv_cache_dtype=runner.kv_cache_dtype,
+            cpu_kv_tokens=cpu_kv_tokens,
         )
         self.repacked_tokens = 0
         self.refilled_rows = 0
