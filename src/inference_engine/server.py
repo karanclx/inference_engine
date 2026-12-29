@@ -19,6 +19,7 @@ def arguments(argv=None):
     parser.add_argument("--served-model-name", default="local")
     parser.add_argument("--lora-modules", nargs="+", action="extend", default=[],
                         metavar="NAME=DIR", help="local PEFT adapters served as model names")
+    parser.add_argument("--lora-root", help="enable runtime LoRA under this trusted directory")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--enable-metrics", action="store_true", help="serve Prometheus at /metrics")
     parser.add_argument("--offline", action="store_true")
@@ -43,6 +44,8 @@ def arguments(argv=None):
     parser.add_argument("--queue", type=int, default=32)
     parser.add_argument("--timeout", type=float, default=120)
     args = parser.parse_args(argv)
+    if args.lora_root is not None and (not args.lora_root.strip() or args.echo or args.awq_scales):
+        parser.error("--lora-root requires a directory and a native model without AWQ folding")
     if args.lora_modules and (args.echo or args.awq_scales):
         parser.error("--lora-modules requires a native model without AWQ folding")
     args.adapters = {}
@@ -97,24 +100,35 @@ def build_engine(args):
         )
     model = ModelSpec(args.served_model_name, "local", "echo" if args.echo else args.model,
                       args.max_tokens)
-    variants = [ModelSpec(name, "local", args.model, args.max_tokens, adapter=name)
-                for name in args.adapters]
+    registry = ModelRegistry([model])
+    runtime = None
+    if args.lora_root:
+        from inference_engine.lora_runtime import LoRARuntime
+
+        runtime = LoRARuntime(runner, registry, model, args.lora_root)
+    else:
+        for name in args.adapters:
+            registry.register(ModelSpec(name, "local", args.model, args.max_tokens, adapter=name))
     metrics = None
     if args.enable_metrics:
         from inference_engine.metrics import ServingMetrics
 
         metrics = ServingMetrics(provider)
     engine = InferenceEngine(
-        ModelRegistry([model, *variants]), {"local": provider}, max_concurrency=args.slots,
-        max_queue_size=args.queue, timeout_seconds=args.timeout, metrics=metrics,
+        registry, {"local": provider}, max_concurrency=args.slots,
+        max_queue_size=args.queue, timeout_seconds=args.timeout, metrics=metrics, lora_runtime=runtime,
     )
     return engine, model, tokenizer
 
 
 def main():
     args = arguments()
+    admin_key = os.getenv("INFERENCE_LORA_ADMIN_KEY")
+    if args.lora_root and not admin_key:
+        raise SystemExit("Set INFERENCE_LORA_ADMIN_KEY to enable runtime LoRA")
     engine, model, tokenizer = build_engine(args)
-    app = create_app(engine, model, tokenizer=tokenizer, api_key=os.getenv("INFERENCE_API_KEY"))
+    app = create_app(engine, model, tokenizer=tokenizer, api_key=os.getenv("INFERENCE_API_KEY"),
+                     admin_key=admin_key)
     web.run_app(app, host="127.0.0.1", port=args.port, handler_cancellation=True, access_log=None)
 
 
