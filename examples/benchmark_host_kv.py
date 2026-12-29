@@ -65,8 +65,13 @@ def transfer_stats(host):
     queue = host.transfers
     if queue and (queue.failed or queue.pending):
         raise AssertionError("unfinished or failed KV copies")
-    return dict(stalls=queue.stalls if queue else 0, dropped=queue.dropped if queue else 0,
-                skipped_pages=host.policy.skipped_pages, skipped_spills=host.policy.skipped_snapshots)
+    result = dict(stalls=queue.stalls if queue else 0, dropped=queue.dropped if queue else 0,
+                  skipped_pages=host.policy.skipped_pages, skipped_spills=host.policy.skipped_snapshots)
+    if host.feedback:
+        host.feedback.collect()
+        result.update({key: getattr(host.feedback, key) for key in (
+            "demand", "prefill_ms", "read_ms", "write_ms", "probes", "bypassed")})
+    return result
 
 
 async def pressure(runner, args, mode, **options):
