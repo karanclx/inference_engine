@@ -20,6 +20,7 @@ from inference_engine.registry import ModelRegistry
 
 if TYPE_CHECKING:
     from inference_engine.metrics import ServingMetrics
+    from inference_engine.lora_runtime import LoRARuntime
 
 
 class InferenceEngine:
@@ -34,6 +35,7 @@ class InferenceEngine:
         max_concurrency: int = 100,
         max_queue_size: int = 100,
         metrics: ServingMetrics | None = None,
+        lora_runtime: LoRARuntime | None = None,
     ) -> None:
         if (
             type(timeout_seconds) not in (float, int)
@@ -47,6 +49,7 @@ class InferenceEngine:
             raise ValueError("max_queue_size must be a nonnegative integer")
         self._admission_limit = max_concurrency + max_queue_size
         self.metrics = metrics
+        self.lora_runtime = lora_runtime
         self._pending = 0
         self._registry = registry
         self._providers = dict(providers)
@@ -56,6 +59,9 @@ class InferenceEngine:
     @property
     def models(self) -> tuple[ModelSpec, ...]:
         return tuple(self._registry.get(name) for name in self._registry.names())
+
+    def find_model(self, name: str) -> ModelSpec | None:
+        return self._registry.find(name)
 
     def _resolve(
         self, request: InferenceRequest
