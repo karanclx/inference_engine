@@ -70,6 +70,19 @@ class _Scheduler:
                 for name in ("skipped_pages", "skipped_snapshots"):
                     yield CounterMetricFamily(f"inference_cpu_kv_{name}", f"Policy {name}.",
                                               value=getattr(policy, name))
+            if disk := getattr(host, "disk", None):
+                for name, value in (
+                    ("capacity_bytes", disk.count * disk.page_bytes),
+                    ("prefix_pages", len(disk.prefix.edges)),
+                    ("private_pages", disk.count - disk.available),
+                ):
+                    yield GaugeMetricFamily(f"inference_disk_kv_{name}", f"Disk KV {name}.", value=value)
+                for name, value in (
+                    ("pages_written", disk.written), ("pages_read", disk.read), ("hits", disk.hits),
+                    ("snapshots", disk.snapshots), ("resumes", disk.resumes),
+                    ("errors", disk.errors), ("evictions", disk.prefix.evictions),
+                ):
+                    yield CounterMetricFamily(f"inference_disk_kv_{name}", f"Disk KV {name}.", value=value)
             yield GaugeMetricFamily("inference_cpu_kv_reserved_bytes", "CPU KV tensor bytes.",
                                     value=host.reserved_bytes)
             yield GaugeMetricFamily("inference_cpu_kv_prefix_pages", "Cached CPU prefix pages.",
