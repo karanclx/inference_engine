@@ -1,5 +1,7 @@
 """Mixed-precision Llama and Qwen operations for unpadded or left-padded sequences, with optional Metal fusion."""
 
+from operator import call
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -63,7 +65,7 @@ class GroupedAttention(nn.Module):
         self.q_norm = RMSNorm(self.dim, cfg.rms_norm_eps) if cfg.qk_norm else None
         self.k_norm = RMSNorm(self.dim, cfg.rms_norm_eps) if cfg.qk_norm else None
 
-    def forward(self, x, tables, past, offset=0, padding_mask=None):
+    def forward(self, x, tables, past, offset=0, padding_mask=None, project=call):
         batch, length, _ = x.shape
 
         def heads(values):
@@ -71,9 +73,9 @@ class GroupedAttention(nn.Module):
 
         packed = None
         if self.qkv_proj is None:
-            q, k = heads(self.q_proj(x)), heads(self.k_proj(x))
+            q, k = heads(project(self.q_proj, x)), heads(project(self.k_proj, x))
         else:
-            packed = self.qkv_proj(x)
+            packed = project(self.qkv_proj, x)
             q, k, v = map(heads, packed.split(self.qkv_sizes, dim=-1))
         rotated = None
         if self.fused_ops and q.is_mps:
@@ -85,17 +87,17 @@ class GroupedAttention(nn.Module):
         else:
             q, k = rotated
         if packed is None:
-            v = heads(self.v_proj(x))
+            v = heads(project(self.v_proj, x))
         if isinstance(past, PagedLayer):
             if past.ring_prefill:
                 k, v = past.append_window(k, v)
             else:
                 past.write(k, v)
             if past.metal is not None:
-                return self.o_proj(past.metal(q, past.storage, past.scales)), None
+                return project(self.o_proj, past.metal(q, past.storage, past.scales)), None
             if past.tiles:
                 context = paged_attention(q, past.storage, past.tiles, past.scales)
-                return self.o_proj(context.reshape(batch, 1, -1)), None
+                return project(self.o_proj, context.reshape(batch, 1, -1)), None
             if past.context_slots is not None and not past.ring_prefill:
                 k, v = past.context()
         elif isinstance(past, LayerBuffer):
@@ -116,7 +118,7 @@ class GroupedAttention(nn.Module):
                 and (not isinstance(past, PagedLayer) or past.allow_flash_prefill)):
             merged = flash_prefill.prefill(q, k, v, padding_mask, self.window)
             if merged is not None:
-                return self.o_proj(merged), present
+                return project(self.o_proj, merged), present
 
         # Fold each group of Q heads into rows so no KV heads are duplicated.
         # Only materialize scores for a bounded number of query positions.
@@ -148,7 +150,7 @@ class GroupedAttention(nn.Module):
             chunks.append(context.reshape(batch, -1, size, self.dim))
         context = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
         merged = context.transpose(1, 2).reshape(batch, length, -1)
-        return self.o_proj(merged.to(x.dtype)), present
+        return project(self.o_proj, merged.to(x.dtype)), present
 
 
 class SwiGLU(nn.Module):
@@ -163,16 +165,16 @@ class SwiGLU(nn.Module):
         self.up_proj = nn.Linear(cfg.hidden_size, width, bias=False)
         self.down_proj = nn.Linear(width, cfg.hidden_size, bias=False)
 
-    def forward(self, x):
+    def forward(self, x, project=call):
         if self.gate_up_proj is None:
-            gate, up = self.gate_proj(x), self.up_proj(x)
+            gate, up = project(self.gate_proj, x), project(self.up_proj, x)
             fused = metal_decoder.swiglu(gate, up) if self.fused_ops and gate.is_mps else None
         else:
-            pair = self.gate_up_proj(x)
+            pair = project(self.gate_up_proj, x)
             fused = metal_decoder.packed_swiglu(pair) if self.fused_ops and pair.is_mps else None
             if fused is None:
                 gate, up = pair.chunk(2, dim=-1)
-        return self.down_proj(F.silu(gate) * up if fused is None else fused)
+        return project(self.down_proj, F.silu(gate) * up if fused is None else fused)
 
 
 class DecoderBlock(nn.Module):
@@ -187,9 +189,12 @@ class DecoderBlock(nn.Module):
         else:
             self.mlp = SwiGLU(cfg)
 
-    def forward(self, x, tables, past, offset=0, padding_mask=None):
+    def forward(self, x, tables, past, offset=0, padding_mask=None, project=call):
         update, kv = self.self_attn(
-            self.input_layernorm(x), tables, past, offset, padding_mask
+            self.input_layernorm(x), tables, past, offset, padding_mask, project
         )
         x = x + update
-        return x + self.mlp(self.post_attention_layernorm(x)), kv
+        hidden = self.post_attention_layernorm(x)
+        if isinstance(self.mlp, SparseMoE):
+            return x + self.mlp(hidden), kv
+        return x + self.mlp(hidden, project), kv
