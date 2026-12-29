@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import torch
 
+from inference_engine.host_kv import HostKV
 from inference_engine.kv_quantization import cache_dtype, dequantize_kv, quantize_kv
 from inference_engine.paged_attention import read_tiles
 from inference_engine.prefix_cache import PrefixCache
@@ -14,7 +15,7 @@ class PagePool:
     """One worker owns this pool. Each page ID names the same slots in every layer."""
 
     def __init__(self, model, capacity, page_size, *, prefix_cache=False, attention="torch",
-                 kv_cache_dtype="auto"):
+                 kv_cache_dtype="auto", cpu_kv_tokens=0):
         if (type(page_size) is not int or page_size < 1 or type(capacity) is not int
                 or capacity < page_size or capacity % page_size):
             raise ValueError("KV budget must be a positive multiple of a positive page size")
@@ -32,7 +33,8 @@ class PagePool:
                     or model.config.head_dim not in (64, 128)):
                 raise ValueError("Metal attention requires MPS, FP16 or FP32 and head_dim of 64 or 128")
             shaders(weight.dtype, model.config.head_dim, dtype == torch.int8)
-        self.prefix = PrefixCache(page_size) if prefix_cache else None
+        if type(cpu_kv_tokens) is not int or cpu_kv_tokens < 0 or cpu_kv_tokens % page_size:
+            raise ValueError("CPU KV tokens require a nonnegative page-aligned budget")
         self.model = model
         self.size = page_size
         self.count = capacity // page_size
@@ -50,6 +52,9 @@ class PagePool:
                        if dtype == torch.int8 else None for _ in model.layers]
         self.reserved_bytes = (sum(x.nbytes for x in self.layers)
                                + sum(x.nbytes for x in self.scales if x is not None))
+
+        self.host = HostKV(self, cpu_kv_tokens) if cpu_kv_tokens else None
+        self.prefix = PrefixCache(page_size, self.host.prefix if self.host else None) if prefix_cache else None
 
     @property
     def available(self):
@@ -148,6 +153,8 @@ class PagedKVCache:
         self._ids = rows
         for i, ids in enumerate(rows):
             self.tables[i] = self.pool.prefix.acquire(ids, self.adapters[i])
+            if self.pool.host is not None:
+                self.pool.host.promote(self.pool, ids, self.adapters[i], self.tables[i])
             self.starts[i] = len(self.tables[i]) * self.pool.size
         return [ids[start:] for ids, start in zip(rows, self.starts, strict=True)]
 
@@ -241,6 +248,8 @@ class PagedKVCache:
             for ids, table, start, adapter in zip(
                     self._ids, self.tables, self.starts, self.adapters, strict=True):
                 self.pool.prefix.publish(ids, table, start // self.pool.size, self.pool.free, adapter)
+                if self.pool.host is not None:
+                    self.pool.host.backup(ids, adapter, table)
             self._ids = None
         self.lengths = self._pending.copy()
         self._pending = None
