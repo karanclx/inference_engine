@@ -7,6 +7,7 @@ import torch
 from tokenizers.decoders import DecodeStream
 
 from inference_engine.kv_cache import StaticKVCache
+from inference_engine.lora import LoRABatch
 from inference_engine.paged_cache import PagedKVCache
 from inference_engine.sampling import RowSampler
 from inference_engine.torch_runner import TokenStep, TorchRunner, select_token
@@ -23,6 +24,7 @@ class BatchInput:
     temperature: float | None
     sampler: RowSampler | None = None
     constraint: Constraint | None = None
+    adapter: str | None = None
 
 
 class BatchDecoder:
@@ -32,6 +34,8 @@ class BatchDecoder:
         self.pool = pool
         self.runner = runner
         self.rows = rows
+        self.adapters = tuple(row.adapter for row in rows)
+        self.lora = LoRABatch(runner.adapters, self.adapters) if any(a is not None for a in self.adapters) else None
         self.decoders = [DecodeStream(skip_special_tokens=True) for _ in rows]
         self.counts = [0] * len(rows)
         self.history = [[] for _ in rows] if remember else None
@@ -43,7 +47,7 @@ class BatchDecoder:
     def _prefill(self):
         prompts = [row.ids for row in self.rows]
         if self.pool is not None:
-            self.cache = PagedKVCache(self.pool, list(map(len, prompts)))
+            self.cache = PagedKVCache(self.pool, list(map(len, prompts)), adapters=self.adapters)
             if self.pool.prefix is not None:
                 prompts = self.cache.match(prompts)
         width = max(map(len, prompts))
@@ -73,7 +77,7 @@ class BatchDecoder:
         """Advance a single paged prompt. Only its last chunk samples a token."""
         ids = self.replay_ids if self.replay_ids is not None else self.rows[0].ids
         if self.cache is None:
-            self.cache = PagedKVCache(self.pool, [len(ids)], chunked=True)
+            self.cache = PagedKVCache(self.pool, [len(ids)], chunked=True, adapters=self.adapters)
             # Replay contains generated tokens, which must stay private.
             if self.pool.prefix is not None and self.replay_ids is None:
                 self.cache.match([ids])
@@ -83,7 +87,7 @@ class BatchDecoder:
         if end == len(ids):
             return end - start, self.step([True])
         self.runner.model(
-            self.inputs, use_cache=True, past_key_values=self.cache, logits_to_keep=1
+            self.inputs, lora=self.lora, use_cache=True, past_key_values=self.cache, logits_to_keep=1
         )
         return end - start, None
 
@@ -92,7 +96,7 @@ class BatchDecoder:
         if self.cache is None:
             self._prefill()
         logits = self.runner.model(
-            self.inputs, use_cache=True, past_key_values=self.cache,
+            self.inputs, lora=self.lora, use_cache=True, past_key_values=self.cache,
             logits_to_keep=1, left_padding=self.padding,
         ).logits[:, -1]
         # Transfer a fully controlled batch once. Keep the compact argmax
