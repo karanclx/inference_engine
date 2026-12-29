@@ -18,7 +18,7 @@ class HostKV:
     """
 
     def __init__(self, pool, capacity, *, async_kv=False, policy="always", min_tokens=0,
-                 disk_tokens=0, disk_dir=None):
+                 disk_tokens=0, disk_dir=None, async_disk=False):
         self.size = pool.size
         self.count = capacity // self.size
         self.policy = OffloadPolicy(policy, self.count, self.size, min_tokens)
@@ -30,7 +30,9 @@ class HostKV:
         self.storage = [torch.empty((self.count, *x.shape[1:]), dtype=x.dtype, device="cpu")
                         for x in self.device]
         self.reserved_bytes = sum(x.nbytes for x in self.storage)
-        self.disk = DiskKV(self.storage, self.size, disk_tokens, disk_dir) if disk_tokens else None
+        self.disk = (DiskKV(self.storage, self.size, disk_tokens, disk_dir, asynchronous=async_disk)
+                     if disk_tokens else None)
+        self.io = self.disk.queue if self.disk else None
         self.prefix = PrefixCache(self.size, self.disk.prefix if self.disk else None)
         self.written = self.restored = self.hits = 0
         self.snapshots = self.resumes = self.fallbacks = 0
@@ -82,6 +84,8 @@ class HostKV:
     def drain(self):
         if self.transfers:
             self.transfers.poll(drain=True)
+        if self.io:
+            self.io.poll(drain=True)
         if self.feedback:
             self.feedback.collect()
 
@@ -91,11 +95,12 @@ class HostKV:
                 self.transfers.close()
         finally:
             if self.disk:
-                self.disk.file.close()
+                self.disk.close()
 
     def discard(self, slots):
         if isinstance(slots, DiskSnapshot):
             self.disk.free.extend(slots.slots)
+            self.disk.private_pages -= len(slots.slots)
         else:
             self.free.extend(slots)
 
@@ -107,6 +112,8 @@ class HostKV:
             if len(queue.pending) >= queue.limit:
                 queue.dropped += 1
                 return
+        if self.io:
+            self.io.poll()
         count = self.policy.admit(ids, adapter, min(len(ids) // self.size, self.available),
                                   device_hit=device_hit, free=len(self.free),
                                   busy=bool(queue and len(queue.pending) >= queue.limit // 2))
@@ -121,7 +128,7 @@ class HostKV:
                 if success:
                     self.prefix.publish(tokens, slots, reused, self.free, adapter)
                     if self.disk:
-                        self.disk.backup(tokens, adapter, self.storage, slots)
+                        self.disk.backup(tokens, adapter, self, slots)
             finally:
                 self.prefix.release(slots, self.free)
 
@@ -144,6 +151,8 @@ class HostKV:
         """Restore the suffix after the device hit and publish it for sharing."""
         if self.transfers:
             self.transfers.poll()
+        if self.io:
+            self.io.poll(demand=(ids, adapter))
         slots = self.prefix.acquire(ids, adapter)
         deferred = False
         try:
