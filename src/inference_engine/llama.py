@@ -1,6 +1,7 @@
 """Shared Llama and Qwen decoder. No Transformers model or cache classes."""
 
 from dataclasses import dataclass, replace
+from operator import call
 
 import torch
 from torch import nn
@@ -42,12 +43,19 @@ class TransformerDecoder(nn.Module):
 
     def forward(
         self, input_ids, *, past_key_values=None, use_cache=False, logits_to_keep=0,
-        left_padding=None,
+        left_padding=None, lora=None,
     ):
         batch, length = input_ids.shape
         if not length:
             raise ValueError("at least one token is required")
         past = past_key_values
+        if lora is not None and len(lora.names) != batch:
+            raise ValueError("expected one adapter selection per row")
+        if isinstance(past, PagedKVCache):
+            names = lora.names if lora is not None else (None,) * batch
+            if names != past.adapters:
+                raise ValueError("KV cache adapter mismatch")
+        project = call if lora is None else lora
         offset = 0
         storage = past if isinstance(past, (StaticKVCache, PagedKVCache)) else None
         if storage is not None:
@@ -94,7 +102,7 @@ class TransformerDecoder(nn.Module):
         tables = tuple(t.to(x.dtype) for t in tables)
         present = []
         for index, layer in enumerate(self.layers):
-            x, kv = layer(x, tables, None if past is None else past[index], offset, padding_mask)
+            x, kv = layer(x, tables, None if past is None else past[index], offset, padding_mask, project)
             if use_cache and storage is None:
                 if past is None and layer.self_attn.qkv_proj is not None:
                     # A V view would pin the entire QKV activation in the tuple cache.
