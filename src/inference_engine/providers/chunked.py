@@ -117,9 +117,9 @@ async def run_budgeted(provider, jobs):
                     partial = None
             provider.peak_step_tokens = max(provider.peak_step_tokens, used)
     finally:
-        if recovery:
-            recovery.close()
         if partial:
             partial.close()
+        if recovery:
+            recovery.close()
         if decode:
             decode.close()
