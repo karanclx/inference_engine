@@ -4,6 +4,7 @@ from time import perf_counter
 
 import torch
 
+from inference_engine.disk_kv import DiskKV, DiskSnapshot
 from inference_engine.kv_policy import OffloadPolicy
 from inference_engine.kv_transfers import LayerTransfer, TransferQueue
 from inference_engine.prefix_cache import PrefixCache
@@ -16,7 +17,8 @@ class HostKV:
     enter the trie and cannot be evicted until their scheduler releases them.
     """
 
-    def __init__(self, pool, capacity, *, async_kv=False, policy="always", min_tokens=0):
+    def __init__(self, pool, capacity, *, async_kv=False, policy="always", min_tokens=0,
+                 disk_tokens=0, disk_dir=None):
         self.size = pool.size
         self.count = capacity // self.size
         self.policy = OffloadPolicy(policy, self.count, self.size, min_tokens)
@@ -24,11 +26,12 @@ class HostKV:
         self.transfers = TransferQueue(pool.layers[0].device) if async_kv else None
         self.layers = len(pool.layers)
         self.free = list(reversed(range(self.count)))
-        self.prefix = PrefixCache(self.size)
         self.device = pool.layers + [s for s in pool.scales if s is not None]
         self.storage = [torch.empty((self.count, *x.shape[1:]), dtype=x.dtype, device="cpu")
                         for x in self.device]
         self.reserved_bytes = sum(x.nbytes for x in self.storage)
+        self.disk = DiskKV(self.storage, self.size, disk_tokens, disk_dir) if disk_tokens else None
+        self.prefix = PrefixCache(self.size, self.disk.prefix if self.disk else None)
         self.written = self.restored = self.hits = 0
         self.snapshots = self.resumes = self.fallbacks = 0
 
@@ -44,12 +47,13 @@ class HostKV:
         return [self.free.pop() for _ in range(count)]
 
     @torch.inference_mode()
-    def _transfer(self, pages, slots, *, restore=False, layer=None):
+    def _transfer(self, pages, slots, *, restore=False, layer=None, storage=None):
         """Coalesce contiguous runs. Finish copies before recycling either side."""
         if len(pages) != len(slots):
             raise ValueError("unpaired CPU and device pages")
         if self.feedback and layer is None:
             started = perf_counter()
+        storage = self.storage if storage is None else storage
         indices = range(len(self.device)) if layer is None else range(layer, len(self.device), self.layers)
         start = 0
         while start < len(pages):
@@ -60,13 +64,13 @@ class HostKV:
             device = slice(pages[start], pages[end - 1] + 1)
             host = slice(slots[start], slots[end - 1] + 1)
             for index in indices:
-                x, y = self.device[index], self.storage[index]
+                x, y = self.device[index], storage[index]
                 if restore:
                     x[device].copy_(y[host])
                 else:
                     y[host].copy_(x[device])
             start = end
-        if layer is not None:
+        if layer is not None or storage is not self.storage:
             return
         if self.feedback:
             self.feedback.copied(restore, len(pages), perf_counter() - started)
@@ -82,8 +86,18 @@ class HostKV:
             self.feedback.collect()
 
     def close(self):
-        if self.transfers:
-            self.transfers.close()
+        try:
+            if self.transfers:
+                self.transfers.close()
+        finally:
+            if self.disk:
+                self.disk.file.close()
+
+    def discard(self, slots):
+        if isinstance(slots, DiskSnapshot):
+            self.disk.free.extend(slots.slots)
+        else:
+            self.free.extend(slots)
 
     def backup(self, ids, adapter, table, *, device_hit=0):
         """Write through only missing complete pages, root first."""
@@ -106,6 +120,8 @@ class HostKV:
             try:
                 if success:
                     self.prefix.publish(tokens, slots, reused, self.free, adapter)
+                    if self.disk:
+                        self.disk.backup(tokens, adapter, self.storage, slots)
             finally:
                 self.prefix.release(slots, self.free)
 
@@ -132,9 +148,14 @@ class HostKV:
         deferred = False
         try:
             start = len(table)
-            if len(slots) <= start:
+            on_disk = self.disk and self.disk.prefix.match_tokens(ids, adapter) > start * self.size
+            if len(slots) <= start and not on_disk:
                 return
             if self.feedback and not self.feedback.restore():
+                return
+            if on_disk:
+                self.disk.promote(ids, adapter, self, slots, start)
+            if len(slots) <= start:
                 return
             end = len(slots) * self.size
             pool.grow([table], [end])
@@ -176,6 +197,10 @@ class HostKV:
             return None
         self.drain()
         if len(pages) > self.available:
+            if self.disk:
+                saved = self.disk.spill(self, pages, len(pages) * self.size if tokens is None else tokens)
+                if saved is not None:
+                    return saved
             self.fallbacks += 1
             return None
         slots = self._allocate(len(pages))
