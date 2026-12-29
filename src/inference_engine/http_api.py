@@ -79,7 +79,13 @@ async def stream_response(http, engine, call):
 def create_app(engine, model, *, tokenizer=None, api_key=None):
     """Serve one public alias. Enable aiohttp handler cancellation when hosting."""
     created = int(time.time())
-    info = dict(id=model.name, object="model", created=created, owned_by="local")
+    variants = {model.name: model}
+    for spec in engine.models:
+        if (spec.adapter is not None and spec.provider == model.provider
+                and spec.upstream_model == model.upstream_model):
+            variants[spec.name] = spec
+    info = {name: dict(id=name, object="model", created=created, owned_by="local")
+            for name in variants}
     expected = f"Bearer {api_key}".encode() if api_key else None
 
     @web.middleware
@@ -100,12 +106,13 @@ def create_app(engine, model, *, tokenizer=None, api_key=None):
         return web.json_response({"status": "ok"})
 
     async def models(request):
-        return web.json_response({"object": "list", "data": [info]})
+        return web.json_response({"object": "list", "data": list(info.values())})
 
     async def retrieve(request):
-        if request.match_info["name"] != model.name:
+        name = request.match_info["name"]
+        if name not in info:
             raise APIError("Model not found.", "model", status=404, code="model_not_found")
-        return web.json_response(info)
+        return web.json_response(info[name])
 
     async def complete(request):
         if request.content_type != "application/json":
@@ -114,7 +121,9 @@ def create_app(engine, model, *, tokenizer=None, api_key=None):
             body = json.loads((await request.read()).decode("utf-8"))
         except (ValueError, RecursionError):
             raise APIError("Malformed JSON.", code="invalid_json") from None
-        call = await asyncio.to_thread(parse_completion, body, model,
+        name = body.get("model") if isinstance(body, dict) else None
+        selected = variants.get(name, model) if isinstance(name, str) else model
+        call = await asyncio.to_thread(parse_completion, body, selected,
                                        request.path == "/v1/chat/completions", tokenizer)
         if call.stream:
             return await stream_response(request, engine, call)
