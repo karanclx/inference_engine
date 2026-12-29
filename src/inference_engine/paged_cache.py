@@ -15,7 +15,8 @@ class PagePool:
     """One worker owns this pool. Each page ID names the same slots in every layer."""
 
     def __init__(self, model, capacity, page_size, *, prefix_cache=False, attention="torch",
-                 kv_cache_dtype="auto", cpu_kv_tokens=0):
+                 kv_cache_dtype="auto", cpu_kv_tokens=0, async_kv=False,
+                 offload_policy="always", min_spill_tokens=0):
         if (type(page_size) is not int or page_size < 1 or type(capacity) is not int
                 or capacity < page_size or capacity % page_size):
             raise ValueError("KV budget must be a positive multiple of a positive page size")
@@ -35,6 +36,9 @@ class PagePool:
             shaders(weight.dtype, model.config.head_dim, dtype == torch.int8)
         if type(cpu_kv_tokens) is not int or cpu_kv_tokens < 0 or cpu_kv_tokens % page_size:
             raise ValueError("CPU KV tokens require a nonnegative page-aligned budget")
+        if type(async_kv) is not bool or (not cpu_kv_tokens and
+                (async_kv or offload_policy != "always" or min_spill_tokens)):
+            raise ValueError("KV transfer options require CPU KV capacity")
         self.model = model
         self.size = page_size
         self.count = capacity // page_size
@@ -53,7 +57,8 @@ class PagePool:
         self.reserved_bytes = (sum(x.nbytes for x in self.layers)
                                + sum(x.nbytes for x in self.scales if x is not None))
 
-        self.host = HostKV(self, cpu_kv_tokens) if cpu_kv_tokens else None
+        self.host = HostKV(self, cpu_kv_tokens, async_kv=async_kv, policy=offload_policy,
+                           min_tokens=min_spill_tokens) if cpu_kv_tokens else None
         self.prefix = PrefixCache(page_size, self.host.prefix if self.host else None) if prefix_cache else None
 
     @property
@@ -73,6 +78,9 @@ class PagePool:
             raise ValueError("KV page pool exhausted")
         for _ in range(required - len(self.free)):
             self.free.append(self.prefix.evict())
+        if required and self.host and self.host.transfers:
+            # Recycling a page must never race an outstanding device-to-host read.
+            self.host.transfers.poll(self.free[-required:])
         for table, need in zip(tables, needs, strict=True):
             table.extend(self.free.pop() for _ in range(need))
         self.peak_pages = max(self.peak_pages, self.count - len(self.free))
@@ -145,6 +153,9 @@ class PagedKVCache:
         self._pending = None
         self._ids = None
         self.starts = [0] * len(prompts)
+        self._indexed = [0] * len(prompts)
+        self.loads = []
+        self.transfer = None
 
     def match(self, rows):
         if (self.pool.prefix is None or self._ids is not None or self.length
@@ -154,13 +165,34 @@ class PagedKVCache:
         for i, ids in enumerate(rows):
             self.tables[i] = self.pool.prefix.acquire(ids, self.adapters[i])
             if self.pool.host is not None:
-                self.pool.host.promote(self.pool, ids, self.adapters[i], self.tables[i])
+                self._indexed[i] = len(self.tables[i])
+                self.pool.host.promote(self.pool, ids, self.adapters[i], self.tables[i], self.loads)
+            if not self.pool.host or not self.pool.host.transfers:
+                self._indexed[i] = len(self.tables[i])
             self.starts[i] = len(self.tables[i]) * self.pool.size
         return [ids[start:] for ids, start in zip(rows, self.starts, strict=True)]
 
     @property
     def length(self):
         return max(self.lengths)
+
+    def _finish_loads(self, *, abort=False):
+        # Only successfully restored paths may enter the shared device trie.
+        try:
+            if self.transfer:
+                if abort:
+                    self.transfer.future.exception()  # Join without masking the forward failure.
+                else:
+                    self.transfer.future.result()
+                    for pages, _, held in self.loads:
+                        self.pool.host.restored += len(pages)
+                        self.pool.host.resumes += int(held is None)
+        finally:
+            for _, _, held in self.loads:
+                if held is not None:
+                    self.pool.host.prefix.release(held, self.pool.host.free)
+            self.loads.clear()
+            self.transfer = None
 
     def prepare(self, model, batch, width):
         if (model is not self.pool.model or batch != len(self.tables)
@@ -185,6 +217,10 @@ class PagedKVCache:
         if max(ends) > model.config.max_position_embeddings:
             raise ValueError("context window exceeded")
         self.pool.grow(self.tables, ends)
+        if self.loads:
+            if self.transfer is not None:
+                raise ValueError("previous KV restoration still active")
+            self.transfer = self.pool.host.restore_layers(self.loads)
         device = self.pool.layers[0].device
         size = self.pool.size
         slots = []
@@ -244,10 +280,12 @@ class PagedKVCache:
         if (self._pending is None or max(self._pending) != end
                 or any(t is None for t in self.tables)):
             raise ValueError("invalid paged KV commit")
+        if self.loads:
+            self._finish_loads()
         if self._ids is not None and self._pending == self.prompts:
             for ids, table, start, adapter in zip(
-                    self._ids, self.tables, self.starts, self.adapters, strict=True):
-                self.pool.prefix.publish(ids, table, start // self.pool.size, self.pool.free, adapter)
+                    self._ids, self.tables, self._indexed, self.adapters, strict=True):
+                self.pool.prefix.publish(ids, table, start, self.pool.free, adapter)
                 if self.pool.host is not None:
                     self.pool.host.backup(ids, adapter, table)
             self._ids = None
@@ -255,6 +293,8 @@ class PagedKVCache:
         self._pending = None
 
     def release_row(self, i):
+        if self.loads:
+            self._finish_loads(abort=True)
         table = self.tables[i]
         if table is not None:
             if self.pool.prefix is None:
