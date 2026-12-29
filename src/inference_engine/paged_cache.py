@@ -59,7 +59,11 @@ class PagePool:
 
         self.host = HostKV(self, cpu_kv_tokens, async_kv=async_kv, policy=offload_policy,
                            min_tokens=min_spill_tokens) if cpu_kv_tokens else None
-        self.prefix = PrefixCache(page_size, self.host.prefix if self.host else None) if prefix_cache else None
+        feedback = self.host.feedback if self.host else None
+        self.prefix = PrefixCache(
+            page_size, self.host.prefix if self.host else None,
+            allow_secondary=feedback.prefer_read if feedback else None,
+        ) if prefix_cache else None
 
     @property
     def available(self):
@@ -154,6 +158,8 @@ class PagedKVCache:
         self._ids = None
         self.starts = [0] * len(prompts)
         self._indexed = [0] * len(prompts)
+        self._device_hits = [0] * len(prompts)
+        self._timing = None
         self.loads = []
         self.transfer = None
 
@@ -165,7 +171,7 @@ class PagedKVCache:
         for i, ids in enumerate(rows):
             self.tables[i] = self.pool.prefix.acquire(ids, self.adapters[i])
             if self.pool.host is not None:
-                self._indexed[i] = len(self.tables[i])
+                self._device_hits[i] = self._indexed[i] = len(self.tables[i])
                 self.pool.host.promote(self.pool, ids, self.adapters[i], self.tables[i], self.loads)
             if not self.pool.host or not self.pool.host.transfers:
                 self._indexed[i] = len(self.tables[i])
@@ -217,6 +223,9 @@ class PagedKVCache:
         if max(ends) > model.config.max_position_embeddings:
             raise ValueError("context window exceeded")
         self.pool.grow(self.tables, ends)
+        host = self.pool.host
+        if host and host.feedback and not decode and not any(starts) and not self.loads:
+            self._timing = host.feedback.begin(weight.device, sum(sizes))
         if self.loads:
             if self.transfer is not None:
                 raise ValueError("previous KV restoration still active")
@@ -280,14 +289,17 @@ class PagedKVCache:
         if (self._pending is None or max(self._pending) != end
                 or any(t is None for t in self.tables)):
             raise ValueError("invalid paged KV commit")
+        if self._timing is not None:
+            self.pool.host.feedback.finish(self._timing)
+            self._timing = None
         if self.loads:
             self._finish_loads()
         if self._ids is not None and self._pending == self.prompts:
-            for ids, table, start, adapter in zip(
-                    self._ids, self.tables, self._indexed, self.adapters, strict=True):
+            for ids, table, start, adapter, hit in zip(
+                    self._ids, self.tables, self._indexed, self.adapters, self._device_hits, strict=True):
                 self.pool.prefix.publish(ids, table, start, self.pool.free, adapter)
                 if self.pool.host is not None:
-                    self.pool.host.backup(ids, adapter, table)
+                    self.pool.host.backup(ids, adapter, table, device_hit=hit)
             self._ids = None
         self.lengths = self._pending.copy()
         self._pending = None
