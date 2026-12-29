@@ -60,6 +60,10 @@ matching model command. Use `model="math"` or `model="code"` in the client.
 `model="local"` keeps the base weights. Each directory needs a PEFT config
 and adapter safetensors.
 
+To [load, replace or unload LoRA adapters without restarting](NOTES.md#44-dynamic-lora-loading-and-unloading),
+set a separate `INFERENCE_LORA_ADMIN_KEY` and add `--lora-root ./adapters`.
+Management endpoints are disabled by default.
+
 For CPU, run `inference-serve --offline`. In another terminal using the same
 environment, try streaming with the OpenAI Python client.
 
