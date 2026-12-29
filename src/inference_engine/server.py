@@ -40,8 +40,8 @@ def arguments(argv=None):
     parser.add_argument("--schedule-policy", choices=("fifo", "lpm"), default="fifo")
     parser.add_argument("--prefix-cache", action="store_true")
     parser.add_argument("--async-kv", action="store_true", help="pipeline CPU KV transfers")
-    parser.add_argument("--offload-policy", choices=("always", "reuse"), default="always",
-                        help="back up every prefix or only recently repeated pages")
+    parser.add_argument("--offload-policy", choices=("always", "reuse", "adaptive"), default="always",
+                        help="CPU KV policy: always, repeated prefixes, or measured costs and reuse")
     parser.add_argument("--min-spill-tokens", type=int, default=0,
                         help="recompute shorter preempted histories instead of copying them")
     parser.add_argument("--cpu-kv-tokens", type=int, default=0,
