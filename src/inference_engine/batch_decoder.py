@@ -6,6 +6,7 @@ from typing import Protocol
 import torch
 from tokenizers.decoders import DecodeStream
 
+from inference_engine.disk_kv import DiskSnapshot
 from inference_engine.kv_cache import StaticKVCache
 from inference_engine.lora import LoRABatch
 from inference_engine.paged_cache import PagedKVCache
@@ -87,11 +88,20 @@ class BatchDecoder:
             length = len(ids) - 1
             self.cache = PagedKVCache(self.pool, [length], adapters=self.adapters)
             self.pool.grow(self.cache.tables, [length])
-            if self.pool.host.transfers:
+            restored = True
+            if isinstance(self.host_slots, DiskSnapshot):
+                host = self.pool.host
+                restored = host.disk.resume(host, self.cache.tables[0], self.host_slots)
+            elif self.pool.host.transfers:
                 self.cache.loads.append((self.cache.tables[0].copy(), self.host_slots, None))
             else:
                 self.pool.host.resume(self.cache.tables[0], self.host_slots)
-            self.cache.lengths = [length]
+            if restored:
+                self.cache.lengths = [length]
+            else:
+                # Discard even verified pages on a partial read and replay privately.
+                self.cache.close()
+                self.cache = None
             self.host_slots = None
         if self.cache is None:
             self.cache = PagedKVCache(self.pool, [len(ids)], chunked=True, adapters=self.adapters)
