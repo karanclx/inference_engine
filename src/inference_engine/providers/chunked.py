@@ -34,7 +34,13 @@ async def run_budgeted(provider, jobs):
             waiting = [job for job in jobs[n:] if job.active]
             keep = [i for i in range(n) if jobs[i].active]
             if recovery:
-                partial = recovery.protect_decode(jobs, decode, keep, waiting, partial)
+                if provider.pool.host and decode and len(keep) > provider.pool.available:
+                    # Only a possible spill needs to move off the event loop.
+                    partial = await asyncio.to_thread(
+                        recovery.protect_decode, jobs, decode, keep, waiting, partial
+                    )
+                else:
+                    partial = recovery.protect_decode(jobs, decode, keep, waiting, partial)
             if len(keep) != n:
                 merged = None
                 if keep:
@@ -92,7 +98,7 @@ async def run_budgeted(provider, jobs):
                         # The very last input is a normal, previously pending decode.
                         provider.recomputed_tokens += cost - int(ready)
                         if ready:
-                            del recovery.paused[jobs[n]]
+                            recovery.discard(jobs[n])
                             provider.resumptions += 1
                     if ready:
                         provider._publish(jobs[n:n + 1], steps)
@@ -111,6 +117,8 @@ async def run_budgeted(provider, jobs):
                     partial = None
             provider.peak_step_tokens = max(provider.peak_step_tokens, used)
     finally:
+        if recovery:
+            recovery.close()
         if partial:
             partial.close()
         if decode:
