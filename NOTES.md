@@ -3708,3 +3708,23 @@ device memory reclamation.
 python -m unittest discover -s tests -p 'test_lora*.py'
 python examples/benchmark_dynamic_lora.py
 ```
+
+## 45. Public engine benchmarks
+
+The decoder benchmark isolates GPU execution. For an agent waiting on
+a local tool or completion, time to first visible text and full request
+latency also depend on scheduling and response buffering. We now measure
+both layers separately.
+
+[The streaming suite](benchmarks/README.md) exercises the native engine,
+MLX LM, llama.cpp and Ollama using the same generated prompts. It rejects
+unequal token budgets, saves request timings and output hashes, and
+supports comparisons against previous runs. The first M4 measurements
+show why server order matters when interpreting small differences.
+Native throughput at four simultaneous requests ranged from 166.74 to
+192.74 tokens/s. MLX LM led one run and native led the other.
+
+```sh
+bash examples/prepare_public.sh
+bash examples/run_public.sh
+```
