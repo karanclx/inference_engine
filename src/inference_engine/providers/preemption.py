@@ -9,6 +9,7 @@ from tokenizers.decoders import DecodeStream
 class Checkpoint:
     tokens: list[int]
     decoder: DecodeStream
+    slots: list[int] | None = None
 
 
 class Preemption:
@@ -19,11 +20,20 @@ class Preemption:
         self.pool = provider.pool
         self.paused = {}
 
+    def discard(self, job):
+        saved = self.paused.pop(job)
+        if saved.slots is not None:
+            self.pool.host.free.extend(saved.slots)
+
+    def close(self):
+        for job in list(self.paused):
+            self.discard(job)
+
     def protect_decode(self, jobs, decode, keep, waiting, partial):
         """Make room before any writes, including simultaneous page crossings."""
         for job in list(self.paused):
             if not job.active:
-                del self.paused[job]
+                self.discard(job)
         if decode is None:
             return partial
         cache = decode.cache
@@ -44,7 +54,8 @@ class Preemption:
         while needed > self.pool.available:
             # A single request must fit the pool, as checked at submission.
             i = keep.pop()
-            self.paused[jobs[i]] = Checkpoint(decode.history[i], decode.decoders[i])
+            slots = self.pool.host.spill(cache.tables[i]) if self.pool.host else None
+            self.paused[jobs[i]] = Checkpoint(decode.history[i], decode.decoders[i], slots)
             victims.append(jobs[i])
             needed -= growth[i]
             cache.release_row(i)
