@@ -16,7 +16,8 @@ class PagePool:
 
     def __init__(self, model, capacity, page_size, *, prefix_cache=False, attention="torch",
                  kv_cache_dtype="auto", cpu_kv_tokens=0, async_kv=False,
-                 offload_policy="always", min_spill_tokens=0, disk_kv_tokens=0, disk_kv_dir=None):
+                 offload_policy="always", min_spill_tokens=0, disk_kv_tokens=0, disk_kv_dir=None,
+                 async_disk=False, kv_prefetch=False):
         if (type(page_size) is not int or page_size < 1 or type(capacity) is not int
                 or capacity < page_size or capacity % page_size):
             raise ValueError("KV budget must be a positive multiple of a positive page size")
@@ -39,6 +40,10 @@ class PagePool:
         if (type(disk_kv_tokens) is not int or disk_kv_tokens < 0 or disk_kv_tokens % page_size
                 or (disk_kv_tokens and not cpu_kv_tokens) or (disk_kv_dir is not None and not disk_kv_tokens)):
             raise ValueError("disk KV requires CPU capacity and a page-aligned disk budget")
+        if (type(async_disk) is not bool or type(kv_prefetch) is not bool
+                or (async_disk and not disk_kv_tokens) or (kv_prefetch and not (async_disk and prefix_cache))):
+            raise ValueError("async disk requires disk capacity and prefetch requires async disk and prefixes")
+        self.kv_prefetch = kv_prefetch
         if type(async_kv) is not bool or (not cpu_kv_tokens and
                 (async_kv or offload_policy != "always" or min_spill_tokens)):
             raise ValueError("KV transfer options require CPU KV capacity")
@@ -62,12 +67,22 @@ class PagePool:
 
         self.host = HostKV(self, cpu_kv_tokens, async_kv=async_kv, policy=offload_policy,
                            min_tokens=min_spill_tokens, disk_tokens=disk_kv_tokens,
-                           disk_dir=disk_kv_dir) if cpu_kv_tokens else None
+                           disk_dir=disk_kv_dir, async_disk=async_disk) if cpu_kv_tokens else None
         feedback = self.host.feedback if self.host else None
         self.prefix = PrefixCache(
             page_size, self.host.prefix if self.host else None,
             allow_secondary=feedback.prefer_read if feedback else None,
         ) if prefix_cache else None
+
+    def prefetch(self, ids, adapter=None):
+        """Schedule the next known prompt without promoting it to the device."""
+        if not self.kv_prefetch:
+            return False
+        host = self.host
+        if host.feedback and not host.feedback.prefer_read():
+            return False
+        hit = sum(self.size for _ in self.prefix._matches(ids, adapter))
+        return host.disk.prefetch(ids, adapter, host, hit)
 
     @property
     def available(self):
