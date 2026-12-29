@@ -132,11 +132,15 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
                                prefix=SimpleNamespace(edges={1: 2, 2: 3}, evictions=5))
         pool = SimpleNamespace(count=4, available=2, reserved_bytes=2048, host=host, prefix=None)
         self.metrics = ServingMetrics(SimpleNamespace(pool=pool, preemptions=1, recomputed_tokens=0))
-        host.disk = SimpleNamespace(count=16, available=14, page_bytes=256, prefix=host.prefix,
+        host.disk = SimpleNamespace(count=16, available=14, private_pages=2, page_bytes=256, prefix=host.prefix,
                                     written=5, read=2, hits=1, snapshots=1, resumes=0, errors=3)
         self.assertEqual(self.value("disk_kv_private_pages"), 2)
         self.assertEqual(self.value("disk_kv_capacity_bytes"), 4096)
         self.assertEqual(self.value("disk_kv_errors_total"), 3)
+        host.disk.queue = SimpleNamespace(pending_pages=2, submitted=5, dropped=1, failed=0,
+                                          prefetches=3, completed=2, waits=1)
+        self.assertEqual(self.value("disk_kv_pending_pages"), 2)
+        self.assertEqual(self.value("disk_kv_io_prefetches_total"), 3)
         self.assertEqual(self.value("cpu_kv_private_pages"), 5)
         self.assertEqual(self.value("cpu_kv_prefix_pages"), 2)
         self.assertEqual(self.value("cpu_kv_pages_restored_total"), 4)
@@ -153,6 +157,13 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
                 arguments(flags)
         args = arguments(base + ["--disk-kv-tokens", "64", "--disk-kv-dir", "."])
         self.assertEqual(args.disk_kv_tokens, 64)
+        for flags in (base + ["--async-disk"], base + ["--disk-kv-tokens", "64", "--kv-prefetch"],
+                      ["--step-tokens", "16", "--preempt", "--cpu-kv-tokens", "32",
+                       "--disk-kv-tokens", "64", "--async-disk", "--kv-prefetch"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                arguments(flags)
+        args = arguments(base + ["--disk-kv-tokens", "64", "--async-disk", "--kv-prefetch"])
+        self.assertTrue(args.kv_prefetch and args.async_disk)
 
     def test_transfer_flags_and_metrics(self):
         from contextlib import redirect_stderr
