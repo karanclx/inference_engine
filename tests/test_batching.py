@@ -594,11 +594,11 @@ class PreemptionTests(unittest.IsolatedAsyncioTestCase):
         self.runner = make_runner()
         self.registry = ModelRegistry([ModelSpec("chat", "local", "tiny", 32)])
 
-    def setup_engine(self, capacity=16, slots=2, step=4, prefix=False, host=0):
+    def setup_engine(self, capacity=16, slots=2, step=4, prefix=False, host=0, **options):
         self.provider = ContinuousBatchProvider(
             self.runner, max_batch_size=slots, wait_ms=100, page_size=4,
             max_batch_tokens=capacity, max_step_tokens=step, prefix_cache=prefix, preempt=True,
-            cpu_kv_tokens=host,
+            cpu_kv_tokens=host, **options,
         )
         return InferenceEngine(self.registry, {"local": self.provider}, timeout_seconds=5)
 
@@ -622,6 +622,21 @@ class PreemptionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.finish_reason, expected[-1].finish_reason)
             self.assertEqual(result.usage, {"prompt_tokens": expected[-1].prompt_tokens,
                                            "completion_tokens": len(expected)})
+
+    async def test_async_int8_snapshot_and_small_history_policy(self):
+        self.runner = make_runner("int8")
+        for threshold in (8, 9):
+            engine = self.setup_engine(step=3, prefix=True, host=16, async_kv=True,
+                                       min_spill_tokens=threshold, offload_policy="reuse")
+            host = self.provider.pool.host
+            self.addCleanup(host.close)
+            await self.compare(engine, ["a", "b"], 14)
+            await self.provider._worker
+            self.assertEqual(self.provider.recomputed_tokens, 8 if threshold == 9 else 0)
+            self.assertEqual(host.resumes, int(threshold == 8))
+            self.assertEqual(host.policy.skipped_snapshots, int(threshold == 9))
+            self.assertEqual(host.available, host.count)
+            self.assertFalse(host.transfers.pending)
 
     async def test_cpu_snapshot_and_recompute_fallback(self):
         for dtype in ("auto", "int8"):
