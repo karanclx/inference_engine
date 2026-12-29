@@ -20,11 +20,17 @@ class ContinuousBatchProvider(DynamicBatchProvider):
 
     def __init__(
         self, runner, *, page_size=None, prefix_cache=False, max_step_tokens=None,
-        preempt=False, attention="torch", schedule_policy="fifo", cpu_kv_tokens=0, **options
+        preempt=False, attention="torch", schedule_policy="fifo", cpu_kv_tokens=0,
+        async_kv=False, offload_policy="always", min_spill_tokens=0, **options
     ):
         super().__init__(runner, **options)
         if attention != "torch" and page_size is None:
             raise ValueError("Metal attention requires paging")
+        if async_kv or offload_policy != "always" or min_spill_tokens:
+            if not cpu_kv_tokens:
+                raise ValueError("transfer settings require a CPU KV budget")
+            if (offload_policy != "always" and not prefix_cache) or (min_spill_tokens and not preempt):
+                raise ValueError("admission requires prefixes and spill thresholds require preemption")
         if cpu_kv_tokens and not (prefix_cache or preempt):
             raise ValueError("CPU KV offload requires prefix caching or preemption")
         if prefix_cache and page_size is None:
@@ -51,7 +57,8 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         self.pool = None if page_size is None else PagePool(
             runner.model, self.max_batch_tokens, page_size,
             prefix_cache=prefix_cache, attention=attention, kv_cache_dtype=runner.kv_cache_dtype,
-            cpu_kv_tokens=cpu_kv_tokens,
+            cpu_kv_tokens=cpu_kv_tokens, async_kv=async_kv, offload_policy=offload_policy,
+            min_spill_tokens=min_spill_tokens,
         )
         self.repacked_tokens = 0
         self.refilled_rows = 0
@@ -112,6 +119,13 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         self._publish(jobs, steps)
 
     async def _run(self, jobs):
+        try:
+            await self._run_batch(jobs)
+        finally:
+            if self.pool and self.pool.host and self.pool.host.transfers:
+                await asyncio.to_thread(self.pool.host.drain)
+
+    async def _run_batch(self, jobs):
         if self.max_step_tokens is not None:
             return await run_budgeted(self, jobs)
         batch = BatchDecoder(self.runner, [job.row for job in jobs], self.pool)
