@@ -35,13 +35,15 @@ def prefixes(runner, args, rows, mode, **options):
                     cpu_kv_tokens=2 * args.length if host else 0, **options)
     logits, elapsed = [], []
     started = perf_counter()
-    for ids in rows:
+    for index, ids in enumerate(rows):
         cache = PagedKVCache(pool, [len(ids)])
         try:
             if args.device == "mps":
                 torch.mps.synchronize()
             start = perf_counter()
             suffix = cache.match([ids])
+            if pool.kv_prefetch and index + 1 < len(rows):
+                pool.prefetch(rows[index + 1])
             x = torch.tensor(suffix, device=runner.device)
             y = runner.model(x, past_key_values=cache, use_cache=True, logits_to_keep=1).logits
             if args.device == "mps":
@@ -73,6 +75,11 @@ def transfer_stats(host):
         result.update(nocache=int(disk.nocache), disk_hits=disk.hits, disk_written=disk.written, disk_read=disk.read,
                       disk_bytes=disk.count * disk.page_bytes, disk_errors=disk.errors,
                       disk_resumes=disk.resumes, disk_evictions=disk.prefix.evictions)
+        if disk.queue:
+            if disk.queue.pending or disk.queue.failed:
+                raise AssertionError("unfinished or failed disk transfer")
+            result.update({f"io_{name}": getattr(disk.queue, name)
+                           for name in ("submitted", "dropped", "prefetches", "completed", "waits")})
         if disk.errors:
             raise AssertionError("disk KV I/O failure")
     if host.feedback:
