@@ -3728,3 +3728,120 @@ Native throughput at four simultaneous requests ranged from 166.74 to
 bash examples/prepare_public.sh
 bash examples/run_public.sh
 ```
+
+## 46. Hierarchical KV caching and CPU offloading
+
+Previously, recycling a device page discarded its KV. Two alternating
+documents that each fit separately could force a full prefill every time.
+Preempting a request also meant replaying its prompt and generated history.
+The new CPU tier can avoid both computations within a fixed tensor budget.
+
+The design draws on [vLLM's KV offloading guide](https://docs.vllm.ai/en/latest/features/kv_offloading_usage/)
+for whole-block recovery and [SGLang HiCache](https://www.sglang.io/blog/hicache)
+for write-through prefix caching. Our copies are synchronous, coalescing
+adjacent source and destination pages. The worker must finish the transfer
+before either page ID can be reused. This version has no background DMA
+pipeline, remote storage or disk tier.
+
+### Page ownership
+
+[HostKV](src/inference_engine/host_kv.py) preallocates a CPU tensor per
+layer, plus FP32 scales for INT8 KV. Every host ID addresses the same page
+across all layers. A slot is free, indexed by the CPU prefix trie, or
+reserved privately for one paused request. Both uses share the same cap.
+
+1. **Write through.** After successful prompt computation, the
+   [paged cache](src/inference_engine/paged_cache.py) backs up missing
+   complete pages from the root down. An independent CPU trie uses exact
+   token tuples and adapter-generation roots. Device page reuse cannot
+   change the CPU keys. A smaller host pool preserves a leading subset.
+2. **Promote.** Pin matching device pages. If the CPU path is longer,
+   allocate device pages only for the difference, restore data and scales,
+   then publish the completed path for sharing. Always leave at least one
+   input token to compute logits. Longest-prefix scheduling probes both
+   tiers without moving data or modifying eviction order.
+3. **Pause.** Before dropping a victim's device references, the
+   [scheduler](src/inference_engine/providers/preemption.py) tries to save
+   its entire physical table privately, including the partially filled tail.
+   It can evict idle CPU prefixes, leaf first. If other private reservations
+   leave too little room, the victim uses the original replay path.
+4. **Resume.** Restore the saved table with its logical length. The latest
+   sampled token still needs a forward pass, so feed it exactly once.
+   Generated history never enters the shared trie. Completion, cancellation
+   and failure release private reservations. Releasing a page makes it
+   reusable within the pool, without shrinking the preallocated tensors.
+
+### Running locally
+
+```sh
+inference-serve --offline --model Qwen/Qwen3-0.6B --device mps --precision fp16 \
+  --attention metal-decode --fuse-projections --batch-tokens 2048 --page-size 16 \
+  --cpu-kv-tokens 4096 --prefix-cache --step-tokens 256 --preempt --enable-metrics
+curl -s http://127.0.0.1:8000/metrics | grep inference_cpu_kv
+python examples/benchmark_host_kv.py --offline
+```
+
+The Python provider takes `cpu_kv_tokens`. Zero disables the tier. Use a
+multiple of the page size. Enable just prefix caching for document reuse
+or just preemption for private snapshots without proactive prefix writes.
+As with device prefix caching, keep a shared cache inside one trust boundary.
+The device pool must still fit each active request. Host slots do not
+extend the model's context window.
+
+For dense FP16 KV the tensor cost per token is
+`layers × 2 × KV heads × head dimension × 2 bytes`. Qwen3-0.6B uses
+112 KiB per token, so the example reserves 448 MiB of additional CPU KV.
+For INT8, each K or V head vector costs `head dimension + 4` bytes including
+its FP32 scale. The budget covers tensors. Metadata and temporary operations
+also use memory. Prometheus exposes reserved bytes, prefix and private
+occupancy, transferred pages, host hits, evictions, snapshots, resumes and
+capacity fallbacks.
+
+### Apple M4 results
+
+[Raw samples](benchmarks/host_kv_qwen3_m4.json) use Qwen3-0.6B, FP16,
+fused projections, Metal decode and 16-token pages. Each cell is the median
+total time in milliseconds across six measured trials after warmup,
+rotating execution order. Lower is better.
+
+| Workload | Device only | Device + CPU | Larger device only |
+| --- | ---: | ---: | ---: |
+| Same prompt six times | 193.43 | 204.99 | 197.70 |
+| Two alternating prompts, six requests | 635.83 | 339.45 | 284.14 |
+| Six distinct prompts | 648.02 | 694.62 | 645.34 |
+| Two competing generation requests | 1058.16 | 1097.80 | 658.16 |
+
+The first three rows time prompt matching through synchronized final logits.
+Each prompt has 257 tokens. The device holds 272 tokens (29.75 MiB), the
+optional CPU tier adds 512 tokens (56 MiB), and the larger device holds
+784 tokens (85.75 MiB). On alternating prompts, four CPU hits restored
+1,024 tokens, reducing total time by 46.6%. The median later request fell
+from 106.48 to 29.11 ms. With six misses, backup added 7.2% to total time.
+
+The last row times two concurrent 65-token prompts with 40 greedy output
+tokens each, including scheduling. The fixed 160-token device pool forced
+one preemption. Adding 160 host tokens avoided 80 replayed tokens but took
+3.7% longer overall. A 320-token device pool avoided preemption entirely.
+The script checks top predictions for prefix trials and decoded outputs
+for preemption across all three configurations.
+
+**Practical choice on M4.** Both pools consume unified memory. Prefer a
+larger device pool when possible. The CPU tier helps when the device
+budget is fixed and valuable prefixes would otherwise be discarded.
+A discrete GPU has different transfer and memory economics. These timings
+do not establish a CUDA speedup.
+
+### INT8 KV check
+
+[INT8 samples](benchmarks/host_kv_int8_qwen3_m4.json) use three trials
+with `--kv-cache-dtype int8 --repeats 3`. Alternating prefixes took 663.42 ms
+with the original pool, 382.44 ms with CPU backing and 296.73 ms with the
+larger device pool. In the pressure test, offloading matched recomputation
+on **6/6 completions**. The larger pool matched **3/6**. It keeps both
+requests batched throughout, changing the execution path. A diagnostic
+compared codes and FP32 scales across all 28 layers on each transfer
+and found exact copies. This rules out corruption in those transfers,
+without establishing the numerical cause of the output difference.
+The benchmark requires equality between both preempting paths and
+reports the larger-pool comparison separately. FP16 passed the original
+stricter three-way check.
