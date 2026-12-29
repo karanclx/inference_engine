@@ -123,7 +123,7 @@ class PagedLayer:
 class PagedKVCache:
     """Padded or incremental prompt prefill followed by single-token decode steps."""
 
-    def __init__(self, pool, prompts, *, chunked=False):
+    def __init__(self, pool, prompts, *, chunked=False, adapters=None):
         if not prompts or any(type(n) is not int or n < 1 for n in prompts):
             raise ValueError("expected positive prompt lengths")
         if chunked and len(prompts) != 1:
@@ -131,6 +131,10 @@ class PagedKVCache:
         self.chunked = chunked
         self.pool = pool
         self.prompts = list(prompts)
+        self.adapters = tuple(adapters) if adapters is not None else (None,) * len(prompts)
+        if len(self.adapters) != len(prompts) or any(
+                a is not None and not isinstance(a, str) for a in self.adapters):
+            raise ValueError("expected one adapter name or None per prompt")
         self.tables = [[] for _ in prompts]
         self.lengths = [0] * len(prompts)
         self._pending = None
@@ -143,7 +147,7 @@ class PagedKVCache:
             raise ValueError("expected a fresh prefix-enabled prompt batch")
         self._ids = rows
         for i, ids in enumerate(rows):
-            self.tables[i] = self.pool.prefix.acquire(ids)
+            self.tables[i] = self.pool.prefix.acquire(ids, self.adapters[i])
             self.starts[i] = len(self.tables[i]) * self.pool.size
         return [ids[start:] for ids, start in zip(rows, self.starts, strict=True)]
 
@@ -234,8 +238,9 @@ class PagedKVCache:
                 or any(t is None for t in self.tables)):
             raise ValueError("invalid paged KV commit")
         if self._ids is not None and self._pending == self.prompts:
-            for ids, table, start in zip(self._ids, self.tables, self.starts, strict=True):
-                self.pool.prefix.publish(ids, table, start // self.pool.size, self.pool.free)
+            for ids, table, start, adapter in zip(
+                    self._ids, self.tables, self.starts, self.adapters, strict=True):
+                self.pool.prefix.publish(ids, table, start // self.pool.size, self.pool.free, adapter)
             self._ids = None
         self.lengths = self._pending.copy()
         self._pending = None
@@ -267,7 +272,8 @@ class PagedKVCache:
             for cache, i in sources
         ):
             raise ValueError("expected distinct live rows from a shared pool")
-        result = cls(pool, [cache.prompts[i] for cache, i in sources])
+        result = cls(pool, [cache.prompts[i] for cache, i in sources],
+                     adapters=[cache.adapters[i] for cache, i in sources])
         result.lengths = [cache.lengths[i] for cache, i in sources]
         for j, (cache, i) in enumerate(sources):
             result.tables[j], cache.tables[i] = cache.tables[i], None
