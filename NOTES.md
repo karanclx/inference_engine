@@ -4152,3 +4152,106 @@ Prefix top predictions and greedy preemption text matched within each
 format. All trials reported zero disk errors. Raw trials and counters
 are in [FP16](benchmarks/disk_kv_qwen3_m4.json) and
 [INT8](benchmarks/disk_kv_int8_qwen3_m4.json).
+
+## 50. Asynchronous disk transfers and KV prefetching
+
+Section 49 made a third document fit. Its reads and writes still occupied
+the scheduler while other requests had useful work to do. We can overlap
+a completed prompt's backup with the next forward pass. If a waiting
+request has a disk prefix, we can also start reading it during the current
+prefill or decode step.
+
+The [vLLM offloading guide](https://docs.vllm.ai/en/stable/features/kv_offloading_usage/)
+describes asynchronous filesystem lookup and CPU staging for secondary
+tiers. [SGLang HiCache](https://docs.sglang.io/docs/advanced_features/hicache_design)
+describes prefetching from storage into host memory. Our index stays in
+memory. We use one queued request as the signal to move actual KV bytes
+early and leave ordinary scheduling probes free of I/O.
+
+### Ownership and handoff
+
+1. **Backup.** After a device-to-CPU copy completes, the scheduler pins
+   its CPU source and reserves unpublished disk slots.
+   [DiskTransfers](src/inference_engine/disk_transfers.py) serializes file
+   operations on a dedicated thread. At most four background prefix jobs
+   are outstanding per pool. A full queue skips optional backups. The
+   scheduler indexes successful writes and returns failed slots.
+2. **Lookahead.** During prefill the current batch claims its pages first.
+   During decode the scheduler can start the next waiting prompt's read
+   before launching the forward pass. Both continuous and chunked batching
+   pass the exact token sequence and adapter generation. At most one
+   speculative read is pending. The device match, adaptive read preference
+   and available CPU slots can rule it out.
+3. **Handoff.** [DiskKV](src/inference_engine/disk_kv.py) pins the disk path
+   and reads only the missing CPU suffix. No new CPU entry becomes visible
+   until every page passes its checksum. The scheduler holds the completed
+   path through the next lookup or drain so a competing backup cannot
+   immediately evict it. A matching request arriving early joins its read.
+   A cold demand read still waits for the disk worker. An abandoned prefetch
+   can finish as an ordinary cache entry.
+4. **Preemption.** Private snapshots use a one-page pipeline. While the
+   worker writes page i, the scheduler can stage page i+1. Restore overlaps
+   the next file read with the current host-to-device copy. One extra page
+   of scratch space keeps the buffers independent. The scheduler fences
+   the final operation before recycling slots. A bad restore triggers replay.
+
+The worker retains the temporary file and capacity limits from section 49.
+Pinning can temporarily prevent another backup. Speculative reads can also
+displace useful idle CPU entries. A single file worker can queue a demand
+read behind older writes. Both features are opt-in.
+
+### Local usage
+
+```bash
+inference-serve --offline --model Qwen/Qwen3-0.6B --device mps --precision fp16 \
+  --prefix-cache --cpu-kv-tokens 512 --disk-kv-tokens 1024 --disk-kv-dir /private/tmp \
+  --async-kv --async-disk --kv-prefetch --enable-metrics
+
+python examples/benchmark_async_disk.py --offline --disk-dir /private/tmp
+python examples/benchmark_async_disk.py --offline --disk-dir /private/tmp --kv-cache-dtype int8
+```
+
+Use `--async-disk` alone with a disk budget to queue transfers. Adding
+`--kv-prefetch` requires prefix caching. The existing `--async-kv` separately
+controls device and CPU copies. Watch `inference_disk_kv_pending_pages`
+and the `inference_disk_kv_io_` counters for submitted, dropped and failed
+jobs, prefetches, completions and waits. A completed prefetch can go unused.
+The disk hit counter measures on-demand promotions. Successful lookahead
+usually shifts those promotions into CPU hits.
+
+### Equal-capacity comparison
+
+Qwen3-0.6B on Apple M4 with FP16 weights, PyTorch 2.16 and 16-token pages.
+All modes use asynchronous CPU copies, always admission and 1,024 disk
+tokens. The prefix benchmark uses 272 device tokens and 512 CPU tokens.
+It exposes exactly one future prompt after matching the current one.
+Live serving requires an actual waiting request. Preemption uses two
+65-token prompts with 40 output tokens each, 160 device tokens and 64 CPU
+tokens. Median elapsed milliseconds from three rotated trials after one
+warmup, including final queue drains for prefix workloads.
+
+| KV | Workload | Synchronous SSD | Async SSD | Async + prefetch |
+|---|---|---:|---:|---:|
+| FP16 | Two documents fit | 353.8 | 332.0 | 336.8 |
+| FP16 | Three documents overflow | 608.3 | 577.9 | 516.5 |
+| FP16 | Six unique prompts | 891.2 | 655.3 | 657.9 |
+| FP16 | Preemption | 3048.0 | 2794.2 | 2882.7 |
+| INT8 | Two documents fit | 999.5 | 1055.6 | 1008.8 |
+| INT8 | Three documents overflow | 1557.1 | 1531.4 | 1497.9 |
+| INT8 | Six unique prompts | 2362.1 | 2225.4 | 2221.0 |
+| INT8 | Preemption | 2814.9 | 2947.5 | 2870.1 |
+
+Only the overflow workload issued speculative reads. Across nine prompts
+all modes wrote 48 pages and read 96. Lookahead moved four of six reads
+ahead of demand, leaving two on-demand promotions. Median elapsed time fell
+15.1% for FP16 and 3.8% for INT8 relative to synchronous SSD. Compared with
+async writes and demand reads alone, the reductions were 10.6% and 2.2%.
+
+Timing varied substantially. The INT8 overflow ranges overlap, and the
+FP16 unique synchronous trials ranged from 744 to 1,241 ms. Treat the small
+differences as inconclusive. No prefetch benefit can be inferred from the
+other three workloads. All modes agreed on prefix top predictions and
+greedy preemption text within each KV format. A separate local HTTP check
+confirmed one completed prefetch, four pages read and no second demand read.
+See the [FP16 trials](benchmarks/async_disk_qwen3_m4.json) and
+[INT8 trials](benchmarks/async_disk_int8_qwen3_m4.json).
