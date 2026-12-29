@@ -54,6 +54,12 @@ To serve [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instru
 add `--model Qwen/Qwen2.5-0.5B-Instruct` and omit `--offline` for the first
 download. [Chat example, parity and benchmarks](NOTES.md#28-native-qwen2-and-qwen25).
 
+To serve [LoRA adapters](NOTES.md#43-lora-adapter-serving) on one base,
+add `--lora-modules math=./adapters/math code=./adapters/code` to the
+matching model command. Use `model="math"` or `model="code"` in the client.
+`model="local"` keeps the base weights. Each directory needs a PEFT config
+and adapter safetensors.
+
 For CPU, run `inference-serve --offline`. In another terminal using the same
 environment, try streaming with the OpenAI Python client.
 
