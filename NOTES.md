@@ -4049,3 +4049,106 @@ All policies agreed on prefix argmax tokens and greedy preemption text
 within each format. The benchmark checks finite logits and completed
 transfers. See the raw [FP16](benchmarks/adaptive_kv_qwen3_m4.json) and
 [INT8](benchmarks/adaptive_kv_int8_qwen3_m4.json) samples.
+
+## 49. Disk-backed KV caching and SSD offloading
+
+Consider a device that holds one document and a CPU cache that holds two.
+Cycle through A, B, C three times. Each new document evicts the one about
+to be requested. A third tier on SSD can keep all three and replace six
+expensive prefills with file reads and CPU-to-device copies.
+
+The [vLLM offloading guide](https://docs.vllm.ai/en/stable/features/kv_offloading_usage/)
+describes filesystem storage behind CPU memory with promotion deferred until
+a request commits to loading. [SGLang HiCache](https://docs.sglang.io/docs/advanced_features/hicache_design)
+tracks residency across device, host and external storage and can prefetch
+into host memory. Our implementation does on-demand I/O in a single worker.
+The scheduler can probe all three tries without touching the file.
+
+### Page lifecycle
+
+- [DiskKV](src/inference_engine/disk_kv.py) creates a private temporary file
+  per pool. One offset holds one physical page across all layers, followed
+  by the INT8 scales when present. A single page-sized CPU buffer handles
+  both directions. The offset is the slot index times the page size in bytes.
+  File capacity in bytes equals the token budget divided by tokens per page,
+  multiplied by bytes per page. The file grows on demand. Slot metadata,
+  checksums and exact prefix keys stay in RAM.
+- [HostKV](src/inference_engine/host_kv.py) writes through newly backed-up
+  CPU prefixes after their device copies finish. Only complete admitted
+  pages are eligible. Disk has an independent leaf-first eviction queue.
+  Matching requires the entire token path and the same adapter generation.
+  Each path is limited by the CPU admission budget. SSD adds room for more
+  documents, while the device context limit stays the same.
+- On a miss, pin the existing CPU prefix, read its missing suffix into CPU
+  slots and check every page before indexing the extension. Restore to the
+  device through the existing transfer path. A corrupt prefix read clears
+  the disk prefix index conservatively and preserves private snapshots.
+  A failed write leaves the CPU copy usable.
+- When an eligible preemption snapshot exceeds available CPU capacity,
+  stage it directly to private disk slots one page at a time. These slots
+  cannot be evicted or matched as prefixes. The [decoder](src/inference_engine/batch_decoder.py)
+  discards a partial restore and replays from tokens on an I/O failure.
+  Resume, cancellation and teardown release the reservation. If neither
+  tier has room, replay remains available.
+
+### Running locally
+
+```bash
+inference-serve --offline --model Qwen/Qwen3-0.6B --device mps --precision fp16 \
+  --attention metal-decode --fuse-projections --page-size 16 --prefix-cache \
+  --cpu-kv-tokens 512 --disk-kv-tokens 1024 --disk-kv-dir /private/tmp \
+  --async-kv --step-tokens 256 --preempt --enable-metrics
+```
+
+Use an existing writable directory on the intended SSD. Omitting the
+directory uses the system temporary location, which may be RAM-backed.
+Both budgets must be page aligned. Disk is disabled by default. The worker
+closes its temporary file at shutdown. Treat KV as sensitive data. Pages
+are unencrypted at the application layer and CRC32 detects accidental
+corruption only. There is no cross-process or restart reuse.
+
+`--async-kv` pipelines device and CPU transfers. File operations are
+synchronous and can delay the next scheduler step. The adaptive policy
+still estimates CPU transfer costs and has no separate SSD latency model.
+Watch `inference_disk_kv_hits_total`, `pages_read_total`, `pages_written_total`,
+`resumes_total`, `evictions_total` and `errors_total` under the same prefix
+in Prometheus. Persistent writes without hits waste time and SSD endurance.
+
+### Benchmark on Apple M4
+
+```bash
+python examples/benchmark_disk_kv.py --offline --disk-dir /private/tmp
+python examples/benchmark_disk_kv.py --offline --disk-dir /private/tmp --kv-cache-dtype int8
+```
+
+Qwen3-0.6B, FP16 weights, PyTorch 2.16, 16-token pages. Both configurations
+use asynchronous CPU transfers and the default always policy. The disk
+variant adds 1,024 tokens of file capacity, 112 MiB for FP16 or 57.75 MiB
+for INT8 including scales. macOS accepted the F_NOCACHE hint. These are
+end-to-end engine timings with temporary files and no durability flush.
+We did not measure raw drive bandwidth.
+
+Median elapsed milliseconds over three measured trials after one warmup,
+alternating execution order and starting each trial with an empty pool.
+Prefix trials include draining queued backups.
+
+| Workload | FP16 CPU | FP16 + SSD | INT8 CPU | INT8 + SSD |
+|---|---:|---:|---:|---:|
+| Two documents fit | 327.0 | 358.9 | 396.7 | 403.9 |
+| Three documents overflow | 972.7 | 639.2 | 1110.2 | 671.5 |
+| Six unique prompts | 646.9 | 710.8 | 735.6 | 770.3 |
+| Preemption | 956.7 | 998.9 | 984.8 | 1074.7 |
+
+Each prefix prompt has 257 tokens. The device holds 272 tokens and CPU
+holds 512. Cycling through three documents recovered 96 pages across six
+disk hits, reducing elapsed time by 34.3% for FP16 and 39.5% for INT8.
+When two documents fit or all prompts were unique, disk had zero hits
+and added 1.8–9.9% overhead. For preemption, two 65-token prompts generated
+40 tokens each with a 160-token device and 64-token CPU budget. Restoring
+five pages prevented 80 tokens of replay but was slower for this short
+history. Enable disk when the working set repeatedly exceeds CPU capacity.
+
+Prefix top predictions and greedy preemption text matched within each
+format. All trials reported zero disk errors. Raw trials and counters
+are in [FP16](benchmarks/disk_kv_qwen3_m4.json) and
+[INT8](benchmarks/disk_kv_int8_qwen3_m4.json).
