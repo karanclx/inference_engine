@@ -2,6 +2,8 @@
 
 import torch
 
+from inference_engine.kv_policy import OffloadPolicy
+from inference_engine.kv_transfers import LayerTransfer, TransferQueue
 from inference_engine.prefix_cache import PrefixCache
 
 
@@ -12,9 +14,12 @@ class HostKV:
     enter the trie and cannot be evicted until their scheduler releases them.
     """
 
-    def __init__(self, pool, capacity):
+    def __init__(self, pool, capacity, *, async_kv=False, policy="always", min_tokens=0):
         self.size = pool.size
         self.count = capacity // self.size
+        self.policy = OffloadPolicy(policy, self.count, self.size, min_tokens)
+        self.transfers = TransferQueue(pool.layers[0].device) if async_kv else None
+        self.layers = len(pool.layers)
         self.free = list(reversed(range(self.count)))
         self.prefix = PrefixCache(self.size)
         self.device = pool.layers + [s for s in pool.scales if s is not None]
@@ -36,10 +41,11 @@ class HostKV:
         return [self.free.pop() for _ in range(count)]
 
     @torch.inference_mode()
-    def _transfer(self, pages, slots, *, restore=False):
+    def _transfer(self, pages, slots, *, restore=False, layer=None):
         """Coalesce contiguous runs. Finish copies before recycling either side."""
         if len(pages) != len(slots):
             raise ValueError("unpaired CPU and device pages")
+        indices = range(len(self.device)) if layer is None else range(layer, len(self.device), self.layers)
         start = 0
         while start < len(pages):
             end = start + 1
@@ -48,52 +54,100 @@ class HostKV:
                 end += 1
             device = slice(pages[start], pages[end - 1] + 1)
             host = slice(slots[start], slots[end - 1] + 1)
-            for x, y in zip(self.device, self.storage, strict=True):
+            for index in indices:
+                x, y = self.device[index], self.storage[index]
                 if restore:
                     x[device].copy_(y[host])
                 else:
                     y[host].copy_(x[device])
             start = end
+        if layer is not None:
+            return
         if restore:
             self.restored += len(pages)
         else:
             self.written += len(pages)
 
+    def drain(self):
+        if self.transfers:
+            self.transfers.poll(drain=True)
+
+    def close(self):
+        if self.transfers:
+            self.transfers.close()
+
     def backup(self, ids, adapter, table):
         """Write through only missing complete pages, root first."""
-        count = min(len(ids) // self.size, self.available)
+        queue = self.transfers
+        if queue:
+            queue.poll()
+            if len(queue.pending) >= queue.limit:
+                queue.dropped += 1
+                return
+        count = self.policy.admit(ids, adapter, min(len(ids) // self.size, self.available))
         if not count:
             return
         tokens = ids[:count * self.size]
         slots = self.prefix.acquire(tokens, adapter, complete=True)
-        try:
-            reused = len(slots)
-            if reused < count:
-                added = self._allocate(count - reused)
-                slots.extend(added)
-                self._transfer(table[reused:count], added)
-                self.prefix.publish(tokens, slots, reused, self.free, adapter)
-        finally:
-            self.prefix.release(slots, self.free)
+        reused = len(slots)
 
-    def promote(self, pool, ids, adapter, table):
+        def finish(success):
+            try:
+                if success:
+                    self.prefix.publish(tokens, slots, reused, self.free, adapter)
+            finally:
+                self.prefix.release(slots, self.free)
+
+        if reused == count:
+            finish(False)
+            return
+        try:
+            added = self._allocate(count - reused)
+            slots.extend(added)
+            if queue:
+                queue.backup(self._transfer, table[reused:count], added, finish)
+                return
+            self._transfer(table[reused:count], added)
+        except BaseException:
+            finish(False)
+            raise
+        finish(True)
+
+    def promote(self, pool, ids, adapter, table, loads):
         """Restore the suffix after the device hit and publish it for sharing."""
+        if self.transfers:
+            self.transfers.poll()
         slots = self.prefix.acquire(ids, adapter)
+        deferred = False
         try:
             start = len(table)
             if len(slots) <= start:
                 return
             end = len(slots) * self.size
             pool.grow([table], [end])
-            self._transfer(table[start:], slots[start:], restore=True)
-            pool.prefix.publish(ids[:end], table, start, pool.free, adapter)
+            if self.transfers:
+                loads.append((table[start:], slots[start:], slots))
+                deferred = True
+            else:
+                self._transfer(table[start:], slots[start:], restore=True)
+                pool.prefix.publish(ids[:end], table, start, pool.free, adapter)
             self.hits += 1
             pool.prefix.hits += int(start == 0)
             pool.prefix.reused_tokens += end - start * self.size
         finally:
-            self.prefix.release(slots, self.free)
+            if not deferred:
+                self.prefix.release(slots, self.free)
 
-    def spill(self, pages):
+    def restore_layers(self, loads):
+        def copy(layer):
+            for pages, slots, _ in loads:
+                self._transfer(pages, slots, restore=True, layer=layer)
+        return LayerTransfer(self.transfers, self.layers, copy)
+
+    def spill(self, pages, tokens=None):
+        if not self.policy.snapshot(len(pages) * self.size if tokens is None else tokens):
+            return None
+        self.drain()
         if len(pages) > self.available:
             self.fallbacks += 1
             return None
