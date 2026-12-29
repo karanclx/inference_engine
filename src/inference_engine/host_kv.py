@@ -1,5 +1,7 @@
 """Bounded CPU storage for reusable prefixes and private preemption snapshots."""
 
+from time import perf_counter
+
 import torch
 
 from inference_engine.kv_policy import OffloadPolicy
@@ -18,6 +20,7 @@ class HostKV:
         self.size = pool.size
         self.count = capacity // self.size
         self.policy = OffloadPolicy(policy, self.count, self.size, min_tokens)
+        self.feedback = self.policy.feedback
         self.transfers = TransferQueue(pool.layers[0].device) if async_kv else None
         self.layers = len(pool.layers)
         self.free = list(reversed(range(self.count)))
@@ -45,6 +48,8 @@ class HostKV:
         """Coalesce contiguous runs. Finish copies before recycling either side."""
         if len(pages) != len(slots):
             raise ValueError("unpaired CPU and device pages")
+        if self.feedback and layer is None:
+            started = perf_counter()
         indices = range(len(self.device)) if layer is None else range(layer, len(self.device), self.layers)
         start = 0
         while start < len(pages):
@@ -63,6 +68,8 @@ class HostKV:
             start = end
         if layer is not None:
             return
+        if self.feedback:
+            self.feedback.copied(restore, len(pages), perf_counter() - started)
         if restore:
             self.restored += len(pages)
         else:
@@ -71,12 +78,14 @@ class HostKV:
     def drain(self):
         if self.transfers:
             self.transfers.poll(drain=True)
+        if self.feedback:
+            self.feedback.collect()
 
     def close(self):
         if self.transfers:
             self.transfers.close()
 
-    def backup(self, ids, adapter, table):
+    def backup(self, ids, adapter, table, *, device_hit=0):
         """Write through only missing complete pages, root first."""
         queue = self.transfers
         if queue:
@@ -84,7 +93,9 @@ class HostKV:
             if len(queue.pending) >= queue.limit:
                 queue.dropped += 1
                 return
-        count = self.policy.admit(ids, adapter, min(len(ids) // self.size, self.available))
+        count = self.policy.admit(ids, adapter, min(len(ids) // self.size, self.available),
+                                  device_hit=device_hit, free=len(self.free),
+                                  busy=bool(queue and len(queue.pending) >= queue.limit // 2))
         if not count:
             return
         tokens = ids[:count * self.size]
@@ -123,6 +134,8 @@ class HostKV:
             start = len(table)
             if len(slots) <= start:
                 return
+            if self.feedback and not self.feedback.restore():
+                return
             end = len(slots) * self.size
             pool.grow([table], [end])
             if self.transfers:
@@ -139,13 +152,27 @@ class HostKV:
                 self.prefix.release(slots, self.free)
 
     def restore_layers(self, loads):
+        elapsed = 0.0
+
         def copy(layer):
+            nonlocal elapsed
+            if self.feedback:
+                started = perf_counter()
             for pages, slots, _ in loads:
                 self._transfer(pages, slots, restore=True, layer=layer)
+            if self.feedback:
+                elapsed += perf_counter() - started
+                if layer == self.layers - 1:
+                    self.feedback.copied(True, sum(len(p) for p, _, _ in loads), elapsed)
         return LayerTransfer(self.transfers, self.layers, copy)
 
     def spill(self, pages, tokens=None):
-        if not self.policy.snapshot(len(pages) * self.size if tokens is None else tokens):
+        queue = self.transfers
+        if queue and self.feedback:
+            queue.poll()
+        if not self.policy.snapshot(len(pages) * self.size if tokens is None else tokens,
+                                    pages=len(pages), free=len(self.free),
+                                    busy=bool(queue and len(queue.pending) >= queue.limit // 2)):
             return None
         self.drain()
         if len(pages) > self.available:
