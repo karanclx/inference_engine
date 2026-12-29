@@ -50,6 +50,21 @@ class _Scheduler:
         yield CounterMetricFamily("inference_preemptions", "Decode preemptions.", value=p.preemptions)
         yield CounterMetricFamily("inference_recomputed_tokens", "Replayed tokens.",
                                   value=p.recomputed_tokens)
+        host = getattr(pool, "host", None)
+        if host is not None:
+            yield GaugeMetricFamily("inference_cpu_kv_reserved_bytes", "CPU KV tensor bytes.",
+                                    value=host.reserved_bytes)
+            yield GaugeMetricFamily("inference_cpu_kv_prefix_pages", "Cached CPU prefix pages.",
+                                    value=len(host.prefix.edges))
+            yield GaugeMetricFamily("inference_cpu_kv_private_pages", "Preempted CPU pages.",
+                                    value=host.count - len(host.free) - len(host.prefix.edges))
+            for name, value in (
+                ("pages_written", host.written), ("pages_restored", host.restored),
+                ("prefix_hits", host.hits), ("evictions", host.prefix.evictions),
+                ("snapshots", host.snapshots), ("resumes", host.resumes),
+                ("fallbacks", host.fallbacks),
+            ):
+                yield CounterMetricFamily(f"inference_cpu_kv_{name}", f"CPU KV {name}.", value=value)
         prefix = pool.prefix
         if prefix is not None:
             yield CounterMetricFamily("inference_prefix_promotions", "Jobs moved ahead for prefix reuse.",
