@@ -27,13 +27,14 @@ def stats(pool):
 
 
 @torch.inference_mode()
-def prefixes(runner, args, rows, mode):
+def prefixes(runner, args, rows, mode, **options):
     host = mode == "tiered"
     extra = 2 * args.length if mode == "larger_device" else 0
     pool = PagePool(runner.model, args.length + 16 + extra, 16, prefix_cache=True,
                     attention=args.attention, kv_cache_dtype=args.kv_cache_dtype,
-                    cpu_kv_tokens=2 * args.length if host else 0)
+                    cpu_kv_tokens=2 * args.length if host else 0, **options)
     logits, elapsed = [], []
+    started = perf_counter()
     for ids in rows:
         cache = PagedKVCache(pool, [len(ids)])
         try:
@@ -49,16 +50,32 @@ def prefixes(runner, args, rows, mode):
             logits.append(y[0, -1].cpu())
         finally:
             cache.close()
-    return torch.stack(logits), dict(total_ms=sum(elapsed), later_ms=median(elapsed[2:]), **stats(pool))
+    if pool.host:
+        pool.host.drain()
+    drained = (perf_counter() - started) * 1000
+    metrics = dict(total_ms=sum(elapsed), later_ms=median(elapsed[2:]), **stats(pool))
+    if options:
+        metrics.update(drained_ms=drained, **transfer_stats(pool.host))
+    if pool.host:
+        pool.host.close()
+    return torch.stack(logits), metrics
 
 
-async def pressure(runner, args, mode):
+def transfer_stats(host):
+    queue = host.transfers
+    if queue and (queue.failed or queue.pending):
+        raise AssertionError("unfinished or failed KV copies")
+    return dict(stalls=queue.stalls if queue else 0, dropped=queue.dropped if queue else 0,
+                skipped_pages=host.policy.skipped_pages, skipped_spills=host.policy.skipped_snapshots)
+
+
+async def pressure(runner, args, mode, **options):
     host = mode == "tiered"
     large = mode == "larger_device"
     provider = ContinuousBatchProvider(
         runner, max_batch_size=2, wait_ms=100, page_size=16, max_step_tokens=160,
         max_batch_tokens=320 if large else 160, prefix_cache=True, preempt=True, attention=args.attention,
-        cpu_kv_tokens=160 if host else 0,
+        cpu_kv_tokens=160 if host else 0, **options,
     )
     engine = InferenceEngine(ModelRegistry([ModelSpec("local", "local", runner.name, 40)]),
                              {"local": provider})
@@ -72,8 +89,12 @@ async def pressure(runner, args, mode):
     expected = 0 if large else 1
     if provider.preemptions != expected or provider.resumptions != expected:
         raise AssertionError("unexpected preemption count")
-    return [r.output for r in replies], dict(total_ms=elapsed, replay=provider.recomputed_tokens,
-                                             **stats(provider.pool))
+    metrics = dict(total_ms=elapsed, replay=provider.recomputed_tokens, **stats(provider.pool))
+    if options:
+        metrics.update(transfer_stats(provider.pool.host))
+    if provider.pool.host:
+        provider.pool.host.close()
+    return [r.output for r in replies], metrics
 
 
 async def main(args):
