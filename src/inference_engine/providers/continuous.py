@@ -21,9 +21,12 @@ class ContinuousBatchProvider(DynamicBatchProvider):
     def __init__(
         self, runner, *, page_size=None, prefix_cache=False, max_step_tokens=None,
         preempt=False, attention="torch", schedule_policy="fifo", cpu_kv_tokens=0,
-        async_kv=False, offload_policy="always", min_spill_tokens=0, **options
+        async_kv=False, offload_policy="always", min_spill_tokens=0,
+        disk_kv_tokens=0, disk_kv_dir=None, **options
     ):
         super().__init__(runner, **options)
+        if (disk_kv_tokens or disk_kv_dir is not None) and page_size is None:
+            raise ValueError("disk KV requires paging")
         if attention != "torch" and page_size is None:
             raise ValueError("Metal attention requires paging")
         if async_kv or offload_policy != "always" or min_spill_tokens:
@@ -58,7 +61,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
             runner.model, self.max_batch_tokens, page_size,
             prefix_cache=prefix_cache, attention=attention, kv_cache_dtype=runner.kv_cache_dtype,
             cpu_kv_tokens=cpu_kv_tokens, async_kv=async_kv, offload_policy=offload_policy,
-            min_spill_tokens=min_spill_tokens,
+            min_spill_tokens=min_spill_tokens, disk_kv_tokens=disk_kv_tokens, disk_kv_dir=disk_kv_dir,
         )
         self.repacked_tokens = 0
         self.refilled_rows = 0
