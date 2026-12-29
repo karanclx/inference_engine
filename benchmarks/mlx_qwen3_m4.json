@@ -1,0 +1,149 @@
+{
+  "model": "Qwen/Qwen3-0.6B",
+  "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+  "precision": "fp16",
+  "torch": "2.16.0",
+  "mlx": "0.33.0",
+  "mlx_lm": "0.32.2",
+  "device": "Apple M4",
+  "macos": "26.7.3",
+  "prompt": 128,
+  "decode": 32,
+  "repeats": 6,
+  "batch_1": {
+    "medians": {
+      "native": {
+        "prefill_ms": 49.677082992275245,
+        "decode_tps": 68.38535117267602
+      },
+      "mlx_lm": {
+        "prefill_ms": 48.808312494657,
+        "decode_tps": 73.81004851106667
+      }
+    },
+    "samples": {
+      "native": [
+        {
+          "prefill_ms": 50.12862497824244,
+          "decode_tps": 68.67584651573107
+        },
+        {
+          "prefill_ms": 50.672125013079494,
+          "decode_tps": 70.12359557911348
+        },
+        {
+          "prefill_ms": 48.61670799436979,
+          "decode_tps": 70.89419456566249
+        },
+        {
+          "prefill_ms": 48.01387499901466,
+          "decode_tps": 68.09485582962098
+        },
+        {
+          "prefill_ms": 49.22554100630805,
+          "decode_tps": 66.88402805315049
+        },
+        {
+          "prefill_ms": 52.25725000491366,
+          "decode_tps": 67.25236357891043
+        }
+      ],
+      "mlx_lm": [
+        {
+          "prefill_ms": 49.86287499195896,
+          "decode_tps": 74.16050161441252
+        },
+        {
+          "prefill_ms": 48.20520899374969,
+          "decode_tps": 70.39616639718749
+        },
+        {
+          "prefill_ms": 52.591207990190014,
+          "decode_tps": 67.1214142460153
+        },
+        {
+          "prefill_ms": 48.51799999596551,
+          "decode_tps": 73.75095135103467
+        },
+        {
+          "prefill_ms": 48.950333992252126,
+          "decode_tps": 73.86914567109866
+        },
+        {
+          "prefill_ms": 48.66629099706188,
+          "decode_tps": 73.9680873934236
+        }
+      ]
+    },
+    "teacher_forced_matches": 33,
+    "positions": 33
+  },
+  "batch_4": {
+    "medians": {
+      "native": {
+        "prefill_ms": 173.0197294964455,
+        "decode_tps": 262.34127881737606
+      },
+      "mlx_lm": {
+        "prefill_ms": 170.70277049788274,
+        "decode_tps": 279.36820375050945
+      }
+    },
+    "samples": {
+      "native": [
+        {
+          "prefill_ms": 186.73520800075494,
+          "decode_tps": 262.29143138532936
+        },
+        {
+          "prefill_ms": 161.69187502237037,
+          "decode_tps": 263.6046422810165
+        },
+        {
+          "prefill_ms": 181.75820898613892,
+          "decode_tps": 258.5817233655371
+        },
+        {
+          "prefill_ms": 161.16725001484156,
+          "decode_tps": 258.9420786657658
+        },
+        {
+          "prefill_ms": 186.6256249777507,
+          "decode_tps": 262.3911262494227
+        },
+        {
+          "prefill_ms": 164.2812500067521,
+          "decode_tps": 264.3876773834598
+        }
+      ],
+      "mlx_lm": [
+        {
+          "prefill_ms": 162.14229201432317,
+          "decode_tps": 291.89598127329236
+        },
+        {
+          "prefill_ms": 176.6828749969136,
+          "decode_tps": 265.8986765036306
+        },
+        {
+          "prefill_ms": 173.44854201655835,
+          "decode_tps": 284.9875832799163
+        },
+        {
+          "prefill_ms": 168.68958302075043,
+          "decode_tps": 273.74882422110267
+        },
+        {
+          "prefill_ms": 171.23783298302442,
+          "decode_tps": 268.33240040635445
+        },
+        {
+          "prefill_ms": 170.16770801274106,
+          "decode_tps": 290.9400032873518
+        }
+      ]
+    },
+    "teacher_forced_matches": 132,
+    "positions": 132
+  }
+}
