@@ -44,6 +44,7 @@ class BatchDecoder:
         self.counts = [0] * len(rows)
         self.history = [[] for _ in rows] if remember else None
         self.replay_ids = None
+        self.host_slots = None
         self.cache = None
         self.padding = None
         self.inputs = None
@@ -75,11 +76,20 @@ class BatchDecoder:
         self.counts = [len(checkpoint.tokens)]
         self.decoders = [checkpoint.decoder]
         self.replay_ids = self.rows[0].ids + checkpoint.tokens
+        self.host_slots = checkpoint.slots
 
     @torch.inference_mode()
     def prompt_step(self, budget):
         """Advance a single paged prompt. Only its last chunk samples a token."""
         ids = self.replay_ids if self.replay_ids is not None else self.rows[0].ids
+        if self.cache is None and self.host_slots is not None:
+            # The most recent prediction is pending, exactly as in normal decode.
+            length = len(ids) - 1
+            self.cache = PagedKVCache(self.pool, [length], adapters=self.adapters)
+            self.pool.grow(self.cache.tables, [length])
+            self.pool.host.resume(self.cache.tables[0], self.host_slots)
+            self.cache.lengths = [length]
+            self.host_slots = None
         if self.cache is None:
             self.cache = PagedKVCache(self.pool, [len(ids)], chunked=True, adapters=self.adapters)
             # Replay contains generated tokens, which must stay private.
