@@ -1,0 +1,293 @@
+{
+  "config": {
+    "model": "Qwen/Qwen3-0.6B",
+    "device": "mps",
+    "kv_cache_dtype": "auto",
+    "repeats": 3,
+    "disk_dir": "/private/tmp",
+    "offline": true,
+    "worker": null,
+    "precision": "fp16",
+    "attention": "metal-decode"
+  },
+  "torch": "2.16.0",
+  "model_load_ms": [
+    3507.857458999979,
+    616.1240409999209,
+    623.1074160000389,
+    612.5759589999689,
+    611.0468329998184,
+    613.9861250001104
+  ],
+  "medians": {
+    "temporary": {
+      "init_ms": 0.42814599999019265,
+      "requests_ms": 671.5302084999166,
+      "total_ms": 671.9184584999311,
+      "recovered": 0.0,
+      "reused": 0.0,
+      "pages_written": 96.0,
+      "pages_read": 0.0,
+      "prefetched": 0.0,
+      "nocache": 1.0
+    },
+    "cold": {
+      "init_ms": 542.8126250001242,
+      "requests_ms": 694.9328329999389,
+      "total_ms": 1256.64299999994,
+      "recovered": 0,
+      "reused": 0,
+      "pages_written": 96,
+      "pages_read": 0,
+      "prefetched": 0,
+      "nocache": 1
+    },
+    "warm": {
+      "init_ms": 558.2252079998398,
+      "requests_ms": 235.5199169999196,
+      "total_ms": 796.9878339999923,
+      "recovered": 96,
+      "reused": 1536,
+      "pages_written": 0,
+      "pages_read": 96,
+      "prefetched": 5,
+      "nocache": 1
+    }
+  },
+  "samples": {
+    "temporary": [
+      {
+        "init_ms": 0.47470899994550564,
+        "requests_ms": 678.7201659999482,
+        "total_ms": 679.1948749998937,
+        "predictions": [
+          9437,
+          9437,
+          9437,
+          9437,
+          9437,
+          9437
+        ],
+        "recovered": 0,
+        "reused": 0,
+        "pages_written": 96,
+        "pages_read": 0,
+        "prefetched": 0,
+        "nocache": 1
+      },
+      {
+        "init_ms": 0.40887499994823884,
+        "requests_ms": 671.9577090000257,
+        "total_ms": 672.366583999974,
+        "predictions": [
+          9437,
+          9437,
+          9437,
+          9437,
+          9437,
+          9437
+        ],
+        "recovered": 0,
+        "reused": 0,
+        "pages_written": 96,
+        "pages_read": 0,
+        "prefetched": 0,
+        "nocache": 1
+      },
+      {
+        "init_ms": 0.45479200002773723,
+        "requests_ms": 657.9696249998506,
+        "total_ms": 658.4244169998783,
+        "predictions": [
+          9437,
+          9437,
+          9437,
+          9437,
+          9437,
+          9437
+        ],
+        "recovered": 0,
+        "reused": 0,
+        "pages_written": 96,
+        "pages_read": 0,
+        "prefetched": 0,
+        "nocache": 1
+      },
+      {
+        "init_ms": 0.44741700003214646,
+        "requests_ms": 658.8509579999027,
+        "total_ms": 659.2983749999348,
+        "predictions": [
+          9437,
+          9437,
+          9437,
+          9437,
+          9437,
+          9437
+        ],
+        "recovered": 0,
+        "reused": 0,
+        "pages_written": 96,
+        "pages_read": 0,
+        "prefetched": 0,
+        "nocache": 1
+      },
+      {
+        "init_ms": 0.3835420000086742,
+        "requests_ms": 682.9179579999618,
+        "total_ms": 683.3014999999705,
+        "predictions": [
+          9437,
+          9437,
+          9437,
+          9437,
+          9437,
+          9437
+        ],
+        "recovered": 0,
+        "reused": 0,
+        "pages_written": 96,
+        "pages_read": 0,
+        "prefetched": 0,
+        "nocache": 1
+      },
+      {
+        "init_ms": 0.3676250000808068,
+        "requests_ms": 671.1027079998075,
+        "total_ms": 671.4703329998883,
+        "predictions": [
+          9437,
+          9437,
+          9437,
+          9437,
+          9437,
+          9437
+        ],
+        "recovered": 0,
+        "reused": 0,
+        "pages_written": 96,
+        "pages_read": 0,
+        "prefetched": 0,
+        "nocache": 1
+      }
+    ],
+    "cold": [
+      {
+        "init_ms": 542.8126250001242,
+        "requests_ms": 713.8303749998158,
+        "total_ms": 1256.64299999994,
+        "predictions": [
+          9437,
+          9437,
+          9437,
+          9437,
+          9437,
+          9437
+        ],
+        "recovered": 0,
+        "reused": 0,
+        "pages_written": 96,
+        "pages_read": 0,
+        "prefetched": 0,
+        "nocache": 1
+      },
+      {
+        "init_ms": 563.585417000013,
+        "requests_ms": 694.9328329999389,
+        "total_ms": 1258.5182499999519,
+        "predictions": [
+          9437,
+          9437,
+          9437,
+          9437,
+          9437,
+          9437
+        ],
+        "recovered": 0,
+        "reused": 0,
+        "pages_written": 96,
+        "pages_read": 0,
+        "prefetched": 0,
+        "nocache": 1
+      },
+      {
+        "init_ms": 522.9436249999253,
+        "requests_ms": 684.5874580001237,
+        "total_ms": 1207.531083000049,
+        "predictions": [
+          9437,
+          9437,
+          9437,
+          9437,
+          9437,
+          9437
+        ],
+        "recovered": 0,
+        "reused": 0,
+        "pages_written": 96,
+        "pages_read": 0,
+        "prefetched": 0,
+        "nocache": 1
+      }
+    ],
+    "warm": [
+      {
+        "init_ms": 558.2252079998398,
+        "requests_ms": 270.98570800012567,
+        "total_ms": 829.2109159999654,
+        "predictions": [
+          9437,
+          9437,
+          9437,
+          9437,
+          9437,
+          9437
+        ],
+        "recovered": 96,
+        "reused": 1536,
+        "pages_written": 0,
+        "pages_read": 96,
+        "prefetched": 5,
+        "nocache": 1
+      },
+      {
+        "init_ms": 521.9985420001194,
+        "requests_ms": 221.22141599993483,
+        "total_ms": 743.2199580000542,
+        "predictions": [
+          9437,
+          9437,
+          9437,
+          9437,
+          9437,
+          9437
+        ],
+        "recovered": 96,
+        "reused": 1536,
+        "pages_written": 0,
+        "pages_read": 96,
+        "prefetched": 5,
+        "nocache": 1
+      },
+      {
+        "init_ms": 561.4679170000727,
+        "requests_ms": 235.5199169999196,
+        "total_ms": 796.9878339999923,
+        "predictions": [
+          9437,
+          9437,
+          9437,
+          9437,
+          9437,
+          9437
+        ],
+        "recovered": 96,
+        "reused": 1536,
+        "pages_written": 0,
+        "pages_read": 96,
+        "prefetched": 5,
+        "nocache": 1
+      }
+    ]
+  }
+}
