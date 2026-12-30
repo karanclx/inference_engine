@@ -25,6 +25,10 @@ def cache_identity(pool, capacity):
            pool.attention, model.embed_tokens.weight.device.type))
     if any(getattr(layer.mlp, "use_metal_mlp", False) for layer in model.layers):
         field("metal-mlp-v1")
+    for index, layer in enumerate(model.layers):
+        plan = getattr(layer.mlp, "mlp_plan", None)
+        if plan is not None:
+            field(("autotuned-mlp-v1", index, sorted(plan.items())))
     for name, module in model.named_modules():
         field((name, type(module).__module__, type(module).__qualname__))
     for tensors in (model.named_parameters(), model.named_buffers()):
