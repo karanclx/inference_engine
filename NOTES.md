@@ -4467,3 +4467,77 @@ projections and test whether tuning them improves unprofiled generation.
 Raw trial times and aggregate layer breakdowns are in the
 [single-request JSON](benchmarks/profiler_qwen3_m4.json) and
 [batch-four JSON](benchmarks/profiler_b4_qwen3_m4.json).
+
+## 53. Apple Silicon MLP kernels
+
+A dense decoder block computes a residual `r = x + attention`, then
+`h = RMSNorm(r)` and `r + down(silu(gate(h)) * up(h))`. The previous
+packed FP16 implementation already runs gate and up as one linear layer
+and SiLU plus multiplication as one Metal kernel. That still writes two
+full intermediate vectors to memory before reading them back.
+
+The design follows the projection boundaries in
+[vLLM Qwen3](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/qwen3.py#L71-L107)
+and [SGLang Qwen2MLP](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/qwen2.py#L79-L111).
+The Metal implementation is local to this engine.
+
+- [mlp.metal](src/inference_engine/mlp.metal) adds the attention result
+  and normalizes it in one dispatch. The rounded FP16 sum remains available
+  for the skip connection.
+- For 1–8 rows (batch × tokens per forward), each group of 32 GPU lanes
+  splits a dot product across lanes. It loads four FP16 elements at a time,
+  reuses each weight across the rows and reduces in FP32. The gate kernel
+  writes just the activated product. The down kernel adds the residual before
+  storing. At Qwen3-0.6B width 3072 that avoids a 12 KiB gate/up buffer per
+  row per layer and a separate down output. Weight traffic is unchanged.
+- At exactly 32 rows, each SIMD group computes paired 32 × 16 tiles using
+  8 × 8 matrix operations. PyTorch still handles the down projection.
+  Other row counts use the existing projections and can still fuse residual
+  normalization. Larger tiled prefills were slower in initial experiments.
+- [metal_mlp.py](src/inference_engine/metal_mlp.py) checks device, dtype,
+  layout, dimensions and shader support. Fused projections require bias-free
+  dense linear layers with both widths divisible by 32. Gradient tracking,
+  active adapters and sparse experts bypass the new kernels. The switch
+  enables projection packing and separates persistent KV cache identities.
+  The profiler distinguishes `gate_up` and `swiglu` from fused `gate_swiglu`,
+  followed by `down_residual`.
+
+### M4 benchmark
+
+Use the same resident FP16 weights and paged Metal decode for both modes.
+The baseline is the packed path from bc72e1e with the flag off. Alternate
+order after one warmup per mode and take eight paired trial medians.
+The isolated test times 32 calls per trial on a middle layer, with a
+random input and residual. It excludes normalization. Generation includes
+greedy selection and host delivery from prefill through 16 decode steps.
+Separate profiler runs compare logits at prefill and three decode steps
+using the baseline history. These are local model timings without HTTP.
+
+| Model and raw trials | Batch × prompt | Prefill ms, packed → Metal | Decode ms/step, packed → Metal | Output tokens/s, packed → Metal |
+|---|---:|---:|---:|---:|
+| [SmolLM2-135M](benchmarks/mlp_smollm2_m4.json) | 1 × 32 | 7.20 → 6.67 | 4.69 → 4.67 | 207.06 → 208.46 |
+| SmolLM2 | 1 × 128 | 14.17 → 14.15 | 4.80 → 4.76 | 187.48 → 188.62 |
+| SmolLM2 | 4 × 128 | 44.10 → 44.26 | 5.07 → 5.12 | 543.26 → 539.29 |
+| [Qwen2.5-0.5B-Instruct](benchmarks/mlp_qwen25_m4.json) | 1 × 32 | 16.48 → 16.07 | 11.62 → 11.73 | 84.04 → 83.45 |
+| Qwen2.5 | 1 × 128 | 37.66 → 37.78 | 11.79 → 11.96 | 75.03 → 74.00 |
+| Qwen2.5 | 4 × 128 | 131.33 → 129.99 | 13.04 → 12.91 | 200.45 → 202.66 |
+| [Qwen3-0.6B](benchmarks/mlp_qwen3_m4.json) | 1 × 32 | 20.19 → 20.01 | 13.58 → 13.81 | 71.71 → 70.64 |
+| Qwen3 | 1 × 128 | 49.20 → 49.52 | 14.07 → 14.45 | 61.98 → 60.56 |
+| Qwen3 | 4 × 128 | 163.23 → 164.22 | 15.24 → 15.36 | 166.99 → 165.83 |
+
+The isolated SmolLM2 one-row MLP fell from 64.79 to 55.36 µs. In a full
+model each layer reads different weights, and attention and the vocabulary
+projection still run. End-to-end changes ranged from −2.3% to +1.1% in
+throughput. Small differences may be noise. Keep the feature opt-in.
+All 306 final-trial token positions matched across the nine cases. Maximum
+relative L2 logit error across cases was 0.245%. These short prompts
+cannot establish general output equivalence.
+
+```sh
+python examples/pytorch.py --scratch --preallocate --device mps --precision fp16 --metal-mlp --model Qwen/Qwen3-0.6B "The planets are"
+python examples/benchmark_mlp.py --offline --model Qwen/Qwen3-0.6B
+python -m unittest discover -s tests -p test_metal_mlp.py
+```
+
+Omit `--offline` for an uncached model. To compare manually, replace
+`--metal-mlp` with `--fuse-projections` so both runs pack the same weights.
