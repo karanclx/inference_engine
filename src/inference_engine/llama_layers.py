@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from inference_engine import flash_prefill, metal_decoder
+from inference_engine import flash_prefill, metal_decoder, metal_mlp
 from inference_engine.kv_cache import LayerBuffer
 from inference_engine.moe import SparseMoE
 from inference_engine.paged_attention import paged_attention
@@ -163,6 +163,7 @@ class GroupedAttention(nn.Module):
 
 class SwiGLU(nn.Module):
     fused_ops = True
+    use_metal_mlp = False
 
     def __init__(self, cfg, width=None):
         super().__init__()
@@ -173,16 +174,26 @@ class SwiGLU(nn.Module):
         self.up_proj = nn.Linear(cfg.hidden_size, width, bias=False)
         self.down_proj = nn.Linear(width, cfg.hidden_size, bias=False)
 
-    def forward(self, x, project=call):
+    def forward(self, x, project=call, trace=None):
+        if trace:
+            trace.mark("gate_up")
         if self.gate_up_proj is None:
             gate, up = project(self.gate_proj, x), project(self.up_proj, x)
+            if trace:
+                trace.mark("swiglu")
             fused = metal_decoder.swiglu(gate, up) if self.fused_ops and gate.is_mps else None
         else:
             pair = project(self.gate_up_proj, x)
+            if trace:
+                trace.mark("swiglu")
             fused = metal_decoder.packed_swiglu(pair) if self.fused_ops and pair.is_mps else None
             if fused is None:
                 gate, up = pair.chunk(2, dim=-1)
-        return project(self.down_proj, F.silu(gate) * up if fused is None else fused)
+        if fused is None:
+            fused = F.silu(gate) * up
+        if trace:
+            trace.mark("down_residual")
+        return project(self.down_proj, fused)
 
 
 class DecoderBlock(nn.Module):
@@ -203,10 +214,20 @@ class DecoderBlock(nn.Module):
         )
         if trace:
             trace.mark("residual_norm")
-        x = x + update
-        hidden = self.post_attention_layernorm(x)
-        if trace:
-            trace.mark("mlp_residual")
+        fast = (isinstance(self.mlp, SwiGLU) and self.mlp.use_metal_mlp
+                and self.mlp.fused_ops and project is call)
+        normed = metal_mlp.residual_norm(x, update, self.post_attention_layernorm) if fast else None
+        if normed is None:
+            x = x + update
+            hidden = self.post_attention_layernorm(x)
+        else:
+            x, hidden = normed
         if isinstance(self.mlp, SparseMoE):
+            if trace:
+                trace.mark("mlp_residual")
             return x + self.mlp(hidden), kv
-        return x + self.mlp(hidden, project), kv
+        if fast:
+            result = metal_mlp.run(hidden, x, self.mlp.gate_up_proj, self.mlp.down_proj, trace)
+            if result is not None:
+                return result, kv
+        return x + self.mlp(hidden, project, trace), kv
