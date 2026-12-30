@@ -4362,3 +4362,108 @@ Raw measurements for six documents are in [FP16](benchmarks/persistent_kv_qwen3_
 and [INT8](benchmarks/persistent_kv_int8_qwen3_m4.json).
 The larger runs are in [FP16](benchmarks/persistent_kv_12docs_qwen3_m4.json)
 and [INT8](benchmarks/persistent_kv_int8_12docs_qwen3_m4.json).
+
+## 52. Layer-wise inference profiler
+
+A token rate tells us how long generation took. It leaves open whether to
+optimize attention, the feed-forward network or another part of the decoder.
+[LayerProfiler](src/inference_engine/layer_profiler.py) times each native
+transformer block in prefill and decode separately.
+
+The [vLLM profiling guide](https://docs.vllm.ai/en/latest/contributing/profiling/)
+informed the opt-in capture and trace export.
+[SGLang's profiling guide](https://github.com/sgl-project/sglang/blob/main/docs/docs/developer_guide/benchmark_and_profiling.mdx)
+informed the bounded capture window and workload metadata. This implementation
+uses explicit decoder boundaries and PyTorch device events.
+
+### Capture a run
+
+```bash
+python examples/benchmark_profiler.py --offline --output /private/tmp/profiles
+python examples/benchmark_profiler.py --offline --batch 4 --length 512 --output /private/tmp/profiles
+```
+
+To profile the server, add `--profile-dir /private/tmp/profiles --profile-steps 8
+--profile-skip 1 --profile-every 4` and shut it down gracefully after traffic.
+Each phase independently skips its first forward and then selects every
+fourth forward up to eight samples. Use zero skip for a single prompt.
+A chunked prompt can contribute several prefill forwards. Failed attempts
+consume a selection but produce no partial spans. Profiling stays off by
+default. The server exports on shutdown and has no remote profiling endpoint.
+
+For a native TorchRunner in Python, scope the capture around a single worker.
+Finish its work before exiting the context.
+
+```python
+from inference_engine.layer_profiler import LayerProfiler
+from inference_engine.profile_report import export
+
+with LayerProfiler(runner.model, steps=8, every=2) as capture:
+    tokens = list(runner.tokens("Explain the water cycle.", 32))
+
+print(export(capture.report, "/private/tmp/profiles"))
+```
+
+Each fresh report directory contains an interactive `index.html`, raw
+`profile.json`, aggregate `summary.json` and a Chrome-compatible host
+timeline in `trace.json`. No input text, token IDs or activations are
+recorded. Samples include batch size, input width, longest prior context,
+KV allocation where available and end-of-forward accelerator allocation.
+The latter covers the PyTorch allocator across the device and is neither
+a peak nor an allocation attributed to a specific layer. Paged token
+counts exclude padding. Static batch counts include padded positions.
+
+### Reading a profile
+
+- **Host** measures elapsed wall time between Python boundaries. This
+  includes dispatch and any blocking. **Device** measures intervals on
+  the MPS or CUDA stream. The clocks overlap and must never be added.
+  GPU events are recorded during inference and resolved at context exit
+  after the last event of each sample completes. There is no per-layer
+  synchronization. Device intervals can include gaps waiting on the host.
+- **Setup** includes cache preparation, position handling and embedding.
+  The output head includes final normalization and vocabulary projection.
+  A separate commit span accounts for cache publication. A layer waiting
+  for a staged CPU restore has a transfer wait span.
+- Each block records input normalization, QKV projections and RoPE,
+  KV update where applicable, attention including output projection,
+  residual plus normalization, and MLP or MoE plus residual. Fused reads
+  stay inside attention. Static INT8 update includes dequantization.
+- All bars show mean elapsed milliseconds per sampled forward. The summary
+  also provides a median and nearest-rank p95 for whole forwards. Small
+  captures give weak tail estimates. These measurements exclude request
+  queueing, sampling and HTTP. Use a hardware profiler for individual
+  kernels, bandwidth counters or launch latency.
+
+### Overhead on Apple M4
+
+Qwen3-0.6B, PyTorch 2.16, FP16 fused projections, 16-token pages and
+Metal decode. Each run includes one prompt forward and 16 greedy decode
+steps with delivery to CPU after every step. Six measured trials per
+mode rotate order after a discarded warmup. Sampled mode records one
+prefill and two decode steps. Full mode records all 17 forwards.
+Generated tokens matched in all modes.
+
+| Batch × prompt length | Off | Every eighth | Full | Sampled overhead | Full overhead |
+|---|---:|---:|---:|---:|---:|
+| 1 × 128 | 271.7 ms | 274.6 ms | 276.2 ms | 1.07% | 1.67% |
+| 4 × 512 | 959.8 ms | 964.1 ms | 968.0 ms | 0.45% | 0.86% |
+
+Medians exclude event resolution and file export. Full resolution added
+1.26 and 1.33 ms respectively. A separate six-trial comparison against
+the unmodified decoder at `6d84347` measured 270.7 versus 272.2 ms and
+963.9 versus 962.5 ms with capture disabled. Differences this small are
+within the observed timing spread.
+
+The [single-request report](benchmarks/profiler_qwen3_m4.html) and
+[batch-four report](benchmarks/profiler_b4_qwen3_m4.html) each use the
+full trial closest to median generation time. The MLP and final residual
+accounted for 52.0% and 50.8% of sampled prefill device time and 39.3%
+and 32.8% of decode. Decode attention rose from 11.0% to 23.5%.
+Both batch size and prompt length changed. Vary one at a time before
+attributing that shift to either. Next, isolate the gate/up and down
+projections and test whether tuning them improves unprofiled generation.
+
+Raw trial times and aggregate layer breakdowns are in the
+[single-request JSON](benchmarks/profiler_qwen3_m4.json) and
+[batch-four JSON](benchmarks/profiler_b4_qwen3_m4.json).
