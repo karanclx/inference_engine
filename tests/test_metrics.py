@@ -161,6 +161,16 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 arguments(flags)
 
+    def test_autotune_cli(self):
+        from contextlib import redirect_stderr
+        import io
+
+        base = ["--autotune-mlp", "cache", "--device", "mps", "--precision", "int4"]
+        self.assertEqual(arguments(base).autotune_mlp, "cache")
+        for flags in (base + ["--echo"], base + ["--metal-mlp"], base[:2], base[:-1] + ["int8"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                arguments(flags)
+
     def test_profiler_cli_requires_native_decoder_and_bounded_schedule(self):
         from contextlib import redirect_stderr
         import io
