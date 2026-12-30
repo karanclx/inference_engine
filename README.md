@@ -126,6 +126,11 @@ or `--precision int4` for experimental fused dense MLPs. This also enables
 packing. See [FP16](NOTES.md#53-apple-silicon-mlp-kernels) and
 [INT4 benchmarks](NOTES.md#54-fused-int4-mlp-kernels) before enabling it for a workload.
 
+For [hardware-aware MLP selection](NOTES.md#55-hardware-aware-mlp-autotuning),
+replace `--metal-mlp` with `--autotune-mlp ~/.cache/inference-engine/mlp`.
+The first launch measures eligible kernels. Later launches reuse the local
+plan when the GPU, model configuration, precision and software match.
+
 ```sh
 python examples/pytorch.py --scratch --preallocate --offline --device mps --precision int4 "The planets are"
 python examples/benchmark_precision.py --offline --device mps --attention metal-decode
