@@ -25,7 +25,7 @@ def kernels():
         if (lib.tiled_int4.thread_execution_width == 32
                 and lib.tiled_int4.max_threads_per_threadgroup >= 128):
             return lib
-    except (RuntimeError, NotImplementedError):
+    except (RuntimeError, NotImplementedError, SyntaxError):
         return None
     return None
 
