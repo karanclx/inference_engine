@@ -22,10 +22,12 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         self, runner, *, page_size=None, prefix_cache=False, max_step_tokens=None,
         preempt=False, attention="torch", schedule_policy="fifo", cpu_kv_tokens=0,
         async_kv=False, offload_policy="always", min_spill_tokens=0,
-        disk_kv_tokens=0, disk_kv_dir=None, async_disk=False, kv_prefetch=False, **options
+        disk_kv_tokens=0, disk_kv_dir=None, async_disk=False, kv_prefetch=False,
+        persist_kv=False, **options
     ):
         super().__init__(runner, **options)
-        if (disk_kv_tokens or disk_kv_dir is not None or async_disk or kv_prefetch) and page_size is None:
+        if page_size is None and (
+                disk_kv_tokens or disk_kv_dir is not None or async_disk or kv_prefetch or persist_kv):
             raise ValueError("disk KV requires paging")
         if attention != "torch" and page_size is None:
             raise ValueError("Metal attention requires paging")
@@ -61,7 +63,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
             runner.model, self.max_batch_tokens, page_size,
             prefix_cache=prefix_cache, attention=attention, kv_cache_dtype=runner.kv_cache_dtype,
             cpu_kv_tokens=cpu_kv_tokens, async_kv=async_kv, offload_policy=offload_policy,
-            async_disk=async_disk, kv_prefetch=kv_prefetch,
+            async_disk=async_disk, kv_prefetch=kv_prefetch, persist_kv=persist_kv,
             min_spill_tokens=min_spill_tokens, disk_kv_tokens=disk_kv_tokens, disk_kv_dir=disk_kv_dir,
         )
         self.repacked_tokens = 0
