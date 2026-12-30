@@ -16,8 +16,14 @@ async def main(args):
         use_cache=not args.no_cache, preallocate=args.preallocate,
         awq_scales=args.awq_scales, kv_cache_dtype=args.kv_cache_dtype,
         precision=args.precision, fuse_projections=args.fuse_projections, metal_mlp=args.metal_mlp,
+        autotune_mlp=args.autotune_mlp,
         sliding_window=args.sliding_window, local_files_only=args.offline, scratch=args.scratch,
     )
+    if args.autotune_mlp is not None:
+        report = runner.mlp_tuning
+        source = "cache hit" if report["cache_hit"] else "calibrated"
+        choices = " ".join(f"{shape}={row['choice']}" for shape, row in report["records"].items())
+        print(f"MLP {source} | {choices}", file=sys.stderr)
     if args.speculative_tokens:
         from inference_engine.speculative import SpeculativeRunner
 
@@ -53,7 +59,10 @@ if __name__ == "__main__":
     parser.add_argument("--kv-cache-dtype", choices=("auto", "int8"), default="auto")
     parser.add_argument("--sliding-window", type=int,
                         help="override all attention layers with a local window including self")
-    parser.add_argument("--metal-mlp", action="store_true", help="enable packed FP16 or INT4 Metal MLP kernels")
+    mlp = parser.add_mutually_exclusive_group()
+    mlp.add_argument("--autotune-mlp", metavar="DIR",
+                     help="calibrate packed and fused MPS kernels at startup and cache results in DIR")
+    mlp.add_argument("--metal-mlp", action="store_true", help="enable packed FP16 or INT4 Metal MLP kernels")
     parser.add_argument("--fuse-projections", action="store_true",
                         help="pack QKV and gate/up once in the native decoder")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
@@ -67,8 +76,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.sliding_window is not None and (not args.scratch or args.sliding_window < 1):
         parser.error("--sliding-window requires a positive size and a native decoder")
-    if args.metal_mlp and (not args.scratch or args.device != "mps" or args.precision not in ("fp16", "int4")):
-        parser.error("--metal-mlp requires --scratch --precision {fp16,int4} --device mps")
+    if (args.metal_mlp or args.autotune_mlp is not None) and (
+            not args.scratch or args.device != "mps" or args.precision not in ("fp16", "int4")):
+        parser.error("--metal-mlp or --autotune-mlp requires --scratch --precision {fp16,int4} --device mps")
     if args.fuse_projections and not args.scratch:
         parser.error("--fuse-projections requires a native decoder model")
     if args.draft_model and not args.speculative_tokens:
