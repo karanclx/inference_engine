@@ -4541,3 +4541,87 @@ python -m unittest discover -s tests -p test_metal_mlp.py
 
 Omit `--offline` for an uncached model. To compare manually, replace
 `--metal-mlp` with `--fuse-projections` so both runs pack the same weights.
+
+## 54. Fused INT4 MLP kernels
+
+INT4 already reduces the bytes spent reading weights. The remaining
+opportunity is to avoid sending intermediate FP16 activations to memory
+between operations. The previous packed path computed gate and up together,
+wrote both vectors, read them for SwiGLU, then wrote the down projection
+before a separate residual add.
+
+The new path uses two projection launches per eligible MLP. For example,
+a Qwen3-0.6B decode step with four active requests works as follows.
+
+1. [Gate and activation](src/inference_engine/int4_mlp.metal) read the
+   normalized input of shape `[4, 1, 1024]`. Each SIMD group computes one
+   matching gate/up pair from opposite halves of the packed matrix. Each
+   lane reads eight codes per word, low nibble first. For each group of 32
+   input channels, the weight is `(code - 8) * scale + center`. Lanes reuse
+   those weights across the four requests and reduce dot products in FP32.
+   The kernel writes only `silu(gate) * up` of shape `[4, 1, 3072]`.
+2. The down kernel reads this activated tensor, computes adjacent pairs of
+   output channels and adds the residual before writing `[4, 1, 1024]`.
+   The skipped gate/up and down buffers total 56 KiB per layer in this
+   example. This is logical intermediate storage, not measured peak memory.
+
+[Dispatch](src/inference_engine/int4_mlp.py) specializes 1–8 flattened rows
+for decode. For 32, 64 or 96 rows, [tiled prefill](src/inference_engine/int4_prefill.metal)
+shares the existing matrix multiply. A gate tile holds 16 gate and 16 up
+channels together in threadgroup memory. A down tile adds the skip before
+the store. Other sizes retain the packed projection path. The flag can
+still fuse residual normalization independently on those sizes.
+
+Use the native group-32 INT4 layout, including previously folded AWQ
+weights. There is no new checkpoint format. The fused path requires FP16
+activations, compatible contiguous buffers, widths divisible by 32 and
+bias-free dense projections. Unsupported layouts, missing shaders,
+gradient tracking, active LoRA adapters and sparse experts retain the
+existing projection code.
+
+The references were [vLLM's AWQ dispatch](https://docs.vllm.ai/en/v0.10.2/api/vllm/model_executor/layers/quantization/awq.html)
+for choosing a packed or expanded strategy by row count and
+[SGLang's Qwen2MLP](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/qwen2.py#L79-L115)
+for the merged gate/up, SiLU and down projection boundaries. The Metal
+implementations and shape choices are specific to this engine.
+
+### M4 benchmark
+
+Use `--precision int4 --fuse-projections` as the baseline from 9d755c1.
+Switch the MLP path on the same resident model. Both paths use the same
+INT4 weights, paged KV and Metal decode attention. Alternate order for
+eight measured trials after warming both modes. Each generation trial
+delivers the first greedy token and 16 more decode steps to the host.
+These are median tokens/s, including prefill, without HTTP.
+
+| Model and raw samples | 1 × 32 packed → fused | 1 × 128 packed → fused | 4 × 128 packed → fused |
+|---|---:|---:|---:|
+| [SmolLM2-135M](benchmarks/int4_mlp_smollm2_m4.json) | 241.83 → 259.93 | 215.75 → 225.09 | 609.70 → 604.03 |
+| [Qwen2.5-0.5B-Instruct](benchmarks/int4_mlp_qwen25_m4.json) | 129.71 → 132.14 | 106.05 → 107.60 | 244.90 → 246.90 |
+| [Qwen3-0.6B](benchmarks/int4_mlp_qwen3_m4.json) | 112.27 → 114.52 | 88.32 → 89.80 | 206.68 → 206.10 |
+
+Single-request throughput rose 1.5–7.5% in these runs. Batch four ranged
+from −0.9% to +0.8%. Small deltas may be measurement noise. Keep this
+opt-in. The generation results include the residual normalization fusion
+from milestone 53, so they cannot isolate the projection kernels' benefit.
+
+The separate middle-layer benchmark excludes normalization and times 32
+calls per trial. Decode uses `[batch, 1, hidden]` so the baseline dispatches
+its existing small-batch kernel where eligible. The fused four-row Qwen3
+MLP regressed from 84.69 to 88.51 µs. At 64 prefill rows it improved from
+682.50 to 672.46 µs. Fewer intermediate writes alone do not guarantee
+lower latency.
+
+All 306 final-trial greedy token positions matched. Separate profiler
+runs checked kernel dispatch and compared logits on identical token
+histories at prefill and three decode steps. The highest relative L2 error
+was 0.193%. This is a short numerical check, not a model quality evaluation.
+
+```sh
+python examples/pytorch.py --scratch --preallocate --device mps --precision int4 --metal-mlp --model Qwen/Qwen3-0.6B "The planets are"
+python examples/benchmark_mlp.py --offline --precision int4 --model Qwen/Qwen3-0.6B
+python -m unittest discover -s tests -p test_int4_mlp.py
+```
+
+The server accepts the same `--device mps --precision int4 --metal-mlp`
+options. Omit `--offline` to download an uncached model.
