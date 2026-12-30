@@ -18,7 +18,7 @@ class HostKV:
     """
 
     def __init__(self, pool, capacity, *, async_kv=False, policy="always", min_tokens=0,
-                 disk_tokens=0, disk_dir=None, async_disk=False):
+                 disk_tokens=0, disk_dir=None, async_disk=False, namespace=None):
         self.size = pool.size
         self.count = capacity // self.size
         self.policy = OffloadPolicy(policy, self.count, self.size, min_tokens)
@@ -30,7 +30,8 @@ class HostKV:
         self.storage = [torch.empty((self.count, *x.shape[1:]), dtype=x.dtype, device="cpu")
                         for x in self.device]
         self.reserved_bytes = sum(x.nbytes for x in self.storage)
-        self.disk = (DiskKV(self.storage, self.size, disk_tokens, disk_dir, asynchronous=async_disk)
+        self.disk = (DiskKV(self.storage, self.size, disk_tokens, disk_dir,
+                            asynchronous=async_disk, namespace=namespace)
                      if disk_tokens else None)
         self.io = self.disk.queue if self.disk else None
         self.prefix = PrefixCache(self.size, self.disk.prefix if self.disk else None)
