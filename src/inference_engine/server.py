@@ -33,7 +33,7 @@ def arguments(argv=None):
     parser.add_argument("--sliding-window", type=int,
                         help="override all attention layers with a local window including self")
     parser.add_argument("--metal-mlp", action="store_true",
-                        help="fuse small dense FP16 MLPs on MPS and enable projection packing")
+                        help="fuse small dense FP16 or INT4 MLPs on MPS and enable projection packing")
     parser.add_argument("--fuse-projections", action="store_true",
                         help="pack QKV and gate/up once in the native decoder")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
@@ -84,8 +84,8 @@ def arguments(argv=None):
         args.adapters[alias] = path
     if args.sliding_window is not None and (args.echo or args.sliding_window < 1):
         parser.error("--sliding-window requires a positive size and a native decoder")
-    if args.metal_mlp and (args.echo or args.device != "mps" or args.precision != "fp16"):
-        parser.error("--metal-mlp requires a native FP16 model on MPS")
+    if args.metal_mlp and (args.echo or args.device != "mps" or args.precision not in ("fp16", "int4")):
+        parser.error("--metal-mlp requires a native FP16 or INT4 model on MPS")
     if args.fuse_projections and args.echo:
         parser.error("--fuse-projections requires a native decoder model")
     if args.echo and args.kv_cache_dtype != "auto":
