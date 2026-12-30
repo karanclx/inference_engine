@@ -72,13 +72,16 @@ class TorchRunner:
         cls, name: str, *, device="cpu", use_cache=True, local_files_only=False, scratch=False,
         preallocate=False, precision="fp32", awq_scales=None, kv_cache_dtype="auto",
         fuse_projections=False, sliding_window=None, lora_adapters=None, metal_mlp=False,
+        autotune_mlp=None,
     ):
         """Load once at startup. Never execute custom repository code."""
         _check_kv(kv_cache_dtype, preallocate)
         if sliding_window is not None and (
                 not scratch or type(sliding_window) is not int or not 1 <= sliding_window <= 2**31 - 1):
             raise ValueError("sliding_window requires a positive size and the scratch decoder")
-        if metal_mlp:
+        if metal_mlp and autotune_mlp is not None:
+            raise ValueError("choose Metal MLP or autotuning, not both")
+        if metal_mlp or autotune_mlp is not None:
             if not scratch or torch.device(device).type != "mps" or precision not in ("fp16", "int4"):
                 raise ValueError("Metal MLP requires the FP16 or INT4 scratch decoder on MPS")
             fuse_projections = True
@@ -132,6 +135,11 @@ class TorchRunner:
             name, model, tokenizer, device=device, use_cache=use_cache, preallocate=preallocate,
             kv_cache_dtype=kv_cache_dtype,
         )
+
+        if autotune_mlp is not None:
+            from inference_engine.mlp_tuning import configure
+
+            runner.mlp_tuning = configure(model, precision, autotune_mlp)
 
         if lora_adapters:
             from inference_engine.lora import load_adapter
