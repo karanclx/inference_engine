@@ -47,7 +47,8 @@ Small samples give unreliable tail estimates.</p></main>
 <script>
 const [meta,summary]=__CAPTURE__, el=id=>document.getElementById(id);
 const colors={setup:'#596a82',input_norm:'#99700a',qkv_rope:'#2865bb',kv_update:'#cf6447',
-attention:'#007f78',residual_norm:'#bf8c32',mlp_residual:'#6850ac',output_head:'#34566b',
+attention:'#007f78',residual_norm:'#bf8c32',mlp_residual:'#6850ac',gate_up:'#7751a6',swiglu:'#b04881',
+gate_swiglu:'#8455b8',down_residual:'#4a478e',output_head:'#34566b',
 cache_commit:'#a54e70',transfer_wait:'#6c7e51'};
 const name=k=>k.replaceAll('_',' '),sum=d=>Object.values(d).reduce((a,b)=>a+b,0);
 el('meta').textContent=[meta.device,meta.dtype,meta.layers+' layers','stride '+meta.every,'skip '+meta.skip].join(' · ');
