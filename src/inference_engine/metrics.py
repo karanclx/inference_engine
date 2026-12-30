@@ -71,6 +71,10 @@ class _Scheduler:
                     yield CounterMetricFamily(f"inference_cpu_kv_{name}", f"Policy {name}.",
                                               value=getattr(policy, name))
             if disk := getattr(host, "disk", None):
+                if durable := getattr(disk, "persistent", None):
+                    for name in ("recovered", "rejected"):
+                        yield GaugeMetricFamily(f"inference_disk_kv_{name}_pages",
+                                                f"Disk pages {name} at startup.", value=getattr(durable, name))
                 if io := getattr(disk, "queue", None):
                     yield GaugeMetricFamily("inference_disk_kv_pending_pages", "Queued disk pages.",
                                             value=io.pending_pages)
