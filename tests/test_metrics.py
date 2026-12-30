@@ -149,6 +149,18 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.value("cpu_kv_pages_restored_total"), 4)
         self.assertEqual(self.value("cpu_kv_reserved_bytes"), 4096)
 
+    def test_profiler_cli_requires_native_decoder_and_bounded_schedule(self):
+        from contextlib import redirect_stderr
+        import io
+
+        for flags in (["--echo", "--profile-dir", "."], ["--profile-every", "2"],
+                      ["--profile-dir", ".", "--profile-steps", "0"],
+                      ["--profile-dir", ".", "--profile-skip", "-1"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                arguments(flags)
+        args = arguments(["--profile-dir", ".", "--profile-skip", "2", "--profile-every", "4"])
+        self.assertEqual((args.profile_steps, args.profile_skip, args.profile_every), (8, 2, 4))
+
     def test_disk_flags(self):
         from contextlib import redirect_stderr
         import io
