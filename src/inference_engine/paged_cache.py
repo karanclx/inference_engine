@@ -17,7 +17,7 @@ class PagePool:
     def __init__(self, model, capacity, page_size, *, prefix_cache=False, attention="torch",
                  kv_cache_dtype="auto", cpu_kv_tokens=0, async_kv=False,
                  offload_policy="always", min_spill_tokens=0, disk_kv_tokens=0, disk_kv_dir=None,
-                 async_disk=False, kv_prefetch=False):
+                 async_disk=False, kv_prefetch=False, persist_kv=False):
         if (type(page_size) is not int or page_size < 1 or type(capacity) is not int
                 or capacity < page_size or capacity % page_size):
             raise ValueError("KV budget must be a positive multiple of a positive page size")
@@ -43,6 +43,9 @@ class PagePool:
         if (type(async_disk) is not bool or type(kv_prefetch) is not bool
                 or (async_disk and not disk_kv_tokens) or (kv_prefetch and not (async_disk and prefix_cache))):
             raise ValueError("async disk requires disk capacity and prefetch requires async disk and prefixes")
+        if (type(persist_kv) is not bool or (persist_kv and not (
+                disk_kv_tokens and disk_kv_dir and prefix_cache))):
+            raise ValueError("persistent KV requires disk capacity, an explicit directory and prefix caching")
         self.kv_prefetch = kv_prefetch
         if type(async_kv) is not bool or (not cpu_kv_tokens and
                 (async_kv or offload_policy != "always" or min_spill_tokens)):
@@ -65,9 +68,14 @@ class PagePool:
         self.reserved_bytes = (sum(x.nbytes for x in self.layers)
                                + sum(x.nbytes for x in self.scales if x is not None))
 
+        namespace = None
+        if persist_kv:
+            from inference_engine.persistent_kv import cache_identity
+
+            namespace = cache_identity(self, disk_kv_tokens)
         self.host = HostKV(self, cpu_kv_tokens, async_kv=async_kv, policy=offload_policy,
                            min_tokens=min_spill_tokens, disk_tokens=disk_kv_tokens,
-                           disk_dir=disk_kv_dir, async_disk=async_disk) if cpu_kv_tokens else None
+                           disk_dir=disk_kv_dir, async_disk=async_disk, namespace=namespace) if cpu_kv_tokens else None
         feedback = self.host.feedback if self.host else None
         self.prefix = PrefixCache(
             page_size, self.host.prefix if self.host else None,
