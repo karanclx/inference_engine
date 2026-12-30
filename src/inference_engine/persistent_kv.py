@@ -23,6 +23,8 @@ def cache_identity(pool, capacity):
     field(("inference-kv-v1", sys.byteorder, str(torch.__version__), type(model).__qualname__,
            model.config, pool.windows, pool.size, capacity, pool.kv_cache_dtype,
            pool.attention, model.embed_tokens.weight.device.type))
+    if any(getattr(layer.mlp, "use_metal_mlp", False) for layer in model.layers):
+        field("metal-mlp-v1")
     for name, module in model.named_modules():
         field((name, type(module).__module__, type(module).__qualname__))
     for tensors in (model.named_parameters(), model.named_buffers()):
