@@ -24,21 +24,22 @@ kernel void unpack_int4(device const uint* packed [[buffer(0)]],
 
 // One 128-thread group computes a 32x32 output tile. Each of its four
 // SIMD groups accumulates a 16x16 quadrant using 8x8 matrix products.
-kernel void tiled_int4(device const half* x [[buffer(0)]],
-                       device const uint* packed [[buffer(1)]],
-                       device const half2* meta [[buffer(2)]],
-                       device half* out [[buffer(3)]],
-                       constant uint& k [[buffer(4)]],
-                       uint2 tile [[threadgroup_position_in_grid]],
-                       uint2 grid [[threadgroups_per_grid]],
-                       uint tid [[thread_index_in_threadgroup]],
-                       uint simd [[simdgroup_index_in_threadgroup]]) {
-    threadgroup half weights[1024];
-    threadgroup float result[1024];
+// The gate tile pairs 16 gate channels with their 16 up channels.
+// Keep both halves in the same threadgroup until the activation is done.
+enum Epilogue { Linear, Gate, Down };
+
+template <Epilogue Mode>
+inline void tile_project(device const half* x, device const uint* packed,
+                         device const half2* meta, device half* out,
+                         device const half* skip, uint k, uint2 tile, uint2 grid,
+                         uint tid, uint simd, threadgroup half* weights,
+                         threadgroup float* result) {
     uint n = grid.x * 32;
     uint row = (simd / 2) * 16;
     uint col = (simd % 2) * 16;
     uint channel = tile.x * 32 + tid / 4;
+    if (Mode == Gate)
+        channel = tile.x * 16 + (tid / 4) % 16 + (tid / 64) * (n / 2);
     simdgroup_float8x8 acc[2][2];
     for (uint i = 0; i < 2; ++i)
         for (uint j = 0; j < 2; ++j)
@@ -67,6 +68,49 @@ kernel void tiled_int4(device const half* x [[buffer(0)]],
         for (uint j = 0; j < 2; ++j)
             simdgroup_store(acc[i][j], result + (row + i * 8) * 32 + col + j * 8, 32);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < 1024; i += 128)
-        out[(tile.y * 32 + i / 32) * n + tile.x * 32 + i % 32] = half(result[i]);
+    if (Mode == Gate) {
+        for (uint i = tid; i < 512; i += 128) {
+            uint offset = (i / 16) * 32 + i % 16;
+            float g = float(half(result[offset]));
+            half up = half(result[offset + 16]);
+            out[(tile.y * 32 + i / 16) * (n / 2) + tile.x * 16 + i % 16]
+                = half(g / (1.0f + exp(-g))) * up;
+        }
+    } else {
+        for (uint i = tid; i < 1024; i += 128) {
+            uint index = (tile.y * 32 + i / 32) * n + tile.x * 32 + i % 32;
+            half value = half(result[i]);
+            out[index] = Mode == Down ? value + skip[index] : value;
+        }
+    }
+}
+
+kernel void tiled_int4(device const half* x, device const uint* packed,
+                       device const half2* meta, device half* out,
+                       constant uint& k, uint2 tile [[threadgroup_position_in_grid]],
+                       uint2 grid [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half weights[1024];
+    threadgroup float result[1024];
+    tile_project<Linear>(x, packed, meta, out, nullptr, k, tile, grid, tid, simd, weights, result);
+}
+
+kernel void tiled_gate(device const half* x, device const uint* packed,
+                       device const half2* meta, device half* out,
+                       constant uint& k, uint2 tile [[threadgroup_position_in_grid]],
+                       uint2 grid [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half weights[1024];
+    threadgroup float result[1024];
+    tile_project<Gate>(x, packed, meta, out, nullptr, k, tile, grid, tid, simd, weights, result);
+}
+
+kernel void tiled_down(device const half* x, device const uint* packed,
+                       device const half2* meta, device const half* skip, device half* out,
+                       constant uint& k, uint2 tile [[threadgroup_position_in_grid]],
+                       uint2 grid [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half weights[1024];
+    threadgroup float result[1024];
+    tile_project<Down>(x, packed, meta, out, skip, k, tile, grid, tid, simd, weights, result);
 }
