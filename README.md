@@ -269,12 +269,17 @@ to copy or recompute. [See the tradeoffs and benchmarks](NOTES.md#48-adaptive-kv
 
 If reused documents exceed CPU capacity, add `--disk-kv-tokens 8192`
 and optionally `--disk-kv-dir /private/tmp` to the CPU configuration.
-The worker uses a temporary file for prefixes and overflow snapshots.
+By default the worker uses a temporary file for prefixes and overflow snapshots.
 [SSD benchmarks and limitations](NOTES.md#49-disk-backed-kv-caching-and-ssd-offloading).
 
 Add `--async-disk` to queue SSD transfers. With prefix caching enabled,
 `--kv-prefetch` reads the next queued prompt’s missing pages into CPU
 memory during inference. [How it works and when it helps](NOTES.md#50-asynchronous-disk-transfers-and-kv-prefetching).
+
+To [reuse base-model prefixes across restarts](NOTES.md#51-persistent-disk-backed-kv-caching-across-restarts),
+add `--persist-kv` with prefix caching and an explicit private `--disk-kv-dir`.
+The file stores unencrypted token IDs and KV. LoRA prefixes and preemption
+snapshots stay temporary.
 
 Set `preempt=True` with `page_size` and `max_step_tokens` to admit requests
 based on prompt size. If KV fills up, the scheduler can pause a stream and
