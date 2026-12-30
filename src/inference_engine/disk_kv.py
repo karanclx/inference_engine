@@ -1,5 +1,6 @@
 """Worker-local spill file. Only the pool owner mutates metadata or stages I/O."""
 
+import os
 import sys
 from dataclasses import dataclass
 from tempfile import TemporaryFile
@@ -8,6 +9,7 @@ from zlib import crc32
 import torch
 
 from inference_engine.disk_transfers import DiskTransfers
+from inference_engine.persistent_kv import PersistentKV
 from inference_engine.prefix_cache import PrefixCache
 
 
@@ -19,7 +21,7 @@ class DiskSnapshot:
 class DiskKV:
     """Fixed offsets, one staging page and a separate trie of complete prefixes."""
 
-    def __init__(self, storage, page_size, tokens, directory, *, asynchronous=False):
+    def __init__(self, storage, page_size, tokens, directory, *, asynchronous=False, namespace=None):
         self.count = tokens // page_size
         self.size = page_size
         self.page_bytes = sum(x[0].nbytes for x in storage)
@@ -35,8 +37,13 @@ class DiskKV:
         self.checks = {}
         self.written = self.read = self.hits = self.errors = 0
         self.snapshots = self.resumes = self.private_pages = 0
-        # The file grows on demand. Never open or deserialize an existing cache.
+        # Private snapshots and adapter generations only use this anonymous file.
         self.file = TemporaryFile(dir=directory, buffering=0)
+        try:
+            self.persistent = PersistentKV(directory, namespace, self) if namespace else None
+        except BaseException:
+            self.file.close()
+            raise
         self.queue = DiskTransfers() if asynchronous else None
         self.nocache = False
         if sys.platform == "darwin":
@@ -44,6 +51,8 @@ class DiskKV:
 
             try:
                 fcntl.fcntl(self.file, fcntl.F_NOCACHE, 1)
+                if self.persistent:
+                    fcntl.fcntl(self.persistent.file, fcntl.F_NOCACHE, 1)
                 self.nocache = True
             except (AttributeError, OSError):
                 pass  # Filesystems without the hint still support ordinary I/O.
@@ -67,6 +76,10 @@ class DiskKV:
 
     def _read(self, slot, data=None):
         data = self.buffer if data is None else data
+        if self.persistent and slot not in self.checks:
+            self.persistent.read(slot, data)
+            self.read += 1
+            return
         self.file.seek(slot * self.page_bytes)
         if (self.file.readinto(data) != self.page_bytes
                 or crc32(data) != self.checks[slot]):
@@ -79,13 +92,23 @@ class DiskKV:
                 self.queue.close()
         finally:
             self.file.close()
+            if self.persistent:
+                self.persistent.file.close()
 
     @torch.inference_mode()
-    def _store(self, storage, slots, path, reused):
+    def _store(self, storage, slots, path, reused, tokens, adapter):
         for i in range(reused, len(path)):
             for target, source in zip(self.stage, storage, strict=True):
                 target[0].copy_(source[slots[i]])
-            self._write(path[i])
+            if self.persistent and adapter is None:
+                self.persistent.write(path[i], path[i - 1] if i else None,
+                                      tokens[i * self.size:(i + 1) * self.size], self.buffer)
+                self.checks.pop(path[i], None)
+                self.written += 1
+            else:
+                self._write(path[i])
+        if self.persistent and adapter is None:
+            os.fsync(self.persistent.file.fileno())
 
     def backup(self, ids, adapter, host, slots):
         queue = self.queue
@@ -116,11 +139,14 @@ class DiskKV:
                 if queue:
                     host.prefix.release(held, host.free)
 
+        def work():
+            self._store(host.storage, held, path, reused, tokens, adapter)
+
         if queue:
-            queue.submit(count - reused, lambda: self._store(host.storage, held, path, reused), finish)
+            queue.submit(count - reused, work, finish)
             return
         try:
-            self._store(host.storage, held, path, reused)
+            work()
         except OSError:
             finish(False)
         except BaseException:
