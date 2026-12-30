@@ -22,6 +22,10 @@ def arguments(argv=None):
     parser.add_argument("--lora-root", help="enable runtime LoRA under this trusted directory")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--enable-metrics", action="store_true", help="serve Prometheus at /metrics")
+    parser.add_argument("--profile-dir", help="write a bounded native layer capture at server shutdown")
+    parser.add_argument("--profile-steps", type=int, default=8, help="maximum samples per phase")
+    parser.add_argument("--profile-skip", type=int, default=0, help="warmup forwards per phase")
+    parser.add_argument("--profile-every", type=int, default=1, help="sample stride per phase")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--awq-scales", help="calibrated scale file for the INT4 target")
@@ -58,6 +62,12 @@ def arguments(argv=None):
     parser.add_argument("--queue", type=int, default=32)
     parser.add_argument("--timeout", type=float, default=120)
     args = parser.parse_args(argv)
+    if args.profile_dir is not None and (args.echo or not args.profile_dir.strip()):
+        parser.error("--profile-dir requires a native model and a nonempty directory")
+    if min(args.profile_steps, args.profile_every) < 1 or args.profile_skip < 0:
+        parser.error("positive profile steps and stride and nonnegative skip required")
+    if not args.profile_dir and (args.profile_steps, args.profile_skip, args.profile_every) != (8, 0, 1):
+        parser.error("profile options require --profile-dir")
     if args.lora_root is not None and (not args.lora_root.strip() or args.echo or args.awq_scales):
         parser.error("--lora-root requires a directory and a native model without AWQ folding")
     if args.lora_modules and (args.echo or args.awq_scales):
@@ -166,17 +176,30 @@ def main():
     engine, model, tokenizer = build_engine(args)
     app = create_app(engine, model, tokenizer=tokenizer, api_key=os.getenv("INFERENCE_API_KEY"),
                      admin_key=admin_key)
-    if args.cpu_kv_tokens:
+    if args.cpu_kv_tokens or args.profile_dir:
         async def close_cache(app):
             provider = engine._providers[model.provider]
             try:
                 if provider._worker:
                     await provider._worker
             finally:
-                provider.pool.host.close()
+                if provider.pool.host:
+                    provider.pool.host.close()
 
         app.on_cleanup.append(close_cache)
-    web.run_app(app, host="127.0.0.1", port=args.port, handler_cancellation=True, access_log=None)
+    options = dict(host="127.0.0.1", port=args.port, handler_cancellation=True, access_log=None)
+    if not args.profile_dir:
+        web.run_app(app, **options)
+        return
+
+    from inference_engine.layer_profiler import LayerProfiler
+    from inference_engine.profile_report import export
+
+    decoder = engine._providers[model.provider].runner.model
+    with LayerProfiler(decoder, steps=args.profile_steps, skip=args.profile_skip,
+                       every=args.profile_every) as capture:
+        web.run_app(app, **options)
+    print("Layer profile saved in", export(capture.report, args.profile_dir))
 
 
 if __name__ == "__main__":
