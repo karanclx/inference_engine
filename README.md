@@ -290,6 +290,15 @@ visible pause mid-response. [Policy and benchmarks](NOTES.md#16-request-preempti
 python examples/benchmark_preemption.py --offline
 ```
 
+## Profile the native decoder
+
+Run `python examples/benchmark_profiler.py --offline --output /private/tmp/profiles`
+with Qwen3-0.6B cached on your Mac. Open the generated `index.html` to
+compare prefill and decode across layers. For server traffic, add
+`--profile-dir /private/tmp/profiles --profile-steps 8 --profile-every 4`.
+Reports are written on graceful shutdown.
+[Timing guide and measurements](NOTES.md#52-layer-wise-inference-profiler)
+
 ## Verify and benchmark
 
 ```sh
