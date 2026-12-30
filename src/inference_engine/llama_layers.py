@@ -65,7 +65,9 @@ class GroupedAttention(nn.Module):
         self.q_norm = RMSNorm(self.dim, cfg.rms_norm_eps) if cfg.qk_norm else None
         self.k_norm = RMSNorm(self.dim, cfg.rms_norm_eps) if cfg.qk_norm else None
 
-    def forward(self, x, tables, past, offset=0, padding_mask=None, project=call):
+    def forward(self, x, tables, past, offset=0, padding_mask=None, project=call, trace=None):
+        if trace:
+            trace.mark("qkv_rope")
         batch, length, _ = x.shape
 
         def heads(values):
@@ -88,11 +90,22 @@ class GroupedAttention(nn.Module):
             q, k = rotated
         if packed is None:
             v = heads(project(self.v_proj, x))
+        if trace and past is not None:
+            trace.mark("kv_update")
         if isinstance(past, PagedLayer):
             if past.ring_prefill:
                 k, v = past.append_window(k, v)
             else:
                 past.write(k, v)
+        elif isinstance(past, LayerBuffer):
+            k, v = past.append(offset, k, v)
+        elif past is not None:
+            k = torch.cat((past[0], k), dim=2)
+            v = torch.cat((past[1], v), dim=2)
+
+        if trace:
+            trace.mark("attention")
+        if isinstance(past, PagedLayer):
             if past.metal is not None:
                 return project(self.o_proj, past.metal(q, past.storage, past.scales)), None
             if past.tiles:
@@ -100,11 +113,6 @@ class GroupedAttention(nn.Module):
                 return project(self.o_proj, context.reshape(batch, 1, -1)), None
             if past.context_slots is not None and not past.ring_prefill:
                 k, v = past.context()
-        elif isinstance(past, LayerBuffer):
-            k, v = past.append(offset, k, v)
-        elif past is not None:
-            k = torch.cat((past[0], k), dim=2)
-            v = torch.cat((past[1], v), dim=2)
 
         present = (k, v)
         if self.window is not None:
@@ -189,12 +197,16 @@ class DecoderBlock(nn.Module):
         else:
             self.mlp = SwiGLU(cfg)
 
-    def forward(self, x, tables, past, offset=0, padding_mask=None, project=call):
+    def forward(self, x, tables, past, offset=0, padding_mask=None, project=call, trace=None):
         update, kv = self.self_attn(
-            self.input_layernorm(x), tables, past, offset, padding_mask, project
+            self.input_layernorm(x), tables, past, offset, padding_mask, project, trace
         )
+        if trace:
+            trace.mark("residual_norm")
         x = x + update
         hidden = self.post_attention_layernorm(x)
+        if trace:
+            trace.mark("mlp_residual")
         if isinstance(self.mlp, SparseMoE):
             return x + self.mlp(hidden), kv
         return x + self.mlp(hidden, project), kv
