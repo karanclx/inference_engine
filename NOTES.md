@@ -4255,3 +4255,110 @@ greedy preemption text within each KV format. A separate local HTTP check
 confirmed one completed prefetch, four pages read and no second demand read.
 See the [FP16 trials](benchmarks/async_disk_qwen3_m4.json) and
 [INT8 trials](benchmarks/async_disk_int8_qwen3_m4.json).
+
+## 51. Persistent disk-backed KV caching across restarts
+
+A restart used to discard the worker's entire cache. If users returned to
+the same documents after a deployment, the engine had to prefill them again.
+With persistence enabled, a new process can discover complete base-model
+prefixes, load the requested pages and compute the remaining prompt suffix.
+
+[vLLM's filesystem tier](https://docs.vllm.ai/en/stable/features/kv_offloading_usage/)
+uses content-based block names to discover KV from earlier runs.
+[SGLang HiCache](https://docs.sglang.io/docs/advanced_features/hicache_design)
+separates storage metadata from GPU and CPU residency. We use a local
+file with fixed slots, rebuild the disk trie on open and leave both faster
+tiers empty until demand or lookahead.
+
+### Enable and inspect
+
+```bash
+mkdir -p -m 700 "$HOME/.cache/inference-engine/kv"
+inference-serve --offline --model Qwen/Qwen3-0.6B --device mps --precision fp16 \
+  --attention metal-decode --fuse-projections --prefix-cache --cpu-kv-tokens 512 \
+  --disk-kv-tokens 3072 --disk-kv-dir "$HOME/.cache/inference-engine/kv" \
+  --persist-kv --async-kv --async-disk --kv-prefetch --enable-metrics
+```
+
+Send a prompt longer than a page, wait for queued writes to drain and
+restart with the same settings. Check `inference_disk_kv_recovered_pages`
+and `inference_disk_kv_rejected_pages` at `/metrics`. Recovery counts
+indexed pages. Repeating the prompt should increase
+`inference_disk_kv_pages_read_total`. The final token always runs through
+the decoder to produce the next logits.
+
+### What survives
+
+- [PersistentKV](src/inference_engine/persistent_kv.py) computes a versioned
+  SHA-256 namespace over the decoder configuration, module types, actual
+  parameter and buffer bytes, attention and KV settings, device type,
+  PyTorch version, page size and disk budget. This also covers quantized
+  weights and scales. Changing weights under an unchanged model name gives
+  a cold namespace. Bump the format version for incompatible decoder changes.
+- Each metadata record contains a parent digest, exact token IDs, payload
+  checksum and record digest. The first parent is the namespace. The next
+  parent includes the preceding page's identity. Overwriting a slot cannot
+  silently attach its old children to another document.
+- [DiskKV](src/inference_engine/disk_kv.py) writes each payload before its
+  header and calls fsync after the prefix backup. A restart scans headers,
+  rejects incomplete, damaged or unreachable records and reconstructs
+  descendant-first eviction order. Historical access recency resets.
+  Reads verify the payload before CPU publication. An interrupted write
+  can cost a hit. The engine can recompute the lost suffix from tokens.
+- LoRA generation names can be reused across processes, so adapter KV and
+  private preemption snapshots stay in the temporary file. Only cached
+  prefixes survive. Active generations and sampler state end at shutdown.
+
+**Storage and privacy.** Use a trusted private local directory. The POSIX
+implementation locks one file per namespace and requires owner-only access.
+Concurrent workers cannot open the same namespace. Token IDs and KV are
+unencrypted. Checksums detect corruption and provide no authentication.
+The per-namespace file bound is the disk page budget plus the aligned header
+table. Temporary spills can separately consume up to another disk budget.
+Old namespaces stay on disk. With the worker stopped, remove an obsolete
+`kv-v1-*.bin` file to retire that cache. Persistence is off by default.
+
+### Measuring restart reuse on Apple M4
+
+```bash
+python examples/benchmark_persistent_kv.py --offline --disk-dir /private/tmp
+python examples/benchmark_persistent_kv.py --offline --disk-dir /private/tmp --kv-cache-dtype int8
+```
+
+Add `--documents 12` to both commands for the larger workload. Each of
+three trials starts a process that writes the persistent cache and a second
+process that reopens it. Both also run the previous temporary SSD path in
+rotating order. Each process loads Qwen3-0.6B with FP16 weights on MPS
+and warms the kernels on unrelated input. All modes use async copies and
+one-prompt lookahead, a 272-token device pool, 512 CPU tokens, 16-token
+pages and disk capacity for every 256-token prefix. The prompts contain
+257 tokens each and differ from the first token onward.
+
+Median milliseconds for cache initialization plus the request sequence,
+including queue drain and close. Model loading, imports and kernel warmup
+are excluded. The final column isolates warm request processing after
+pool initialization. Each column uses its own median.
+
+| KV | Documents | Temporary total | Persistent cold total | Persistent warm total | Warm requests only |
+|---|---:|---:|---:|---:|---:|
+| FP16 | 6 | 672 | 1,257 | 797 | 236 |
+| INT8 | 6 | 741 | 1,293 | 800 | 255 |
+| FP16 | 12 | 1,348 | 1,916 | 994 | 447 |
+| INT8 | 12 | 1,500 | 2,041 | 1,078 | 538 |
+
+Hashing weights and opening the warm pool took 524–558 ms. With six
+documents that cost outweighed the prefill savings. With twelve, total
+time after restart fell 26.3% for FP16 and 28.2% for INT8. The first
+persistent run still costs more. These results assume exact repeated
+prefixes after restart. Changed documents and infrequent reuse reduce
+the benefit.
+
+All warm runs recovered 96 or 192 pages, reused 1,536 or 3,072 tokens
+and wrote zero pages. Top predictions matched the temporary baseline.
+A separate local HTTP check exited without cleanup after a completed
+backup. A new server recovered four pages and generated identical text.
+
+Raw measurements for six documents are in [FP16](benchmarks/persistent_kv_qwen3_m4.json)
+and [INT8](benchmarks/persistent_kv_int8_qwen3_m4.json).
+The larger runs are in [FP16](benchmarks/persistent_kv_12docs_qwen3_m4.json)
+and [INT8](benchmarks/persistent_kv_int8_12docs_qwen3_m4.json).
