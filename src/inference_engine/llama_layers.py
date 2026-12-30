@@ -164,6 +164,7 @@ class GroupedAttention(nn.Module):
 class SwiGLU(nn.Module):
     fused_ops = True
     use_metal_mlp = False
+    mlp_plan = None
 
     def __init__(self, cfg, width=None):
         super().__init__()
@@ -214,9 +215,21 @@ class DecoderBlock(nn.Module):
         )
         if trace:
             trace.mark("residual_norm")
-        fast = (isinstance(self.mlp, SwiGLU) and self.mlp.use_metal_mlp
-                and self.mlp.fused_ops and project is call)
-        normed = metal_mlp.residual_norm(x, update, self.post_attention_layernorm) if fast else None
+        mode = "packed"
+        if isinstance(self.mlp, SwiGLU) and self.mlp.fused_ops and project is call:
+            if self.mlp.mlp_plan is not None:
+                mode = self.mlp.mlp_plan.get((x.size(0), x.size(1)), "packed")
+            elif self.mlp.use_metal_mlp:
+                mode = "fused"
+        return self.feed_forward(x, update, mode, project, trace), kv
+
+    def feed_forward(self, x, update, mode, project=call, trace=None, *, probe=False):
+        """Run the same block for calibration and inference. Probes reject silent fallback."""
+        normed = None
+        if mode != "packed":
+            normed = metal_mlp.residual_norm(x, update, self.post_attention_layernorm)
+            if probe and normed is None:
+                return None
         if normed is None:
             x = x + update
             hidden = self.post_attention_layernorm(x)
@@ -225,9 +238,9 @@ class DecoderBlock(nn.Module):
         if isinstance(self.mlp, SparseMoE):
             if trace:
                 trace.mark("mlp_residual")
-            return x + self.mlp(hidden), kv
-        if fast:
+            return x + self.mlp(hidden)
+        if mode == "fused":
             result = metal_mlp.run(hidden, x, self.mlp.gate_up_proj, self.mlp.down_proj, trace)
-            if result is not None:
-                return result, kv
-        return x + self.mlp(hidden, project, trace), kv
+            if probe or result is not None:
+                return result
+        return x + self.mlp(hidden, project, trace)
