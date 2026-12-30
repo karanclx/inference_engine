@@ -71,13 +71,17 @@ class TorchRunner:
     def load(
         cls, name: str, *, device="cpu", use_cache=True, local_files_only=False, scratch=False,
         preallocate=False, precision="fp32", awq_scales=None, kv_cache_dtype="auto",
-        fuse_projections=False, sliding_window=None, lora_adapters=None,
+        fuse_projections=False, sliding_window=None, lora_adapters=None, metal_mlp=False,
     ):
         """Load once at startup. Never execute custom repository code."""
         _check_kv(kv_cache_dtype, preallocate)
         if sliding_window is not None and (
                 not scratch or type(sliding_window) is not int or not 1 <= sliding_window <= 2**31 - 1):
             raise ValueError("sliding_window requires a positive size and the scratch decoder")
+        if metal_mlp:
+            if not scratch or torch.device(device).type != "mps" or precision != "fp16":
+                raise ValueError("Metal MLP requires the FP16 scratch decoder on MPS")
+            fuse_projections = True
         if fuse_projections and not scratch:
             raise ValueError("projection fusion requires the scratch decoder")
         if preallocate and (not scratch or not use_cache):
@@ -101,6 +105,12 @@ class TorchRunner:
                 from inference_engine.projections import fuse_projections as pack
 
                 pack(model, metal_experts=torch.device(device).type == "mps")
+                if metal_mlp:
+                    from inference_engine.llama_layers import SwiGLU
+
+                    for layer in model.layers:
+                        if isinstance(layer.mlp, SwiGLU):
+                            layer.mlp.use_metal_mlp = True
             if model.config.model_type in ("qwen2", "qwen3", "mistral", "mixtral", "qwen3_moe"):
                 # Instruct checkpoints may stop on both end-of-turn and end-of-text.
                 from transformers import GenerationConfig
