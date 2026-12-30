@@ -43,6 +43,146 @@ class DiskTests(unittest.TestCase):
             cache.close()
             pool.host.drain()
 
+    def test_persistent_reopen_restores_exact_logits_and_scales(self):
+        for dtype in ("auto", "int8"):
+            options = dict(persist_kv=True, kv_cache_dtype=dtype, async_kv=True,
+                           async_disk=True, kv_prefetch=True)
+            cold = self.pool(**options)
+            _, expected = self.run_prompt(cold, 1)
+            path = cold.host.disk.persistent.path
+            cold.host.close()
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            warm = self.pool(**options)
+            disk = warm.host.disk
+            self.assertEqual(disk.persistent.recovered, 2)
+            self.assertEqual(disk.read, 0)
+            self.assertEqual(warm.prefix.match_tokens([1] * 8), 4)
+            self.assertTrue(warm.prefetch([1] * 9))
+            start, actual = self.run_prompt(warm, 1)
+            self.assertEqual((start, disk.read, disk.written), (8, 2, 0))
+            torch.testing.assert_close(actual, expected)
+            warm.host.close()
+
+    def test_persistent_namespace_is_exclusive_and_weight_bound(self):
+        cold = self.pool(persist_kv=True)
+        self.run_prompt(cold, 1)
+        with self.assertRaisesRegex(RuntimeError, "already in use"):
+            self.pool(persist_kv=True)
+        old = cold.host.disk.persistent.path
+        cold.host.close()
+        self.model.embed_tokens.weight[1, 0].add_(1)
+        changed = self.pool(persist_kv=True)
+        self.assertNotEqual(old, changed.host.disk.persistent.path)
+        self.assertEqual(changed.prefix.match_tokens([1] * 9), 0)
+        changed.host.close()
+        self.model.set_sliding_window(4)
+        window = self.pool(persist_kv=True)
+        self.assertNotEqual(changed.host.disk.persistent.path, window.host.disk.persistent.path)
+
+    def test_private_and_adapter_pages_do_not_survive(self):
+        pool = self.pool(persist_kv=True, async_disk=True)
+        for layer in pool.layers:
+            layer.fill_(1)
+        host = pool.host
+        host.backup([4] * 8, "adapter#1", [0, 1])
+        host.drain()
+        self.assertEqual(host.disk.prefix.match_tokens([4] * 9, "adapter#1"), 8)
+        saved = host.spill([0, 1, 2], 9)
+        self.assertIsNotNone(saved)
+        host.discard(saved)
+        host.close()
+        self.assertEqual(host.disk.persistent.path.stat().st_size, 0)
+        warm = self.pool(persist_kv=True)
+        self.assertFalse(warm.host.disk.prefix.edges)
+        self.assertEqual(warm.host.disk.available, warm.host.disk.count)
+
+    def test_persistent_truncation_keeps_valid_leading_pages(self):
+        pool = self.pool(persist_kv=True)
+        _, expected = self.run_prompt(pool, 1)
+        store = pool.host.disk.persistent
+        pool.host.close()
+        with store.path.open("r+b") as file:
+            file.truncate(store.base + store.page_bytes + 1)
+        warm = self.pool(persist_kv=True)
+        self.assertEqual(warm.host.disk.persistent.rejected, 1)
+        start, actual = self.run_prompt(warm, 1)
+        self.assertEqual(start, 4)
+        torch.testing.assert_close(actual, expected)
+
+    def test_persistent_file_refuses_public_permissions_and_symlinks(self):
+        pool = self.pool(persist_kv=True)
+        path = pool.host.disk.persistent.path
+        pool.host.close()
+        path.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            self.pool(persist_kv=True)
+        target = path.rename(self.directory / "original")
+        path.symlink_to(target)
+        with self.assertRaises(OSError):
+            self.pool(persist_kv=True)
+
+    def test_failed_persistent_write_retains_cpu_copy(self):
+        pool = self.pool(persist_kv=True, async_disk=True)
+        disk = pool.host.disk
+        with patch.object(disk.persistent, "write", side_effect=OSError("disk full")):
+            self.run_prompt(pool, 1)
+        self.assertEqual((disk.errors, disk.queue.failed), (1, 1))
+        self.assertFalse(disk.prefix.edges)
+        self.assertEqual(pool.host.prefix.match_tokens([1] * 9), 8)
+        pool.host.close()
+        warm = self.pool(persist_kv=True)
+        self.assertEqual(warm.host.disk.persistent.recovered, 0)
+
+    def test_torn_header_discards_orphan_and_rebuilds(self):
+        cold = self.pool(persist_kv=True)
+        _, expected = self.run_prompt(cold, 1)
+        self.run_prompt(cold, 2)
+        path = cold.host.disk.persistent.path
+        cold.host.close()
+        with path.open("r+b") as file:
+            file.write(b"damaged")
+        warm = self.pool(persist_kv=True)
+        disk = warm.host.disk
+        self.assertEqual((disk.persistent.rejected, disk.persistent.recovered), (2, 2))
+        self.assertEqual(warm.prefix.match_tokens([2] * 9), 8)
+        start, actual = self.run_prompt(warm, 1)
+        self.assertEqual(start, 0)
+        torch.testing.assert_close(actual, expected)
+        self.assertEqual(disk.available, disk.count)
+
+    def test_corrupt_persistent_payload_replays_and_repairs(self):
+        cold = self.pool(persist_kv=True)
+        _, expected = self.run_prompt(cold, 1)
+        store = cold.host.disk.persistent
+        cold.host.close()
+        with store.path.open("r+b") as file:
+            file.seek(store.base + store.page_bytes)
+            file.write(b"bad")
+        warm = self.pool(persist_kv=True)
+        start, actual = self.run_prompt(warm, 1)
+        self.assertEqual(start, 0)
+        self.assertEqual(warm.host.disk.errors, 1)
+        torch.testing.assert_close(actual, expected)
+        warm.host.close()
+        repaired = self.pool(persist_kv=True)
+        self.assertEqual(self.run_prompt(repaired, 1)[0], 8)
+
+    def test_restart_preserves_eviction_invariant(self):
+        pool = self.pool(persist_kv=True)
+        for token in (1, 2):
+            self.run_prompt(pool, token)
+        pool.host.close()
+        for token in (3, 4, 5):
+            pool = self.pool(persist_kv=True)
+            disk = pool.host.disk
+            self.assertEqual(disk.persistent.recovered, 4)
+            self.run_prompt(pool, token)
+            self.assertEqual(disk.prefix.evictions, 2)
+            self.assertEqual(len(disk.prefix.edges), disk.count)
+            self.assertLessEqual(disk.persistent.path.stat().st_size,
+                                 disk.persistent.base + disk.count * disk.page_bytes)
+            pool.host.close()
+
     def test_promote_exact_prefix_and_scales(self):
         for dtype, asynchronous in (("auto", False), ("int8", True)):
             pool = self.pool(kv_cache_dtype=dtype, async_kv=asynchronous)
