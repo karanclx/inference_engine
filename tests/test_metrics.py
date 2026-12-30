@@ -149,13 +149,15 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.value("cpu_kv_pages_restored_total"), 4)
         self.assertEqual(self.value("cpu_kv_reserved_bytes"), 4096)
 
-    def test_metal_mlp_requires_native_fp16_mps(self):
+    def test_metal_mlp_requires_native_fp16_or_int4_mps(self):
         from contextlib import redirect_stderr
         import io
 
         base = ["--metal-mlp", "--device", "mps", "--precision", "fp16"]
         self.assertTrue(arguments(base).metal_mlp)
-        for flags in (base + ["--echo"], base[:3], ["--metal-mlp", "--precision", "fp16"]):
+        self.assertTrue(arguments(base[:-1] + ["int4"]).metal_mlp)
+        for flags in (base + ["--echo"], base[:3], base[:-1] + ["int8"],
+                      ["--metal-mlp", "--precision", "fp16"]):
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 arguments(flags)
 
