@@ -1,4 +1,4 @@
-"""Compare packed FP16 MPS projections with the optional Metal MLP on identical weights."""
+"""Compare packed FP16 or INT4 MPS projections with the optional Metal MLP on identical weights."""
 
 import argparse
 import json
@@ -8,7 +8,7 @@ from time import perf_counter
 import torch
 
 from benchmark_profiler import trial
-from inference_engine import metal_mlp
+from inference_engine import int4_mlp, metal_mlp
 from inference_engine.layer_profiler import LayerProfiler
 from inference_engine.paged_cache import PagePool, PagedKVCache
 from inference_engine.profile_report import summarize
@@ -37,7 +37,8 @@ def paired(measure, repeats):
 
 def micro(mlp, args, rows):
     h = mlp.down_proj.out_features
-    x = torch.randn((1, rows, h), dtype=torch.float16).to("mps")
+    shape = (rows, 1, h) if args.precision == "int4" and rows <= 8 else (1, rows, h)
+    x = torch.randn(shape, dtype=torch.float16).to("mps")
     residual = torch.randn_like(x)
 
     def baseline():
@@ -106,6 +107,8 @@ def generation(runner, args, batch, length):
             phase: {name: ms for name, ms in clocks["device_ms"]["components"].items()
                     if name in ("residual_norm", "gate_up", "swiglu", "gate_swiglu", "down_residual")}
             for phase, clocks in summary.items()}
+    if length * batch == 32 and "gate_swiglu" not in timings["metal"]["prefill"]:
+        raise AssertionError("short prefill did not dispatch the fused kernel")
     if "gate_swiglu" not in timings["metal"]["decode"]:
         raise AssertionError("decode did not dispatch the fused kernel")
     error = compare(*logits)
@@ -121,11 +124,15 @@ def generation(runner, args, batch, length):
 def main(args):
     torch.manual_seed(53)
     runner = TorchRunner.load(args.model, scratch=True, preallocate=True, local_files_only=args.offline,
-                              device="mps", precision="fp16", metal_mlp=True)
-    if metal_mlp.kernels() is None:
-        raise RuntimeError("FP16 Metal MLP requires Apple Silicon and MPS shader compilation")
+                              device="mps", precision=args.precision, metal_mlp=True)
+    backend = int4_mlp if args.precision == "int4" else metal_mlp
+    if backend.kernels() is None:
+        raise RuntimeError("Metal MLP requires Apple Silicon and MPS shader compilation")
     layer = runner.model.layers[len(runner.model.layers)//2].mlp
-    microbench = {r: micro(layer, args, r) for r in [1, 2, 4, 8, 32]}
+    rows = [1, 2, 4, 8, 32]
+    if args.precision == "int4":
+        rows.extend((64, 96))
+    microbench = {r: micro(layer, args, r) for r in rows}
     runs = [generation(runner, args, b, n) for b, n in ((1, 128), (4, 128), (1, 32))]
     print(json.dumps(dict(config=vars(args), torch=str(torch.__version__),
                           width=layer.width, micro=microbench, generation=runs), indent=2, allow_nan=False))
@@ -134,6 +141,7 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="Qwen/Qwen3-0.6B")
+    parser.add_argument("--precision", choices=("fp16", "int4"), default="fp16")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--repeats", type=int, default=8)
     parser.add_argument("--inner", type=int, default=32)
