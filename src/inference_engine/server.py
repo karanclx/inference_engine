@@ -44,11 +44,13 @@ def arguments(argv=None):
                         help="CPU KV policy: always, repeated prefixes, or measured costs and reuse")
     parser.add_argument("--min-spill-tokens", type=int, default=0,
                         help="recompute shorter preempted histories instead of copying them")
+    parser.add_argument("--persist-kv", action="store_true",
+                        help="reuse base-model prefixes between runs in a private --disk-kv-dir")
     parser.add_argument("--async-disk", action="store_true", help="queue SSD transfers on a worker")
     parser.add_argument("--kv-prefetch", action="store_true", help="read the next queued prefix into CPU KV")
     parser.add_argument("--disk-kv-tokens", type=int, default=0,
                         help="worker-local disk capacity in tokens behind CPU KV")
-    parser.add_argument("--disk-kv-dir", help="existing directory for the temporary KV file")
+    parser.add_argument("--disk-kv-dir", help="existing directory for disk KV storage")
     parser.add_argument("--cpu-kv-tokens", type=int, default=0,
                         help="host KV capacity in tokens for prefix reuse and preemption")
     parser.add_argument("--max-tokens", type=int, default=512)
@@ -91,6 +93,8 @@ def arguments(argv=None):
             or (args.disk_kv_tokens and not args.cpu_kv_tokens)
             or (args.disk_kv_dir is not None and (not args.disk_kv_tokens or not os.path.isdir(args.disk_kv_dir)))):
         parser.error("disk KV requires --cpu-kv-tokens, a page-aligned disk budget and a valid directory")
+    if args.persist_kv and not (args.prefix_cache and args.disk_kv_dir and args.disk_kv_tokens):
+        parser.error("--persist-kv requires --prefix-cache, --disk-kv-dir and --disk-kv-tokens")
     if args.async_disk and not args.disk_kv_tokens:
         parser.error("--async-disk requires --disk-kv-tokens")
     if args.kv_prefetch and not (args.async_disk and args.prefix_cache):
@@ -126,7 +130,7 @@ def build_engine(args):
             runner, max_batch_size=args.batch_size, max_batch_tokens=args.batch_tokens,
             page_size=args.page_size, max_step_tokens=args.step_tokens, preempt=args.preempt,
             prefix_cache=args.prefix_cache, attention=args.attention, schedule_policy=args.schedule_policy,
-            async_disk=args.async_disk, kv_prefetch=args.kv_prefetch,
+            async_disk=args.async_disk, kv_prefetch=args.kv_prefetch, persist_kv=args.persist_kv,
             disk_kv_tokens=args.disk_kv_tokens, disk_kv_dir=args.disk_kv_dir,
             cpu_kv_tokens=args.cpu_kv_tokens, async_kv=args.async_kv,
             offload_policy=args.offload_policy, min_spill_tokens=args.min_spill_tokens,
