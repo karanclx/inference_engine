@@ -121,9 +121,10 @@ Add `--fuse-projections` to the server or scratch CLI to combine
 [QKV and gate/up projections](NOTES.md#40-fused-qkv-and-gateup-projections)
 at load time. This is optional for all four weight precisions.
 
-On Apple Silicon, `--device mps --precision fp16 --metal-mlp` enables
-packing and [fused dense MLP kernels](NOTES.md#53-apple-silicon-mlp-kernels).
-This is experimental. Throughput varied by model and batch size on M4.
+On Apple Silicon, add `--device mps --metal-mlp` with `--precision fp16`
+or `--precision int4` for experimental fused dense MLPs. This also enables
+packing. See [FP16](NOTES.md#53-apple-silicon-mlp-kernels) and
+[INT4 benchmarks](NOTES.md#54-fused-int4-mlp-kernels) before enabling it for a workload.
 
 ```sh
 python examples/pytorch.py --scratch --preallocate --offline --device mps --precision int4 "The planets are"
