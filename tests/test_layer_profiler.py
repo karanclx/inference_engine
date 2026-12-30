@@ -47,7 +47,8 @@ class ProfilerTests(unittest.TestCase):
             self.assertAlmostEqual(sum(stat["components"].values()), stat["mean"])
             for row in stat["layers"]:
                 self.assertEqual(set(row), {"input_norm", "qkv_rope", "attention",
-                                            "kv_update", "residual_norm", "mlp_residual"})
+                                            "kv_update", "residual_norm", "gate_up",
+                                            "swiglu", "down_residual"})
                 self.assertTrue(all(v >= 0 for v in row.values()))
         self.assertFalse(capture.completed)
         self.assertIsNone(self.model._profiler)
