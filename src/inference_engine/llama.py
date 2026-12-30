@@ -22,6 +22,8 @@ class DecoderOutput:
 
 
 class TransformerDecoder(nn.Module):
+    _profiler = None
+
     def __init__(self, cfg: DecoderSpec):
         super().__init__()
         self.config = cfg
@@ -55,6 +57,7 @@ class TransformerDecoder(nn.Module):
             names = lora.names if lora is not None else (None,) * batch
             if names != past.adapters:
                 raise ValueError("KV cache adapter mismatch")
+        trace = self._profiler.begin(past, batch, length) if self._profiler else None
         project = call if lora is None else lora
         offset = 0
         storage = past if isinstance(past, (StaticKVCache, PagedKVCache)) else None
@@ -104,18 +107,32 @@ class TransformerDecoder(nn.Module):
         transfer = storage.transfer if isinstance(storage, PagedKVCache) else None
         for index, layer in enumerate(self.layers):
             if transfer:
+                if trace:
+                    trace.layer = index
+                    trace.mark("transfer_wait")
                 transfer.wait(index)
-            x, kv = layer(x, tables, None if past is None else past[index], offset, padding_mask, project)
+            if trace:
+                trace.layer = index
+                trace.mark("input_norm")
+            x, kv = layer(x, tables, None if past is None else past[index], offset, padding_mask, project, trace)
             if use_cache and storage is None:
                 if past is None and layer.self_attn.qkv_proj is not None:
                     # A V view would pin the entire QKV activation in the tuple cache.
                     kv = (kv[0], kv[1].clone(memory_format=torch.contiguous_format))
                 present.append(kv)
+        if trace:
+            trace.layer = None
+            trace.mark("output_head")
         hidden = self.norm(x[:, -logits_to_keep:])
         weight = self.embed_tokens.weight if self.lm_head is None else self.lm_head.weight
         logits = nn.functional.linear(hidden, weight).float()
         if storage is not None:
+            if trace:
+                trace.mark("cache_commit")
             storage.commit(end)
+        if trace:
+            trace.finish()
+        if storage is not None:
             return DecoderOutput(logits, storage)
         return DecoderOutput(logits, tuple(present) if use_cache else None)
 
