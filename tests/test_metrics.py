@@ -137,6 +137,9 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.value("disk_kv_private_pages"), 2)
         self.assertEqual(self.value("disk_kv_capacity_bytes"), 4096)
         self.assertEqual(self.value("disk_kv_errors_total"), 3)
+        host.disk.persistent = SimpleNamespace(recovered=6, rejected=1)
+        self.assertEqual(self.value("disk_kv_recovered_pages"), 6)
+        self.assertEqual(self.value("disk_kv_rejected_pages"), 1)
         host.disk.queue = SimpleNamespace(pending_pages=2, submitted=5, dropped=1, failed=0,
                                           prefetches=3, completed=2, waits=1)
         self.assertEqual(self.value("disk_kv_pending_pages"), 2)
@@ -157,6 +160,13 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
                 arguments(flags)
         args = arguments(base + ["--disk-kv-tokens", "64", "--disk-kv-dir", "."])
         self.assertEqual(args.disk_kv_tokens, 64)
+        for flags in (base, base + ["--disk-kv-tokens", "64"],
+                      ["--preempt", "--step-tokens", "32", "--cpu-kv-tokens", "32",
+                       "--disk-kv-tokens", "64", "--disk-kv-dir", "."]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                arguments(flags + ["--persist-kv"])
+        self.assertTrue(arguments(base + ["--disk-kv-tokens", "64", "--disk-kv-dir", ".",
+                                          "--persist-kv"]).persist_kv)
         for flags in (base + ["--async-disk"], base + ["--disk-kv-tokens", "64", "--kv-prefetch"],
                       ["--step-tokens", "16", "--preempt", "--cpu-kv-tokens", "32",
                        "--disk-kv-tokens", "64", "--async-disk", "--kv-prefetch"]):
