@@ -1,4 +1,4 @@
-"""Inference-only FP16 SwiGLU path for small Apple GPU matrices."""
+"""Inference-only FP16 and INT4 SwiGLU path for small Apple GPU matrices."""
 
 from functools import lru_cache
 from importlib.resources import files
@@ -7,6 +7,8 @@ import platform
 import torch
 from torch import nn
 
+from . import int4_mlp
+from .int4 import Int4Linear
 from .metal_decoder import eligible
 
 
@@ -45,6 +47,8 @@ def residual_norm(x, update, norm):
 
 def run(x, residual, pair, down, trace=None):
     """Return the whole residual update, or None for the existing projection path."""
+    if type(pair) is Int4Linear:
+        return int4_mlp.run(x, residual, pair, down, trace)
     if (x.device.type != "mps" or torch.is_grad_enabled() or x.ndim < 2 or not x.size(-1)
             or type(pair) is not nn.Linear or type(down) is not nn.Linear
             or pair.bias is not None or down.bias is not None):
