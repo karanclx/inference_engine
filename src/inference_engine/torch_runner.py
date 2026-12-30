@@ -79,8 +79,8 @@ class TorchRunner:
                 not scratch or type(sliding_window) is not int or not 1 <= sliding_window <= 2**31 - 1):
             raise ValueError("sliding_window requires a positive size and the scratch decoder")
         if metal_mlp:
-            if not scratch or torch.device(device).type != "mps" or precision != "fp16":
-                raise ValueError("Metal MLP requires the FP16 scratch decoder on MPS")
+            if not scratch or torch.device(device).type != "mps" or precision not in ("fp16", "int4"):
+                raise ValueError("Metal MLP requires the FP16 or INT4 scratch decoder on MPS")
             fuse_projections = True
         if fuse_projections and not scratch:
             raise ValueError("projection fusion requires the scratch decoder")
