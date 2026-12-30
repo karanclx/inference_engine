@@ -4625,3 +4625,123 @@ python -m unittest discover -s tests -p test_int4_mlp.py
 
 The server accepts the same `--device mps --precision int4 --metal-mlp`
 options. Omit `--offline` to download an uncached model.
+
+## 55. Hardware-aware MLP autotuning
+
+The last two milestones showed that fusion can help one shape and slow
+another down. A server can also move between batch sizes at each decode
+step. With `--autotune-mlp DIR`, the native MPS runner measures three ways
+to execute the dense FP16 or INT4 feed-forward block before accepting work.
+
+| Choice | Attention residual and RMSNorm | Gate/up, SwiGLU and down projection |
+|---|---|---|
+| `packed` | Existing separate add and normalization | Existing packed path |
+| `norm` | Fused add and normalization | Existing packed path |
+| `fused` | Fused add and normalization | Fused activation and down residual |
+
+This targets the MLP part of dense layers. The switch implies projection
+packing. Attention kernels and MoE expert kernels keep their existing
+dispatch. Active LoRA projections bypass the tuned path. An entirely
+sparse model has no dense layer to tune.
+
+### How the decision works
+
+1. [Startup calibration](src/inference_engine/mlp_tuning.py) uses real
+   weights from the first, middle and last dense layers. Synthetic FP16
+   activations come from a private CPU generator. No user prompts enter the
+   cache. The grid covers decode batches 1–8 with one token each and
+   single-request prefill lengths 32, 64, 96 and 128.
+2. Reject missing kernels, silent fallbacks, nonfinite candidate outputs
+   and relative L2 errors above 0.5% against packed on any sampled layer.
+   Warm the GPU before collecting samples. Adjust the decode repetition
+   count to target about 2 ms per sample, bounded at 24 passes.
+3. Rotate candidate order for six synchronized rounds. A challenger must
+   beat packed in at least four rounds and lower its median latency by
+   more than 2%. Among qualifying choices, use the lowest median. This
+   margin is a heuristic for noisy measurements.
+4. [Each decoder block](src/inference_engine/llama_layers.py) looks up the
+   exact (batch, tokens per request) shape in memory. For example, 4 × 1
+   and 1 × 4 have equal row counts but can use different packed kernels.
+   The latter is unmeasured and defaults to packed. No calibration, GPU
+   synchronization for timing or file I/O happens in the request path.
+
+The approach draws on [vLLM's device-specific configuration lookup](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/fused_moe/fused_moe.py#L1346-L1398)
+and [SGLang's batch-size tuning loop](https://github.com/sgl-project/sglang/blob/main/benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton.py#L380-L444).
+Those examples tune MoE kernels. Here the choices are existing Apple
+GPU implementations, with exact shape matching to respect kernel limits.
+
+### Cache and reproducibility
+
+A local JSON file stores timings and choices keyed by GPU name and core
+count, macOS, PyTorch, MPS math settings, decoder configuration, precision
+and a hash of the relevant source files. Checkpoints with identical
+configuration share a plan. The cache has no copy of the weights.
+Incompatible or corrupt records trigger calibration. Writes use atomic
+replacement. Missing GPU identification or failed writes leave an
+in-memory plan. Use a fresh directory to retune after changing power or
+thermal conditions. The selected plan also enters the persistent KV
+namespace so numerically different execution paths stay separate.
+
+```sh
+python examples/pytorch.py --scratch --preallocate --device mps --precision int4 \
+  --autotune-mlp ~/.cache/inference-engine/mlp --model Qwen/Qwen3-0.6B "The planets are"
+python examples/benchmark_autotune.py --offline --model Qwen/Qwen3-0.6B --precision int4
+python -m unittest discover -s tests -p test_mlp_tuning.py
+```
+
+The generation CLI prints the selected modes and cache status to stderr.
+The server accepts the same tuning flag. In Python, pass `autotune_mlp=directory`
+to `TorchRunner.load` and inspect `runner.mlp_tuning`. The forced
+`--metal-mlp` and automatic modes are mutually exclusive.
+
+### M4 benchmark
+
+[Benchmark script](examples/benchmark_autotune.py) uses one resident model
+per precision and paged Metal decode. Compare the packed and forced
+Metal modes from 065c4fd with automatic dispatch. Warm all three modes,
+then run all six order permutations. Measure median output tokens/s from
+prefill through 16 additional greedy steps including host token delivery.
+Calibration is separate from generation. Reload measures reading and
+installing the plan in the same process, excluding model loading.
+
+| Model and trials | Cold ms | Reload ms | Decode batches using norm | Decode batches using fused |
+|---|---:|---:|---|---|
+| [Qwen3-0.6B INT4](benchmarks/autotune_qwen3_int4_m4.json) | 613.91 | 0.68 | — | 1, 2 |
+| [Qwen3-0.6B FP16](benchmarks/autotune_qwen3_fp16_m4.json) | 610.42 | 0.65 | — | 5, 6 |
+| [SmolLM2-135M INT4](benchmarks/autotune_smollm2_int4_m4.json) | 382.71 | 0.66 | 1, 3, 5 | — |
+| [SmolLM2-135M FP16](benchmarks/autotune_smollm2_fp16_m4.json) | 403.35 | 0.70 | — | — |
+
+Other decode batches used packed. Qwen3 INT4 also chose fused for the
+32- and 96-token prefill shapes. All other measured prefills chose packed.
+
+| Model | Batch × prompt | Packed | Forced Metal | Auto |
+|---|---:|---:|---:|---:|
+| Qwen3 INT4 | 1 × 32 | 111.10 | 113.79 | 113.53 |
+| Qwen3 INT4 | 1 × 128 | 88.84 | 90.12 | 89.48 |
+| Qwen3 INT4 | 4 × 128 | 205.62 | 206.76 | 206.68 |
+| Qwen3 FP16 | 1 × 32 | 70.50 | 69.90 | 70.93 |
+| Qwen3 FP16 | 1 × 128 | 61.92 | 61.47 | 62.21 |
+| Qwen3 FP16 | 4 × 128 | 165.95 | 164.51 | 165.73 |
+| SmolLM2 INT4 | 1 × 32 | 243.33 | 258.57 | 247.12 |
+| SmolLM2 INT4 | 1 × 128 | 214.37 | 223.72 | 214.45 |
+| SmolLM2 INT4 | 4 × 128 | 603.92 | 608.35 | 598.17 |
+| SmolLM2 FP16 | 1 × 32 | 208.27 | 208.23 | 208.86 |
+| SmolLM2 FP16 | 1 × 128 | 185.55 | 187.83 | 187.81 |
+| SmolLM2 FP16 | 4 × 128 | 544.71 | 536.03 | 542.59 |
+
+Auto matched all 408 final-trial greedy token positions against packed.
+At prefill and three teacher-forced decode steps the worst relative L2
+logit error was 0.215% or less. The prompts are short and repeated within
+a batch. These checks do not establish general output equivalence.
+
+Auto throughput varied from −0.95% to +2.18% versus packed. Some small
+differences occurred even when both modes executed the same kernels.
+In particular, for SmolLM2 INT4 at 1 × 32 the normalization-only choice
+trailed forced fusion by 4.43%. Timing selected layers cannot capture all
+launch, memory and scheduling effects across a whole model. Keep the
+feature opt-in and benchmark the intended workload before deploying it.
+
+A separate cold CLI run chose norm for Qwen3 INT4 batch one, where the
+benchmark had chosen fused. A second CLI process reloaded that exact CLI
+plan and produced identical text. Cache reuse makes the decision repeatable
+across launches even when fresh measurements vary.
