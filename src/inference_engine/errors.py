@@ -22,6 +22,15 @@ class EngineBusyError(InferenceEngineError):
     """All active and waiting slots are occupied. No provider call was made."""
 
 
+class AdmissionRejected(InferenceEngineError):
+    """Transient refusal before scheduler enqueue and KV allocation."""
+
+    def __init__(self, reason, retry_after):
+        super().__init__("request exceeds the current admission budget")
+        self.reason = reason
+        self.retry_after = retry_after
+
+
 class PromptLimitError(ValueError):
     """Tokenized input and requested output exceed the serving budget."""
 
