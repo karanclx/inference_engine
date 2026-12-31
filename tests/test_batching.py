@@ -493,6 +493,35 @@ class SLOTests(PagedContinuousTests):
         )
         self.engine = InferenceEngine(self.registry, {"local": self.provider})
 
+    async def test_rejection_and_cancellation_release_virtual_pages(self):
+        from inference_engine.errors import AdmissionRejected
+
+        provider = ContinuousBatchProvider(
+            self.runner, max_batch_size=1, wait_ms=0, page_size=2, max_batch_tokens=8,
+            schedule_policy="slo", admission_control="enforce", admission_kv_waves=1,
+        )
+        engine = InferenceEngine(self.registry, {"local": provider})
+        provider._worker = asyncio.current_task()
+        async with asyncio.timeout(5):
+            task = asyncio.create_task(engine.infer(InferenceRequest("chat", "a b c", 5)))
+            while not provider._pending:
+                provider._changed.clear()
+                await provider._changed.wait()
+            request = InferenceRequest("chat", "b", 2)
+            with self.assertRaises(AdmissionRejected) as error:
+                await engine.infer(request)
+            self.assertEqual(error.exception.reason, "kv_pressure")
+            self.assertEqual(provider.pool.available, provider.pool.count)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertFalse(provider.admission.live)
+            provider._worker = None
+            await engine.infer(request)
+            await provider._worker
+            self.assertEqual(provider.admission.predictions, 1)
+            self.assertFalse(provider.admission.live)
+
     async def test_short_request_overtakes_queued_bulk(self):
         from inference_engine.slo import Targets
 
