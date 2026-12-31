@@ -281,6 +281,10 @@ With `cache-workload`, add `--calibrate-scheduler` to measure local prefill,
 decode, prefix and enabled KV restore costs before serving. Start with
 `--admission-control shadow` and compare [prediction errors and goodput](NOTES.md#62-hardware-calibrated-scheduling-cost-models).
 
+To predict first-token delay by replaying future batches, add `--simulate-batches`
+to calibrated `cache-workload` serving with `--step-tokens 64 --admission-control shadow`.
+See [batch simulation and prediction accuracy](NOTES.md#63-batch-aware-execution-simulation).
+
 With any deadline policy, add `--admission-control shadow` to measure which requests
 would be rejected under pressure. Switch to `enforce` to return HTTP 429 with
 `Retry-After` before allocating KV pages. The default is `off`.
