@@ -43,27 +43,60 @@ def by_class(policy, traffic, rows):
             for label, items in groups.items()}
 
 
+SHARED = "The satellite measures the temperature of the ocean. " * 9
+
+
+def prefix_trace(trace, shared, seed):
+    """Similar-length context templates, half with a primed prefix in shared mode."""
+    rng = Random(seed)
+    requests, warm = [], []
+    for index, request in enumerate(trace):
+        if index % 12 == 0:
+            flags = [True, False] * 6
+            rng.shuffle(flags)
+        hit = flags.pop() and shared
+        context = SHARED if hit else f"Document {index}. " + SHARED
+        prompt = context + f"Example {index}. List the first twenty prime numbers in order. 2,"
+        requests.append(replace(request, prompt=prompt, max_tokens=8))
+        warm.append(hit)
+    return requests, warm
+
+
 async def main(args):
     runner = TorchRunner.load(args.model, device="mps", precision="int4", scratch=True,
                               fuse_projections=True, preallocate=True, local_files_only=args.offline)
     policy = WorkloadPolicy(targets(args), args.step)
     results = {}
     for pattern in args.patterns:
-        samples = {"slo": [], "workload": []}
+        samples = {"workload": [], "cache-workload": []} if args.cache_trace else {"slo": [], "workload": []}
         checks = []
         for i in range(args.repeats + 1):
             trace = workload(args.requests if i else 6, args.rate, pattern, args.seed + i,
                              args.cancel_every if i else 0)
-            if not args.original:
+            prime = None
+            if args.cache_trace:
+                trace, warm = prefix_trace(trace, args.cache_trace == "shared", args.seed + i)
+                if args.cache_trace == "shared":
+                    prime = SHARED + "Warm up."
+            elif not args.original:
                 trace = mixed(trace, args.seed + i)
             rows = {}
             for name in (list(samples) if i % 2 else list(reversed(samples))):
                 report = await trial(runner, name, trace, args, admission=args.mode,
-                                     adaptive_min_rows=args.adaptive_min_rows)
+                                     adaptive_min_rows=args.adaptive_min_rows,
+                                     prefix_cache=bool(args.cache_trace), prime=prime)
                 rows[name] = report["rows"]
                 if i:
                     summary = report["summary"]
                     summary["classes"] = by_class(policy, trace, rows[name])
+                    if args.cache_trace:
+                        summary["groups"] = {}
+                        for hit in (False, True):
+                            group = [r for r, flag in zip(rows[name], warm, strict=True)
+                                     if flag == hit and r["status"] == "ok"]
+                            summary["groups"]["shared" if hit else "unique"] = dict(
+                                completed=len(group), good=sum(r["met"] for r in group),
+                                ttft_ms=percentiles(r["ttft_ms"] for r in group))
                     samples[name].append(summary)
             if i:
                 pairs = [(a, b) for a, b in zip(*rows.values(), strict=True)
@@ -85,7 +118,10 @@ if __name__ == "__main__":
                         default=["poisson", "burst"])
     parser.add_argument("--mode", choices=("off", "shadow", "enforce"), default="off")
     parser.add_argument("--adaptive-min-rows", type=int)
-    parser.add_argument("--original", action="store_true", help="use the previous two-shape trace")
+    traces = parser.add_mutually_exclusive_group()
+    traces.add_argument("--cache-trace", choices=("shared", "unique"),
+                        help="compare workload vs cache-workload with prefix caching on both")
+    traces.add_argument("--original", action="store_true", help="use the previous two-shape trace")
     parser.add_argument("--offline", action="store_true")
     for name, default in dict(requests=24, seed=60, batch=4, slots=16, queue=32,
                               capacity=1024, step=64, repeats=4, cancel_every=0).items():
