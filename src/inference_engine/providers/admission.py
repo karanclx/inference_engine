@@ -9,6 +9,7 @@ from time import perf_counter
 
 from inference_engine.errors import AdmissionRejected
 from .prefix_policy import LOOKAHEAD
+from .simulation import Simulator
 
 
 @dataclass
@@ -25,16 +26,22 @@ class Work:
     raw_ms: float = 0.0
     spent_ms: float = 0.0
     cached: bool = False
+    position: int = 0
+    baseline: float | None = None
 
 
 class Admission:
     """Predict queue delay with a virtual decode clock and serialized prefill."""
 
-    def __init__(self, mode, pool, batch, step, targets, *, kv_waves=2.0, min_success=.8, costs=None):
+    def __init__(self, mode, pool, batch, step, targets, *, kv_waves=2.0, min_success=.8, costs=None,
+                 simulate=False):
         if mode not in ("shadow", "enforce"):
             raise ValueError("admission mode must be shadow or enforce")
         if not isfinite(kv_waves) or kv_waves < 1 or not 0 < min_success <= 1:
             raise ValueError("use KV waves >= 1 and a success fraction in (0, 1]")
+        if simulate and (not costs or not step):
+            raise ValueError("batch simulation requires calibrated chunked prefill")
+        self.simulator = Simulator() if simulate else None
         self.mode = mode
         self.costs = costs
         self.prefill_scale = {False: 1.0, True: 1.0}
@@ -114,7 +121,7 @@ class Admission:
         pages = self.pool.pages(length + row.limit - 1)
         target = self.targets.first(length, row.limit)
         elapsed = max(0.0, (perf_counter() - job.started) * 1000)
-        wait = self.forecast(pages, self.ahead(job, pending, policy))
+        preview = self.simulator.predict(self, job, pending, policy) if self.simulator else None
         estimate = getattr(policy, "prompt_work", None)
         raw_ms, cached = 0.0, False
         if self.costs:
@@ -123,7 +130,16 @@ class Admission:
             measured = raw_ms * self.prefill_scale[cached]
         else:
             prompt_work, measured = estimate(row) if estimate else length, None
-        prediction = elapsed + wait + (measured if measured is not None else self._prefill(prompt_work))
+        baseline = None
+        if self.simulator and self.mode == "shadow":
+            # Score both estimates on the very same queue and observed first token.
+            baseline = elapsed + self.forecast(pages, self.ahead(job, pending, policy)) + measured
+        if preview is not None:
+            wait = preview.wait_ms
+            prediction = elapsed + preview.first_ms
+        else:
+            wait = self.forecast(pages, self.ahead(job, pending, policy))
+            prediction = elapsed + wait + (measured if measured is not None else self._prefill(prompt_work))
         tier = "short" if length + row.limit <= self.targets.short_tokens else "bulk"
         errors = self.residuals[tier]
         margin = 0.0
@@ -148,7 +164,7 @@ class Admission:
             self.decisions["accept", "ok"] += 1
         label = policy.classify(row) if hasattr(policy, "classify") else None
         self.live[job] = Work(pages, prompt_work, row.limit - 1, prediction, target, reason,
-                              length, measured, label, raw_ms=raw_ms, cached=cached)
+                              length, measured, label, raw_ms=raw_ms, cached=cached, baseline=baseline)
 
     def release(self, job):
         self.live.pop(job, None)
@@ -174,6 +190,8 @@ class Admission:
             work = self.live.get(job)
             if not work or not job.active or result is None or isinstance(result, Exception):
                 continue
+            if self.simulator and result.finish_reason:
+                self.simulator.finish(work.label, result.completion_tokens, job.row.limit)
             if job.last_token is None:
                 # Account for dispatch and actual chunking. Never train on
                 # queue delay, a cancelled row or an entire shared batch.
@@ -182,6 +200,8 @@ class Admission:
                     self.prefill_scale[work.cached] = .75 * self.prefill_scale[work.cached] + .25 * ratio
                 actual = (now - job.started) * 1000
                 error = actual - work.estimate
+                if work.baseline is not None:
+                    self.simulator.baseline_error_ms += abs(actual - work.baseline)
                 tier = "short" if len(job.row.ids) + job.row.limit <= self.targets.short_tokens else "bulk"
                 self.residuals[tier].append(error)
                 self.predictions += 1
