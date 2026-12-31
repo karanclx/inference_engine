@@ -5390,3 +5390,129 @@ python examples/benchmark_workload.py --offline --cache-trace unique --patterns 
 python examples/benchmark_workload.py --offline --cache-trace shared --patterns burst \
   --mode enforce --adaptive-min-rows 2 --rate 16
 ```
+
+## 62. Hardware-calibrated scheduling cost models
+
+The previous scheduler charges a device hit 1/16 of a cold token and
+a CPU hit half a token. The same fractions apply across very different
+devices. An actual forward also has launch overhead, padding, different
+kernel shapes and a cost for attending over cached context. This makes
+the time saved by a prefix dependent on the model and execution settings.
+
+[vLLM's tuning guide](https://docs.vllm.ai/en/latest/configuration/optimization/)
+describes the interaction between prefill token budgets and decode latency.
+[SGLang's dynamic chunking guide](https://sgl-project.github.io/advanced_features/pipeline_parallelism.html)
+uses runtime estimates to size work as prefix length grows. This engine
+uses a local timing table on one worker. There is no pipeline-parallel
+execution in this feature.
+
+### Startup and runtime
+
+1. [Calibration](src/inference_engine/calibration.py) uses the loaded
+   runner, current attention backend, KV dtype and page size. It creates
+   a separate scratch pool before allocating the serving pool. It uses
+   synthetic token IDs and an anonymous temporary file for disk probes.
+   No calibration prompts or timings persist in the serving KV cache.
+   Every calibrated server start measures again.
+2. Probe batch widths 1, 2 and 4 up to the configured maximum and
+   lengths 8 through 256 in powers of two, clipped to fit scratch
+   capacity and model context. Discard the first pass per shape. Take
+   the median of three wall-clock samples separately for prefill and
+   one decode step. Greedy token readback completes each timed forward.
+3. Compare a small suffix with and without a cached prefix to estimate
+   extra milliseconds per context token. Clamp noisy negative differences
+   to zero. Measure read-only trie lookup and, for enabled tiers, the cost
+   of one CPU-to-device page and one disk-to-CPU page. Disk timing includes
+   checksum and staging. One-page probes cannot model file fragmentation,
+   contention or overlap with asynchronous transfers.
+4. [SchedulingCost](src/inference_engine/scheduling_cost.py) interpolates
+   between sampled lengths and widths. Below the grid it uses the first
+   sample. Above it, growth uses a bounded slope from the last two samples.
+   The prompt estimate sums chunk costs, attention over prior context,
+   one lookup and any page restores. Cache ranking uses the ratio of that
+   estimate to an equivalent cold prompt. The physical page budget is
+   unchanged. A costly restore can eliminate a ranking discount.
+5. [Admission](src/inference_engine/providers/admission.py) prices virtual
+   decode steps at the active width and longest projected context up to
+   each row release. It tracks two local corrections for single-row
+   prefill, one for hits and one for misses. Each completed first token
+   contributes 25% weight to the corresponding scale using observed
+   prefill time divided by the startup estimate, clipped to 0.5–2.
+   Queue time and multi-row forwards are excluded from that correction.
+6. [Chunked prefill](src/inference_engine/providers/chunked.py) subtracts
+   predicted decode time from the gap target, then checks candidate
+   prefill budgets against both single-row and grouped timings. The
+   existing token and SLO caps still apply. Even if no candidate fits,
+   the scheduler makes bounded progress. These estimates cannot guarantee
+   deadlines.
+
+### Try it
+
+```sh
+inference-serve --model Qwen/Qwen3-0.6B --offline --device mps --precision int4 \
+  --fuse-projections --attention metal-decode --schedule-policy cache-workload \
+  --prefix-cache --step-tokens 64 --slots 16 --batch-size 4 --batch-tokens 1024 \
+  --calibrate-scheduler --admission-control shadow --enable-metrics
+```
+
+Inspect `inference_calibration_forward_ms` by phase, batch and tokens,
+`inference_calibration_startup_ms` and `inference_calibration_prefill_scale`.
+Divide interval increases in `inference_workload_absolute_error_ms_total`
+by `inference_workload_predictions_total` for mean absolute first-token
+prediction error by workload class. Skip intervals with zero observations.
+The server measures the first model token. The HTTP client measures
+visible output. Omit `--calibrate-scheduler` to return to milestone 61.
+Regenerate execution plans because the provider fingerprint changed.
+
+### Paired measurements on Apple M4
+
+Qwen3-0.6B INT4 with the serving settings above. Both arms used
+`cache-workload` and prefix caching. Each benchmark invocation calibrated
+once and reused the timing grid across fresh providers. Each traffic
+pattern had a warmup plus four alternating paired trials with the same
+seeded HTTP arrivals. Startup cost and prefix priming were outside the
+timed replay. Shadow admission kept the first four workloads free of
+predictive rejections. The final case enabled enforced admission and
+adaptive rows on both arms.
+
+Each row shows the heuristic baseline → calibrated policy. Counts are
+pooled over 96 offered requests. Good requests met the first visible
+text and every visible gap target. Rates, p95 and model first-token mean
+absolute error (MAE) are medians of trial summaries. Lower MAE is better.
+
+| Workload | Good | Good/s | p95 first text (ms) | MAE (ms) |
+| --- | --- | --- | --- | --- |
+| [Mixed burst 8/s](benchmarks/calibration_mixed_qwen3_int4_m4.json) | 92 → 92 | 8.71 → 8.68 | 668 → 689 | 98.94 → 74.13 |
+| [Shared burst 8/s](benchmarks/calibration_shared_qwen3_int4_m4.json) | 60 → 59 | 6.19 → 6.21 | 817 → 821 | 140.20 → 159.83 |
+| [Shared Poisson 8/s](benchmarks/calibration_shared_qwen3_int4_m4.json) | 96 → 96 | 7.41 → 7.42 | 200 → 203 | 19.02 → 30.15 |
+| [Shared burst 8/s, 40 ms gap](benchmarks/calibration_tight_qwen3_int4_m4.json) | 15 → 43 | 1.34 → 4.08 | 981 → 980 | 198.59 → 239.57 |
+| [Shared burst 16/s, enforced](benchmarks/calibration_pressure_qwen3_int4_m4.json) | 64 → 58 | 11.64 → 10.07 | 626 → 639 | 100.73 → 137.90 |
+
+The other four cases used a 100 ms gap target. Under the 40 ms target,
+the calibrated scheduler used more partial prefills and improved good
+request counts in every pair. Median worst visible gap per request fell
+from about 45.9 to 34.4 ms across trial medians. Output throughput was
+73.75 → 73.95 tokens/s. Under enforcement, completions rose from 76 to
+79 and HTTP 429s fell from 20 to 17, but fewer requests met both targets.
+All 454 paired completions had matching output hashes.
+
+Calibration took 5.54–5.93 seconds. In a separate 12-request server
+check with both offload tiers enabled, a 16-token CPU-to-device page
+took 4.98 ms and disk-to-CPU staging took 0.77 ms. All 64 device pages
+were available after the run. The paired benchmarks used device caching
+only. Neither these transfer samples nor the short replay establish
+capacity on a different model or machine.
+
+Start with shadow mode. The grid helped chunk selection under a tight
+gap target. Forecast accuracy improved on the mixed trace and regressed
+on shared prompts. The virtual queue still serializes prompt work and
+cannot fully predict row packing, arrivals during a forward, eviction or
+early stopping. Keep the heuristic baseline for enforced admission unless
+your own paired tests support switching.
+
+```sh
+python examples/benchmark_workload.py --offline --calibrate --cache-trace shared --patterns burst poisson --mode shadow
+python examples/benchmark_workload.py --offline --calibrate --patterns burst --mode shadow
+python examples/benchmark_workload.py --offline --calibrate --cache-trace shared --patterns burst --slo-gap-ms 40 --mode shadow
+python examples/benchmark_workload.py --offline --calibrate --cache-trace shared --patterns burst --mode enforce --adaptive-min-rows 2 --rate 16
+```
