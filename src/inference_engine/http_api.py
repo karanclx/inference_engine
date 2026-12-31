@@ -8,7 +8,7 @@ import time
 from aiohttp import web
 
 from inference_engine.errors import (
-    ChoiceError, EngineBusyError, InferenceTimeoutError, InvalidSchemaError, PromptLimitError, ProviderError,
+    AdmissionRejected, ChoiceError, EngineBusyError, InferenceTimeoutError, InvalidSchemaError, PromptLimitError, ProviderError,
 )
 from inference_engine.openai_protocol import APIError, parse_completion
 
@@ -16,6 +16,8 @@ from inference_engine.openai_protocol import APIError, parse_completion
 def translate(exc):
     if isinstance(exc, APIError):
         return exc
+    if isinstance(exc, AdmissionRejected):
+        return APIError("Server under load. Retry later.", status=429, code="admission_" + exc.reason)
     if isinstance(exc, EngineBusyError):
         return APIError("Inference queue is full.", status=429, code="server_busy")
     if isinstance(exc, InferenceTimeoutError):
@@ -106,7 +108,10 @@ def create_app(engine, model, *, tokenizer=None, api_key=None, admin_key=None):
             raise
         except Exception as exc:
             error = translate(exc)
-            return web.json_response(error.payload, status=error.status)
+            headers = {}
+            if isinstance(exc, (EngineBusyError, AdmissionRejected)):
+                headers["Retry-After"] = str(getattr(exc, "retry_after", 1))
+            return web.json_response(error.payload, status=error.status, headers=headers)
 
     async def health(request):
         return web.json_response({"status": "ok"})
