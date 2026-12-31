@@ -131,6 +131,15 @@ replace `--metal-mlp` with `--autotune-mlp ~/.cache/inference-engine/mlp`.
 The first launch measures eligible kernels. Later launches reuse the local
 plan when the GPU, model configuration, precision and software match.
 
+To tune the whole paged server, run the [execution plan sweep](NOTES.md#56-end-to-end-execution-plan-autotuning)
+offline. It compares attention, MLP execution, batch limits, KV page sizes
+and prefill chunking. The server validates the saved plan at startup.
+
+```sh
+python examples/tune_execution.py --model Qwen/Qwen3-0.6B --precision int4 --reference mlp --output /tmp/qwen-plan.json
+inference-serve --model Qwen/Qwen3-0.6B --device mps --precision int4 --execution-plan /tmp/qwen-plan.json
+```
+
 ```sh
 python examples/pytorch.py --scratch --preallocate --offline --device mps --precision int4 "The planets are"
 python examples/benchmark_precision.py --offline --device mps --attention metal-decode
