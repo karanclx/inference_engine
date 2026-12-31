@@ -4745,3 +4745,95 @@ A separate cold CLI run chose norm for Qwen3 INT4 batch one, where the
 benchmark had chosen fused. A second CLI process reloaded that exact CLI
 plan and produced identical text. Cache reuse makes the decision repeatable
 across launches even when fresh measurements vary.
+
+## 56. End-to-end execution plan autotuning
+
+Layer timing can miss queueing, padding, attention, sampling and GPU
+launch costs. The [offline tuner](examples/tune_execution.py) replays
+concurrent greedy requests through the actual engine and continuous batch
+provider. It measures tokenization through terminal delivery. The timed
+region excludes HTTP transport, checkpoint loading and KV pool allocation.
+A separate loopback check exercised the HTTP endpoint with each saved plan.
+
+The design draws on [vLLM parameter sweeps](https://docs.vllm.ai/en/v0.13.0/benchmarking/sweeps/)
+and [SGLang serving benchmarks](https://github.com/sgl-project/sglang/blob/main/python/sglang/bench_serving.py).
+The search space here is specific to the Apple GPU backend.
+
+### Selection and correctness
+
+1. Load one dense FP16 or INT4 model, pack projections and run milestone
+   55 calibration once. Keep the model, KV precision and token capacity fixed.
+2. [Sweep](src/inference_engine/execution_tuning.py) all nine pairs of
+   attention (Torch, Metal decode, full Metal) and MLP (packed, previous
+   autotuner, forced fusion). Around the winning pair, try the batch cap
+   and half that cap, 16- and 32-token KV pages and whole, 64- or 128-token
+   prefill budgets. The default grid visits 20 distinct plans. This staged
+   search can miss interactions outside the winning kernel pair.
+3. The default reference is Torch attention with packed projections.
+   Use `--reference mlp` to preserve the previous Metal decode plus tuned
+   MLP output instead. Reject candidates that change any prompt's greedy
+   token IDs, text, usage or stop reason. Check the pool releases every
+   page. A mismatch on the independent validation prompts prevents export.
+4. Warm each candidate and rotate order for three timed rounds by default.
+   TTFT measures time from wave submission to the first token published by
+   the scheduler. ITL measures gaps between published tokens per request,
+   including tokens that emit no visible text. Each trial uses nearest-rank
+   p95 across first tokens and across gaps, then the sweep takes medians.
+   Four prompts make p95 TTFT the slowest request. These short bursts are
+   insufficient for production tail-latency claims.
+5. Minimize a balanced cost of 50% inverse throughput, 25% TTFT and 25%
+   ITL, each relative to the reference. Require over 2% cost improvement
+   to switch. `--goal throughput` uses just inverse throughput. Replay the
+   two references and selected plan in all six order permutations on a
+   separate workload. The independent validation reports performance
+   without using it to select another plan.
+
+### Reproduce and serve
+
+```sh
+python examples/tune_execution.py --offline --model Qwen/Qwen3-0.6B --precision int4 \
+  --reference mlp --output /tmp/qwen-plan.json > /tmp/qwen-sweep.json
+inference-serve --offline --model Qwen/Qwen3-0.6B --device mps --precision int4 \
+  --execution-plan /tmp/qwen-plan.json
+```
+
+Provide `--workload train.json --validation check.json` to replace the
+two built-in bursts. Each file is a JSON array of 1–32 nonempty prompt
+strings submitted together. Set `--tokens` for the completion limit and
+`--rounds` for the sweep. Use a fresh output path. The report records
+prompt lengths and aggregate metrics, without prompt or completion text.
+
+The [plan loader](src/inference_engine/execution_plan.py) checks the GPU,
+software, source hashes, checkpoint name, configuration, AWQ scale file
+digest, precision, KV dtype, batch cap and KV token budget. Keep
+`--batch-size` and `--batch-tokens` identical when serving. The plan may
+reduce the actual batch cap. It embeds any chosen MLP table and never
+retunes on live requests. Do not combine it with forced kernels, a
+separate MLP calibration, preemption or custom attention, page or step
+settings. Retune after replacing weights under the same model name or
+changing the workload. The fingerprint does not hash every weight.
+Prefix reuse, offload and adapter traffic are outside the measured bursts.
+
+### Apple M4 results
+
+Four simultaneous requests with unequal prompt lengths and eight output
+tokens each. Every row uses its own resident model and calibration. These
+are median output tokens/s on the validation prompts. The last two
+columns are selected-plan latency in milliseconds.
+
+| Model and exact-output reference | Packed | Previous MLP tuner | Selected | p95 TTFT | p95 ITL |
+|---|---:|---:|---:|---:|---:|
+| [Qwen3 INT4, packed](benchmarks/execution_qwen3_int4_m4.json) | 92.43 | 134.08 | 92.39 | 176.20 | 25.87 |
+| [Qwen3 INT4, MLP](benchmarks/execution_qwen3_mlp_int4_m4.json) | 93.54 | 140.56 | 140.35 | 161.78 | 9.77 |
+| [SmolLM2 INT4, packed](benchmarks/execution_smollm2_int4_m4.json) | 306.59 | 428.99 | 435.90 | 43.68 | 4.72 |
+| [SmolLM2 FP16, packed](benchmarks/execution_smollm2_fp16_m4.json) | 286.83 | 412.29 | 413.55 | 40.82 | 5.78 |
+
+SmolLM2 chose full Metal attention, forced fused MLPs, batch four,
+32-token pages and whole prefill. It gained 1.61% for INT4 and 0.31% for
+FP16 versus the previous tuner. Small differences may be noise. Both
+Qwen3 sweeps kept their respective references. The packed reference
+rejected 16 of 20 plans because a calibration prompt continued differently
+after “The sky is blue.” The MLP reference rejected four. All selected
+plans matched their selected reference on the validation burst. The
+large throughput difference between the two Qwen3 baselines comes from
+different execution paths already available before this milestone.
