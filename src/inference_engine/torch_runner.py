@@ -8,6 +8,7 @@ import torch
 from tokenizers.decoders import DecodeStream
 from transformers import AutoTokenizer
 
+from inference_engine.devices import resolve_device
 from inference_engine.kv_cache import StaticKVCache
 from inference_engine.precision import PRECISIONS
 
@@ -53,9 +54,9 @@ class TorchRunner:
             raise ValueError("expected a decoder-only model and fast tokenizer")
         self.name = name
         self.adapters = {}
-        self.model = model.to(device).eval()
+        self.device = resolve_device(device)
+        self.model = model.to(self.device).eval()
         self.tokenizer = tokenizer
-        self.device = torch.device(device)
         self.use_cache = use_cache
         self.context = model.config.max_position_embeddings
         eos = getattr(model, "generation_config", model.config).eos_token_id
@@ -81,8 +82,9 @@ class TorchRunner:
             raise ValueError("sliding_window requires a positive size and the scratch decoder")
         if metal_mlp and autotune_mlp is not None:
             raise ValueError("choose Metal MLP or autotuning, not both")
+        device = resolve_device(device)
         if metal_mlp or autotune_mlp is not None:
-            if not scratch or torch.device(device).type != "mps" or precision not in ("fp16", "int4"):
+            if not scratch or device.type != "mps" or precision not in ("fp16", "int4"):
                 raise ValueError("Metal MLP requires the FP16 or INT4 scratch decoder on MPS")
             fuse_projections = True
         if fuse_projections and not scratch:
@@ -107,7 +109,7 @@ class TorchRunner:
             if fuse_projections:
                 from inference_engine.projections import fuse_projections as pack
 
-                pack(model, metal_experts=torch.device(device).type == "mps")
+                pack(model, metal_experts=device.type == "mps")
                 if metal_mlp:
                     from inference_engine.llama_layers import SwiGLU
 
