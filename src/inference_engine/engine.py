@@ -16,6 +16,7 @@ from inference_engine.errors import (
 from inference_engine.models import InferenceRequest, InferenceResponse, ModelSpec, StreamEvent
 from inference_engine.provider import Provider, ProviderResult, StreamingProvider
 from inference_engine.registry import ModelRegistry
+from inference_engine.slo import request_started
 
 
 if TYPE_CHECKING:
@@ -102,7 +103,11 @@ class InferenceEngine:
                         metrics.waiting.dec()
                         metrics.active.inc()
                         metrics.queue.observe(admitted - started)
-                    yield started, admitted
+                    token = request_started.set(started)
+                    try:
+                        yield started, admitted
+                    finally:
+                        request_started.reset(token)
             outcome = "success"
         except (TimeoutError, InferenceTimeoutError) as exc:
             outcome = "timeout"
