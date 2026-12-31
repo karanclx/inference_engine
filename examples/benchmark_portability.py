@@ -47,7 +47,7 @@ def compare(runner, args, length):
                        args.steps + 1, 0) for i in range(args.batch)]
     capacity = args.batch * ((length + args.steps + 15) // 16) * 16
     pools = {name: PagePool(runner.model, capacity, 16, attention=name)
-             for name in ("torch", "sdpa")}
+             for name in args.backends}
     samples = {name: [] for name in pools}
     for iteration in range(args.repeats + 1):
         for name in (list(pools) if iteration % 2 else list(reversed(pools))):
@@ -70,6 +70,8 @@ def compare(runner, args, length):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=device_name, default="auto")
+    parser.add_argument("--backends", nargs=2, choices=("torch", "sdpa", "triton"),
+                        default=["torch", "sdpa"], help="baseline followed by candidate")
     parser.add_argument("--model", default="Qwen/Qwen3-0.6B")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--precision", choices=("fp32", "fp16", "int4"), default="fp16")
@@ -81,6 +83,10 @@ def main():
     if min(*args.lengths, args.batch, args.steps, args.repeats) < 1:
         parser.error("sizes and counts must be positive")
     device = resolve_device(args.device)
+    if args.backends[0] == args.backends[1]:
+        parser.error("choose two different backends")
+    if "triton" in args.backends and device.type != "cuda":
+        parser.error("Triton benchmarking requires NVIDIA CUDA")
     runner = TorchRunner.load(args.model, device=device, precision=args.precision,
                               scratch=True, preallocate=True, fuse_projections=True,
                               local_files_only=args.offline)
