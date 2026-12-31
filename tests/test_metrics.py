@@ -122,6 +122,26 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.value("prefix_promotions_total"), 4)
         self.assertEqual(self.value("preemptions_total"), 2)
 
+    def test_workload_flags_and_metrics(self):
+        from contextlib import redirect_stderr
+        import io
+        from inference_engine.providers.workload import WorkloadPolicy
+
+        flags = ["--schedule-policy", "workload", "--admission-control", "shadow",
+                 "--adaptive-min-rows", "2"]
+        args = arguments(flags)
+        self.assertEqual(args.schedule_policy, "workload")
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            arguments(flags + ["--echo"])
+        policy = WorkloadPolicy(args.slo_targets, 64)
+        pool = SimpleNamespace(count=8, available=6, reserved_bytes=1024, prefix=None)
+        self.metrics = ServingMetrics(SimpleNamespace(
+            pool=pool, preemptions=0, recomputed_tokens=0, slo=policy))
+        policy.first_token(SimpleNamespace(row=SimpleNamespace(ids=range(90), limit=8)), True)
+        self.assertEqual(self.value("workload_first_total", workload="prefill"), 1)
+        self.assertEqual(self.value("workload_first_misses_total", workload="prefill"), 1)
+        self.assertEqual(self.value("workload_first_total", workload="interactive"), 0)
+
     def test_adaptive_limits_and_change_reasons(self):
         from contextlib import redirect_stderr
         import io
