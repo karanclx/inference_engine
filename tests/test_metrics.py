@@ -122,6 +122,24 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.value("prefix_promotions_total"), 4)
         self.assertEqual(self.value("preemptions_total"), 2)
 
+    def test_slo_metrics_and_arguments(self):
+        from contextlib import redirect_stderr
+        import io
+        from inference_engine.providers.slo_policy import SLOPolicy
+
+        args = arguments(["--schedule-policy", "slo", "--step-tokens", "32", "--slo-ttft-ms", "120"])
+        policy = SLOPolicy(args.slo_targets, args.step_tokens)
+        self.assertEqual(policy.targets.first_ms, 120)
+        pool = SimpleNamespace(count=8, available=6, reserved_bytes=1024, prefix=None)
+        provider = SimpleNamespace(pool=pool, preemptions=0, recomputed_tokens=0, slo=policy)
+        self.metrics = ServingMetrics(provider)
+        policy.promotions = 3
+        self.assertEqual(self.value("slo_promotions_total"), 3)
+        self.assertEqual(self.value("slo_prefill_budget"), 32)
+        for flags in (["--echo"], ["--slo-ttft-ms", "nan"], ["--slo-gap-ms", "0"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                arguments(["--schedule-policy", "slo", *flags])
+
     def test_cpu_tier_counters_and_cli(self):
         args = arguments(["--prefix-cache", "--cpu-kv-tokens", "128"])
         self.assertEqual(args.cpu_kv_tokens, 128)
