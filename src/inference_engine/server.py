@@ -9,6 +9,7 @@ from aiohttp import web
 
 from inference_engine import InferenceEngine, ModelRegistry, ModelSpec
 from inference_engine.http_api import create_app
+from inference_engine.devices import device_name, resolve_device
 from inference_engine.precision import PRECISIONS
 from inference_engine.slo import add_targets, targets
 
@@ -29,7 +30,7 @@ def arguments(argv=None):
     parser.add_argument("--profile-skip", type=int, default=0, help="warmup forwards per phase")
     parser.add_argument("--profile-every", type=int, default=1, help="sample stride per phase")
     parser.add_argument("--offline", action="store_true")
-    parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
+    parser.add_argument("--device", type=device_name, metavar="auto|cpu|mps|cuda[:N]", default="cpu")
     parser.add_argument("--awq-scales", help="calibrated scale file for the INT4 target")
     parser.add_argument("--kv-cache-dtype", choices=("auto", "int8"), default="auto")
     parser.add_argument("--sliding-window", type=int,
@@ -44,7 +45,8 @@ def arguments(argv=None):
     parser.add_argument("--fuse-projections", action="store_true",
                         help="pack QKV and gate/up once in the native decoder")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
-    parser.add_argument("--attention", choices=("torch", "metal", "metal-decode"), default="torch")
+    parser.add_argument("--attention", choices=("auto", "torch", "sdpa", "metal", "metal-decode"),
+                        default="auto", help="auto selects SDPA on CUDA and torch elsewhere")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--batch-tokens", type=int, default=4096)
     parser.add_argument("--page-size", type=int, default=16)
@@ -84,6 +86,10 @@ def arguments(argv=None):
     parser.add_argument("--queue", type=int, default=32)
     parser.add_argument("--timeout", type=float, default=120)
     args = parser.parse_args(argv)
+    if args.device == "auto" and not args.echo:
+        args.device = str(resolve_device("auto"))
+    if args.attention == "auto":
+        args.attention = "sdpa" if args.device.startswith("cuda") else "torch"
     if args.profile_dir is not None and (args.echo or not args.profile_dir.strip()):
         parser.error("--profile-dir requires a native model and a nonempty directory")
     if min(args.profile_steps, args.profile_every) < 1 or args.profile_skip < 0:
@@ -121,7 +127,7 @@ def arguments(argv=None):
         parser.error("INT8 KV cache requires a model")
     if args.awq_scales and (args.echo or args.precision != "int4"):
         parser.error("--awq-scales requires a model and --precision int4")
-    if args.attention != "torch" and args.device != "mps":
+    if args.attention.startswith("metal") and args.device != "mps":
         parser.error("Metal attention requires MPS")
     try:
         args.slo_targets = targets(args)
