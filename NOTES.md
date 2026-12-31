@@ -5066,3 +5066,117 @@ python examples/benchmark_admission.py --offline --patterns burst --requests 48 
   --queue 4 --slots 8 --capacity 512 --cancel-every 7 --slo-gap-ms 40
 python examples/benchmark_admission.py --offline --mode shadow --patterns burst --repeats 3
 ```
+
+## 59. Adaptive concurrency control
+
+A wider batch shares each weight read across more sequences. Each decode
+step also has more attention work and more live KV pages. A server can
+produce many tokens per second while a single user waits too long between
+tokens. Milestone 58 predicts whether to accept a request. This controller
+decides how many accepted requests can make progress together.
+
+The [vLLM scheduler configuration](https://docs.vllm.ai/en/latest/api/vllm/config/scheduler/)
+separates runner capacity, running requests and queued work.
+[SGLang's Qwen3 serving guide](https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3)
+uses `--max-running-requests` to bound live sequences. The feedback policy
+below is local to this engine. Both benchmark arms run our own code.
+
+### Control loop
+
+- `--slots` still bounds provider calls, and `--queue` bounds the outer wait.
+  `--batch-size` sets the maximum running rows, also capped in adaptive
+  serving by slots and the token budget per step. `--adaptive-min-rows`
+  enables the controller and sets its floor. Fewer rows can actually run
+  when requests or KV pages are scarce.
+- [SLOPolicy](src/inference_engine/providers/slo_policy.py) supplies the
+  worst observed model-token gap in a forward. The existing prefill loop
+  can still reduce the next prompt chunk immediately. The slower
+  [concurrency controller](src/inference_engine/providers/concurrency.py)
+  takes one vote per eligible forward, regardless of batch width. It skips
+  initial tokens, oversized draining batches and solitary work without a
+  backlog or new preemptions.
+- Every eight samples, reduce the cap by a quarter rounded up if there
+  was a preemption, or if free plus evictable KV pages were at most 10%
+  for four samples. Also reduce for four late steps in one window, or
+  at least two late steps in each of two consecutive windows. Requiring
+  confirmation lets the prefill policy handle isolated stalls.
+- Increase by one when the window saw queued work at the limit, no
+  misses, and at least seven steps with gaps at most 80% of target and
+  at least 20% writable KV headroom. Between thresholds, hold steady.
+  These thresholds are heuristics. State lasts for the provider lifetime.
+- [ContinuousBatchProvider](src/inference_engine/providers/continuous.py)
+  applies the cap to initial selection and refills, including chunked
+  prefill. If eight rows are live when the cap falls to six, the scheduler
+  waits until five remain before adding one. The reduction itself never
+  evicts a running request. The admission forecast picks up the new cap,
+  so enforced mode can also change the number of HTTP 429 responses.
+
+### Run locally
+
+```sh
+inference-serve --model Qwen/Qwen3-0.6B --offline --device mps --precision int4 \
+  --fuse-projections --attention metal-decode --schedule-policy slo --step-tokens 64 \
+  --slots 16 --batch-size 8 --batch-tokens 1024 --adaptive-min-rows 2 \
+  --slo-gap-ms 25 --admission-control shadow --enable-metrics
+```
+
+In another terminal, run `python examples/load_test.py --pattern burst --rate 18 --slo-gap-ms 25`.
+Inspect `inference_concurrency_limit`, `inference_concurrency_lowest`,
+`inference_concurrency_windows_total` and `inference_concurrency_changes_total`
+by reason on `/metrics`. Shadow applies to predictive admission only.
+Omit `--adaptive-min-rows` to restore fixed concurrency. Regenerate saved
+execution plans because the provider source fingerprint changed.
+
+### Paired benchmark on Apple M4
+
+Qwen3-0.6B INT4, fused projections, Metal decode, 64-token steps.
+Each pair used the same seeded HTTP arrivals, fresh providers and the
+same predictive admission mode. After warmup, four trials alternated
+order. Rates and p95 times are medians of trial summaries. Counts are
+pooled across trials. Good requests met the 500 ms short or 2 s bulk
+first-visible-text objective and every visible chunk gap objective.
+Numbers run from fixed to adaptive with a two-row floor.
+
+| Enforced admission | Good requests / offered | Completed | HTTP 429 | Good/s | p95 first text (ms) |
+| --- | --- | --- | --- | --- | --- |
+| [Poisson 12/s, 100 ms](benchmarks/concurrency_qwen3_int4_m4.json) | 143 → 143 / 144 | 143 → 143 | 1 → 1 | 10.47 → 10.44 | 746 → 683 |
+| [Burst 12/s, 100 ms](benchmarks/concurrency_qwen3_int4_m4.json) | 132 → 138 / 144 | 140 → 141 | 4 → 3 | 10.66 → 11.06 | 871 → 884 |
+| [Burst 48/s, 40 ms](benchmarks/concurrency_pressure_qwen3_int4_m4.json) | 22 → 28 / 192 | 74 → 72 | 105 → 105 | 2.85 → 3.89 | 956 → 973 |
+| [Burst 18/s, 25 ms](benchmarks/concurrency_tight_qwen3_int4_m4.json) | 4 → 11 / 240 | 165 → 128 | 75 → 112 | 0.25 → 0.53 | 1305 → 1866 |
+
+The first three workloads stayed at the four-row ceiling. Timing noise
+and different admission decisions can shift the numbers even without a
+single resize. The 48/s case included 13 → 15 cancellations, a smaller
+KV pool and a four-entry queue.
+
+The 25 ms case started at eight rows and reached two in every trial.
+Across four trials there were 30 gap-driven cuts and 16 recoveries.
+The number meeting both targets rose, but only 11 of 240 succeeded
+within target. Output throughput fell from 145.64 to 115.56 tokens/s.
+The median of each request's worst visible gap rose from 36.60 to
+42.14 ms (median across trials). Model token gaps and HTTP chunk gaps
+can differ, and changing the cap changes which requests get through.
+
+A shorter [shadow replay](benchmarks/concurrency_shadow_qwen3_int4_m4.json)
+at 18/s and 25 ms let both arms complete all 144 requests. Neither arm
+met both objectives for any request. Median peak occupied pages fell
+from 53.5 to 45 (the preallocated pool size stayed fixed), and median
+worst gap moved from 36.11 to 34.76 ms. Throughput fell from 152.64
+to 127.85 tokens/s and p95 first text rose from 1587 to 2270 ms.
+Across all five workloads, all 590 paired completions had matching
+output hashes. Keep fixed concurrency as the baseline. These short
+trials show a cost to throttling and provide little evidence for
+enabling it by default.
+
+Reproduce with a cached model on MPS. Omitting the adaptive flag from
+this benchmark returns to milestone 58's admission comparison.
+
+```sh
+python examples/benchmark_admission.py --offline --adaptive-min-rows 2
+python examples/benchmark_admission.py --offline --adaptive-min-rows 2 --patterns burst \
+  --requests 48 --rate 48 --queue 4 --slots 8 --capacity 512 --cancel-every 7 --slo-gap-ms 40
+python examples/benchmark_admission.py --offline --adaptive-min-rows 2 --patterns burst \
+  --batch 8 --requests 60 --rate 18 --slo-gap-ms 25
+python examples/benchmark_admission.py --offline --adaptive-min-rows 2 --patterns burst \
+  --batch 8 --mode shadow --requests 36 --rate 18 --slo-gap-ms 25
+```
