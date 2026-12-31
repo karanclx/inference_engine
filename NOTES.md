@@ -5516,3 +5516,147 @@ python examples/benchmark_workload.py --offline --calibrate --patterns burst --m
 python examples/benchmark_workload.py --offline --calibrate --cache-trace shared --patterns burst --slo-gap-ms 40 --mode shadow
 python examples/benchmark_workload.py --offline --calibrate --cache-trace shared --patterns burst --mode enforce --adaptive-min-rows 2 --rate 16
 ```
+
+## 63. Batch-aware execution simulation
+
+Milestone 62 times prefill and decode forwards on the local model.
+Its queue forecast adds prompt latencies serially. If two prompts fit
+one padded forward, that overcounts launches. Conversely, a 100-token
+prompt split over two steps may wait for decode twice. Summing isolated
+prefill costs can miss those delays.
+
+The [vLLM chunked prefill guide](https://docs.vllm.ai/en/latest/configuration/optimization/)
+describes prioritizing decode and using the remaining token budget for
+prefill. [SGLang JAX's PrefillAdder](https://github.com/sgl-project/sglang-jax/blob/main/docs/architecture/03-scheduler.md)
+accounts for chunk limits and future generation demand. The simulator
+previews this engine's own scheduling loop. Decode and prefill are
+separate forwards within the same iteration here.
+
+### Predicting one arrival
+
+- [Admission](src/inference_engine/providers/admission.py) takes a
+  snapshot after tokenization. Active rows keep their position, context,
+  partial prefill progress and remaining output. The new request joins
+  copies of pending jobs. The virtual clock starts at the admission check.
+- [The simulator](src/inference_engine/providers/simulation.py) reruns
+  deadline ordering at virtual refill times, using copies of bypass
+  counters and the current row cap. It reserves pages for the full
+  requested length. Rows leaving the virtual batch free both slots
+  and pages. When only decode can run, advance to the next release
+  using the calibrated rate at the midpoint context.
+- With waiting prompts, charge one decode step first, then apply the
+  remaining token budget, current SLO cap and calibrated chunk cap.
+  The [shared packing rule](src/inference_engine/providers/packing.py)
+  charges the longest prompt times the number of rows. If the first
+  prompt cannot fit, advance it alone by one chunk. Cost the actual
+  suffix width using the measured batch table.
+- For example, at an eight-token budget, lengths three and four fit
+  together (two rows padded to four). If the measured two-row cost is
+  6 ms and single-row costs are 3 and 4 ms, both first tokens are due
+  after 6 ms. Lengths seven and ten require separate forwards. At
+  1 ms per prompt token and 2 ms per decode step, the second request
+  takes 7 + 2 + 7 + 2 + 3 = 21 ms if the first row keeps decoding.
+- Existing prefix probes remain read-only. A temporary trie records
+  complete prompt pages after each virtual prefill finishes. A later
+  forward may reuse those pages under the same adapter. Rows in one
+  forward cannot reuse each other's newly computed pages. No simulated
+  page is inserted into the serving cache.
+- For each workload class, start with the requested output limit. After
+  eight observed finishes, use the moving average of the fraction
+  generated, giving the latest observation 20% weight. Keep at least one
+  remaining step for a running sequence below its limit. This changes
+  estimated retirement time only. It never truncates real generations.
+
+The preview ends at the candidate's first token. The admission controller
+adds time already spent in the engine, then applies its usual margin and
+KV pressure checks. With shadow admission the simulator also scores the
+previous predictor against the very same first token. Enforced admission
+uses the simulated forecast directly. The feature is off by default.
+
+### Limits and monitoring
+
+At most 32 rows including the arrival, 32,768 aggregate input tokens and
+128 simulated rounds are allowed. Exceeding a limit falls back to the
+calibrated forecast. A decode-only jump counts as one round. Preview
+state lasts one admission decision. Only aggregate counters and output
+fractions persist. The model assumes no further arrivals, fixed adaptive
+limits within the preview and no eviction of predicted prefixes. It
+does not fully account for a forward already in flight, cancellations,
+future changes in service time or unexpected stop tokens. Preemption
+and replay are unsupported with simulation enabled.
+
+```sh
+inference-serve --model Qwen/Qwen3-0.6B --offline --device mps --precision int4 \
+  --fuse-projections --attention metal-decode --schedule-policy cache-workload \
+  --prefix-cache --step-tokens 64 --slots 16 --batch-size 4 --batch-tokens 1024 \
+  --calibrate-scheduler --simulate-batches --admission-control shadow --enable-metrics
+```
+
+On `/metrics`, check `inference_simulation_calls_total` and
+`inference_simulation_fallbacks_total`. The `rounds`, `packed` and
+`reused` counters cover successful previews. Packed counts additional
+rows sharing a forward. Reused counts additional tokens from virtual
+publications. These may count the same live work across several previews.
+For shadow mode, divide the interval increases of
+`inference_simulation_baseline_error_ms_total` and
+`inference_admission_absolute_error_ms_total` separately by the increase
+in `inference_admission_predictions_total` when positive. Regenerate
+saved execution plans because the provider fingerprint changed.
+
+### Paired HTTP replay on Apple M4
+
+Qwen3-0.6B INT4, fused projections, Metal decode, 64-token steps,
+four running rows and a 1,024-token KV pool. Each invocation calibrated
+once, warmed up and then alternated arm order over four paired trials
+of 24 requests each. Both arms used the same timing grid, arrival trace,
+prefix caching and workload scheduler. The first replay showed large
+runtime swings across arms. For the final shadow runs, both predictors
+also scored the same live snapshot in the simulated arm. That comparison
+isolates prediction error from changes in request timing across runs.
+
+Each cell below is the median across trials of the mean absolute
+prediction error in milliseconds. Lower is better. Shadow admission
+kept all 96 requests in each workload. Neither prediction determined
+whether these requests ran.
+
+| Same first-token observations | Calibrated | Simulation |
+| --- | ---: | ---: |
+| [Mixed bursts](benchmarks/simulation_mixed_qwen3_int4_m4.json) | 102.23 | 107.58 |
+| [Primed shared bursts](benchmarks/simulation_shared_qwen3_int4_m4.json) | 176.54 | 150.28 |
+| [Primed shared Poisson](benchmarks/simulation_shared_qwen3_int4_m4.json) | 30.70 | 19.26 |
+| [Primed bursts with a 40 ms gap](benchmarks/simulation_tight_qwen3_int4_m4.json) | 223.07 | 126.72 |
+| [Shared bursts starting cold](benchmarks/simulation_unprimed_qwen3_int4_m4.json) | 162.71 | 158.62 |
+
+All shadow workloads used 8 offered requests/s and a 100 ms gap target
+except the indicated 40 ms case. The mixed trace packed 232 additional
+virtual rows across previews, yet forecast error rose. The unprimed
+trace predicted 8,080 tokens of reuse across repeated previews.
+The other shared traces had already primed the common prefix.
+
+The separate [enforced overload run](benchmarks/simulation_pressure_qwen3_int4_m4.json)
+used 16 offered requests/s and adaptive rows with a floor of two.
+Admission now affected which jobs ran, so the two arms have different
+completed populations.
+
+| Out of 96 offered | Calibrated | Simulation |
+| --- | ---: | ---: |
+| Completed | 82 | 76 |
+| HTTP 429 | 14 | 20 |
+| Met first-text and all gap targets | 58 | 59 |
+| Median good requests/s | 10.34 | 10.71 |
+| Median trial p95 first text (ms) | 671.94 | 653.49 |
+
+Across all six workloads, the simulator averaged 0.263 ms per preview
+over 576 calls with no fallbacks. This excludes the extra baseline
+comparison in shadow mode. All 549 paired completions had identical
+output hashes. One additional good request under pressure alongside six
+fewer completions is weak evidence for changing admission defaults.
+Check both prediction error and refusals on your own trace.
+
+```sh
+python examples/benchmark_workload.py --offline --calibrate --simulate --patterns burst --mode shadow
+python examples/benchmark_workload.py --offline --calibrate --simulate --cache-trace shared --patterns burst poisson --mode shadow
+python examples/benchmark_workload.py --offline --calibrate --simulate --cache-trace shared --patterns burst --slo-gap-ms 40 --mode shadow
+python examples/benchmark_workload.py --offline --calibrate --simulate --cache-trace unprimed --patterns burst --mode shadow
+python examples/benchmark_workload.py --offline --calibrate --simulate --cache-trace shared --patterns burst --mode enforce --adaptive-min-rows 2 --rate 16
+```
