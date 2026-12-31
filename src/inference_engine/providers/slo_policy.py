@@ -69,3 +69,4 @@ class SLOPolicy:
                 self.reductions += 1
             elif worst < .8 * self.targets.gap_ms:
                 self.budget = min(self.ceiling, self.budget + max(1, self.ceiling // 16))
+        return worst
