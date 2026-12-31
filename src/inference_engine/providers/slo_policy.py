@@ -27,12 +27,12 @@ class SLOPolicy:
     def first_token(self, job, missed):
         """Optional per-class accounting on actual execution only."""
 
-    def admit(self, pending, slots, available, cost):
+    def admit(self, pending, slots, available, cost, *, now=None):
         if slots < 1 or len(pending) < 2:
             return
         window = list(islice(pending, LOOKAHEAD))
         selected = []
-        now = perf_counter()
+        now = perf_counter() if now is None else now
         ranks = {job: self.priority(job, now) for job in window}
         costs = {job: cost(job.row) for job in window}
         while window and len(selected) < slots:
