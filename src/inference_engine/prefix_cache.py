@@ -35,9 +35,13 @@ class PrefixCache:
             yield page
             parent = page
 
+    def local_tokens(self, ids, adapter=None):
+        """Read only this tier, without acquiring pages or changing LRU order."""
+        return sum(self.size for _ in self._matches(ids, adapter))
+
     def match_tokens(self, ids, adapter=None):
         """Probe without pinning, touching eviction order or counting a lookup."""
-        local = sum(self.size for _ in self._matches(ids, adapter))
+        local = self.local_tokens(ids, adapter)
         if self.secondary is None or (self.allow_secondary and not self.allow_secondary()):
             return local
         return max(local, self.secondary.match_tokens(ids, adapter))
