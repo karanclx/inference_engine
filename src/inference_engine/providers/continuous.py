@@ -2,9 +2,11 @@
 
 import asyncio
 from collections import Counter
+from time import perf_counter
 
 from inference_engine.batch_decoder import BatchDecoder
 from inference_engine.paged_cache import PagePool
+from inference_engine.providers.admission import Admission
 from inference_engine.providers.batched import DynamicBatchProvider
 from inference_engine.providers.chunked import run_budgeted
 from inference_engine.providers.prefix_policy import prioritize
@@ -25,7 +27,8 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         preempt=False, attention="torch", schedule_policy="fifo", cpu_kv_tokens=0,
         async_kv=False, offload_policy="always", min_spill_tokens=0,
         disk_kv_tokens=0, disk_kv_dir=None, async_disk=False, kv_prefetch=False,
-        persist_kv=False, slo_targets=None, **options
+        persist_kv=False, slo_targets=None, admission_control="off", admission_kv_waves=2.0,
+        admission_min_success=.8, **options
     ):
         super().__init__(runner, **options)
         if page_size is None and (
@@ -71,6 +74,12 @@ class ContinuousBatchProvider(DynamicBatchProvider):
             async_disk=async_disk, kv_prefetch=kv_prefetch, persist_kv=persist_kv,
             min_spill_tokens=min_spill_tokens, disk_kv_tokens=disk_kv_tokens, disk_kv_dir=disk_kv_dir,
         )
+        if admission_control != "off":
+            if not self.slo:
+                raise ValueError("predictive admission requires SLO scheduling")
+            self.admission = Admission(admission_control, self.pool, self.max_batch_size,
+                                       max_step_tokens, self.slo.targets, kv_waves=admission_kv_waves,
+                                       min_success=admission_min_success)
         self.repacked_tokens = 0
         self.refilled_rows = 0
         self.forward_sizes = Counter()
@@ -136,13 +145,24 @@ class ContinuousBatchProvider(DynamicBatchProvider):
                     self.pool.prefetch(job.row.ids, job.row.adapter)
 
     def _publish(self, jobs, steps):
+        if self.admission:
+            self.admission.observe(jobs, steps)
         if self.slo:
             self.slo.observe(jobs, steps)
         super()._publish(jobs, steps)
+        if self.admission:
+            for job in jobs:
+                if not job.active:
+                    self.admission.release(job)
 
     async def _step(self, batch, jobs):
         self.forward_sizes[len(jobs)] += 1
+        prefill = batch.cache is None
+        start = perf_counter() if self.admission else None
         steps = await asyncio.to_thread(batch.step, [job.active for job in jobs])
+        if self.admission:
+            tokens = len(jobs) * max(len(job.row.ids) for job in jobs) if prefill else 0
+            self.admission.record(jobs, (perf_counter() - start) * 1000, prefill_tokens=tokens)
         self._publish(jobs, steps)
 
     async def _run(self, jobs):
