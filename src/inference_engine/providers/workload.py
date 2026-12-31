@@ -22,6 +22,9 @@ class WorkloadPolicy(SLOPolicy):
             return "bulk" if long_output else "prefill"
         return "decode" if long_output else "interactive"
 
+    def prompt_work(self, row):
+        return len(row.ids)
+
     def priority(self, job, now):
         deadline = self.deadline(job)
         # Rank alone changes. The real deadline still governs expiry, feedback
