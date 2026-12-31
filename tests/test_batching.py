@@ -50,6 +50,22 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         self.runner = make_runner()
         self.registry = ModelRegistry([ModelSpec("chat", "local", "tiny", 8)])
 
+    async def test_plan_replay_observes_token_steps_and_releases_pages(self):
+        from inference_engine.execution_plan import Plan
+        from inference_engine.execution_tuning import replay
+        from inference_engine.projections import fuse_projections
+
+        fuse_projections(self.runner.model)
+        self.runner.eos = set()
+        workload = ["a b", "b c a", "a b"]
+        original, stats = await replay(self.runner, Plan(), {}, 128, workload, 4)
+        chunked, measured = await replay(self.runner, Plan(batch=2, step=2), {}, 128, workload, 4)
+        self.assertEqual(original, chunked)
+        self.assertEqual(stats["tokens"], 12)
+        self.assertGreater(measured["chunks"], 0)
+        self.assertGreater(stats["ttft_ms"], 0)
+        self.assertGreater(stats["itl_ms"], 0)
+
     async def test_waiting_job_prefetch_in_both_scheduler_loops(self):
         for step in (None, 3):
             provider = ContinuousBatchProvider(
