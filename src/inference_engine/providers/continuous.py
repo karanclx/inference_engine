@@ -8,6 +8,8 @@ from inference_engine.paged_cache import PagePool
 from inference_engine.providers.batched import DynamicBatchProvider
 from inference_engine.providers.chunked import run_budgeted
 from inference_engine.providers.prefix_policy import prioritize
+from inference_engine.providers.slo_policy import SLOPolicy
+from inference_engine.slo import Targets
 
 
 class ContinuousBatchProvider(DynamicBatchProvider):
@@ -23,7 +25,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         preempt=False, attention="torch", schedule_policy="fifo", cpu_kv_tokens=0,
         async_kv=False, offload_policy="always", min_spill_tokens=0,
         disk_kv_tokens=0, disk_kv_dir=None, async_disk=False, kv_prefetch=False,
-        persist_kv=False, **options
+        persist_kv=False, slo_targets=None, **options
     ):
         super().__init__(runner, **options)
         if page_size is None and (
@@ -40,11 +42,14 @@ class ContinuousBatchProvider(DynamicBatchProvider):
             raise ValueError("CPU KV offload requires prefix caching or preemption")
         if prefix_cache and page_size is None:
             raise ValueError("prefix caching requires a page size")
-        if schedule_policy not in ("fifo", "lpm"):
-            raise ValueError("schedule_policy must be fifo or lpm")
+        if schedule_policy not in ("fifo", "lpm", "slo"):
+            raise ValueError("schedule_policy must be fifo, lpm or slo")
         if schedule_policy == "lpm" and not prefix_cache:
             raise ValueError("lpm scheduling requires prefix caching")
+        if schedule_policy == "slo" and page_size is None:
+            raise ValueError("SLO scheduling requires paging")
         self.schedule_policy = schedule_policy
+        self.slo = SLOPolicy(slo_targets or Targets(), max_step_tokens) if schedule_policy == "slo" else None
         self.prefix_promotions = 0
         if max_step_tokens is not None:
             if page_size is None or type(max_step_tokens) is not int or max_step_tokens < 1:
@@ -81,6 +86,8 @@ class ContinuousBatchProvider(DynamicBatchProvider):
             return self.pool.pages(len(row.ids) + (0 if self.preempt else row.limit - 1))
 
         available = self.pool.count - sum(cost(row) for row in rows)
+        if self.slo:
+            self.slo.admit(self._pending, self.max_batch_size - len(rows), available, cost)
         if self.schedule_policy == "lpm":
             self.prefix_promotions += prioritize(
                 self._pending, self.max_batch_size - len(rows), available, cost, self.pool.prefix
@@ -127,6 +134,11 @@ class ContinuousBatchProvider(DynamicBatchProvider):
                     batch.lookahead = job.row
                 else:
                     self.pool.prefetch(job.row.ids, job.row.adapter)
+
+    def _publish(self, jobs, steps):
+        if self.slo:
+            self.slo.observe(jobs, steps)
+        super()._publish(jobs, steps)
 
     async def _step(self, batch, jobs):
         self.forward_sizes[len(jobs)] += 1
