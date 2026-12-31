@@ -77,13 +77,15 @@ async def main(args):
         samples = {"workload": [], "cache-workload": []} if args.cache_trace else {"slo": [], "workload": []}
         if costs:
             samples = {"cache-workload": [], "calibrated": []}
+        if args.simulate:
+            samples = {"calibrated": [], "simulated": []}
         checks = []
         for i in range(args.repeats + 1):
             trace = workload(args.requests if i else 6, args.rate, pattern, args.seed + i,
                              args.cancel_every if i else 0)
             prime = None
             if args.cache_trace:
-                trace, warm = prefix_trace(trace, args.cache_trace == "shared", args.seed + i)
+                trace, warm = prefix_trace(trace, args.cache_trace != "unique", args.seed + i)
                 if args.cache_trace == "shared":
                     prime = SHARED + "Warm up."
             elif not args.original:
@@ -91,7 +93,8 @@ async def main(args):
             rows = {}
             for name in (list(samples) if i % 2 else list(reversed(samples))):
                 report = await trial(runner, "cache-workload" if costs else name, trace, args, admission=args.mode,
-                                     scheduling_cost=costs if name == "calibrated" else None,
+                                     scheduling_cost=costs if name in ("calibrated", "simulated") else None,
+                                     simulate=name == "simulated",
                                      adaptive_min_rows=args.adaptive_min_rows,
                                      prefix_cache=bool(args.cache_trace or costs), prime=prime)
                 rows[name] = report["rows"]
@@ -127,11 +130,12 @@ if __name__ == "__main__":
                         default=["poisson", "burst"])
     parser.add_argument("--mode", choices=("off", "shadow", "enforce"), default="off")
     parser.add_argument("--adaptive-min-rows", type=int)
+    parser.add_argument("--simulate", action="store_true", help="compare calibrated vs simulated admission")
     parser.add_argument("--calibrate", action="store_true",
                         help="pair cache-workload with and without startup calibration")
     traces = parser.add_mutually_exclusive_group()
-    traces.add_argument("--cache-trace", choices=("shared", "unique"),
-                        help="compare workload vs cache-workload with prefix caching on both")
+    traces.add_argument("--cache-trace", choices=("shared", "unique", "unprimed"),
+                        help="shared prompts with or without priming, or unique prompts")
     traces.add_argument("--original", action="store_true", help="use the previous two-shape trace")
     parser.add_argument("--offline", action="store_true")
     for name, default in dict(requests=24, seed=60, batch=4, slots=16, queue=32,
@@ -140,6 +144,8 @@ if __name__ == "__main__":
     parser.add_argument("--rate", type=float, default=8)
     add_targets(parser)
     args = parser.parse_args()
+    if args.simulate and (not args.calibrate or args.mode == "off" or args.step <= 0):
+        parser.error("--simulate requires --calibrate, positive --step and --mode shadow or enforce")
     if args.repeats < 1:
         parser.error("at least one repeat required")
     if args.adaptive_min_rows is not None and not 1 <= args.adaptive_min_rows <= min(
