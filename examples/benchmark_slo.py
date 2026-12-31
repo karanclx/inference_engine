@@ -10,16 +10,17 @@ import torch
 
 from inference_engine import InferenceEngine, ModelRegistry, ModelSpec
 from inference_engine.http_api import create_app
-from inference_engine.load_test import run, workload
+from inference_engine.load_test import Arrival, run, workload
 from inference_engine.providers.continuous import ContinuousBatchProvider
 from inference_engine.slo import add_targets, targets
 from inference_engine.torch_runner import TorchRunner
 
 
-async def trial(runner, policy, traffic, args, *, admission="off", adaptive_min_rows=None):
+async def trial(runner, policy, traffic, args, *, admission="off", adaptive_min_rows=None,
+                prefix_cache=False, prime=None):
     provider = ContinuousBatchProvider(
         runner, max_batch_size=args.batch, max_batch_tokens=args.capacity,
-        page_size=16, attention="metal-decode", max_step_tokens=args.step,
+        page_size=16, prefix_cache=prefix_cache, attention="metal-decode", max_step_tokens=args.step,
         schedule_policy=policy, adaptive_min_rows=adaptive_min_rows, slo_targets=targets(args), admission_control=admission)
     model = ModelSpec("local", "local", runner.name, 128)
     engine = InferenceEngine(ModelRegistry([model]), {"local": provider},
@@ -30,6 +31,14 @@ async def trial(runner, policy, traffic, args, *, admission="off", adaptive_min_
     try:
         await web.TCPSite(server, "127.0.0.1", 0).start()
         url = f"http://127.0.0.1:{server.addresses[0][1]}/v1/completions"
+        if prime:
+            warmup = await run(url, "local", [Arrival(0, prime, 1)], targets(args))
+            if warmup["summary"]["statuses"] != {"ok": 1}:
+                raise RuntimeError("failed to prime prefix")
+            await provider._worker
+        prefix = provider.pool.prefix
+        if prefix:
+            hits, reused = prefix.hits, prefix.reused_tokens
         report = await run(url, "local", traffic, targets(args))
     finally:
         await server.cleanup()
@@ -43,6 +52,9 @@ async def trial(runner, policy, traffic, args, *, admission="off", adaptive_min_
     summary.update(peak_pages=provider.pool.peak_pages, chunks=provider.partial_prefills,
                    promotions=provider.slo.promotions if provider.slo else 0,
                    reductions=provider.slo.reductions if provider.slo else 0)
+    if prefix:
+        summary["cache"] = dict(hits=prefix.hits - hits, reused=prefix.reused_tokens - reused,
+                                discounts=getattr(provider.slo, "discounts", 0))
     if control := provider.concurrency:
         summary["concurrency"] = dict(ceiling=control.ceiling, floor=control.floor, final=control.limit,
                                       lowest=control.lowest, windows=control.windows, changes=dict(control.changes))
