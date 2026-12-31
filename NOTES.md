@@ -4837,3 +4837,129 @@ after “The sky is blue.” The MLP reference rejected four. All selected
 plans matched their selected reference on the validation burst. The
 large throughput difference between the two Qwen3 baselines comes from
 different execution paths already available before this milestone.
+
+## 57. Load testing and SLO-aware scheduling
+
+A service level objective (SLO) is a target for a metric a user experiences.
+A high token rate can coexist with a long wait for the first visible text.
+Here **goodput** is completed requests meeting both the first-text target
+and every subsequent visible text gap target, divided by elapsed seconds
+including drain time. A failed, cancelled, shed or empty stream contributes
+zero. There are no retries.
+
+The design draws on [vLLM's benchmark rate and goodput controls](https://docs.vllm.ai/en/latest/cli/bench/serve/)
+and [SGLang's priority scheduler](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/scheduler.py).
+This implementation sets priorities on the server using request size and
+time already spent waiting. Clients cannot submit arbitrary priorities.
+
+### Admission and feedback
+
+- [Targets](src/inference_engine/slo.py) default to 500 ms for a prompt
+  plus requested completion of at most 128 tokens, 2000 ms otherwise,
+  and a 100 ms gap. Configure both server and client with the same
+  `--slo-short-tokens`, `--slo-ttft-ms`, `--slo-bulk-ttft-ms` and
+  `--slo-gap-ms` flags. These are soft targets. Existing hard timeouts,
+  queue limits and HTTP 429 responses still apply.
+- The engine records a monotonic timestamp before waiting for a slot.
+  [Deadline admission](src/inference_engine/providers/slo_policy.py) adds
+  the first-token target to that timestamp after tokenization. At initial
+  admission and refill, inspect up to 16 pending jobs for the earliest
+  deadline that fits the page budget and costs no more pages than the
+  head. Preserve ties. An expired job or one skipped four times blocks
+  further overtaking. Already running rows keep their KV pages.
+- The outer engine semaphore stays FIFO. Keep more `--slots` than
+  `--batch-size` so the provider has waiting work to choose from. The
+  policy requires paging and is an alternative to longest-prefix matching.
+  Prefix caching itself remains usable. FIFO remains the default.
+- With `--step-tokens`, decode goes first. When the worst observed token
+  gap in a publication exceeds its target, halve the concurrent prefill
+  cap. Below 80% of target, add back one sixteenth of the configured step
+  budget, at least one token. The floor is half the configured step,
+  clamped between 1 and 32. The remaining hard step budget always wins.
+  An early stress test showed that repeated halving down to single-token
+  chunks amplified launch overhead. Without chunking only admission changes.
+- Prometheus exposes `inference_slo_promotions_total`, `inference_slo_first_total`,
+  `inference_slo_first_misses_total`, `inference_slo_gaps_total`,
+  `inference_slo_gap_misses_total`, `inference_slo_reductions_total` and the
+  current `inference_slo_prefill_budget` when chunking is enabled. These
+  measure scheduler token publication. A client can observe different
+  timings because of text buffering, transport and the event loop.
+
+### Run a load test
+
+```sh
+inference-serve --model Qwen/Qwen3-0.6B --offline --device mps --precision int4 \
+  --fuse-projections --attention metal-decode --batch-size 4 --slots 16 \
+  --batch-tokens 1024 --step-tokens 64 --schedule-policy slo --enable-metrics
+
+# In another terminal
+python examples/load_test.py --pattern poisson --requests 100 --rate 12 --seed 57 > load.json
+python examples/load_test.py --pattern burst --requests 48 --rate 48 --cancel-every 7
+```
+
+The [client](src/inference_engine/load_test.py) submits fixed-rate, seeded
+Poisson or 12-request burst arrivals independently of completion times.
+It defaults to the local `/v1/completions` endpoint. Use `--url` for the full
+endpoint, `--model` for its served alias and `--api-key-env INFERENCE_API_KEY`
+for authentication. For trace replay use `--trace arrivals.jsonl` with
+ordered millisecond offsets from the beginning of the run.
+
+```json
+{"at_ms":0,"prompt":"List four primes.","max_tokens":12}
+{"at_ms":25,"prompt":"Describe the planets.","max_tokens":32,"cancel_ms":50}
+```
+
+The client reports launch lag separately from latency measured since the
+actual send. Above `--concurrency` it records client shedding instead of
+delaying arrivals. Reports contain per-request measurements and text hashes
+without raw prompts, responses or keys. Validate completion with a finish
+reason, usage and the SSE end marker. HTTP failures, broken streams,
+transport errors, timeouts and deliberate cancellations have distinct
+statuses. Use `--min-goodput` for a nonzero exit below a target. Zero
+successful requests always fails. Check launch lag and client shedding
+before attributing overload to the server. Reports are held in memory,
+so split long traces into bounded runs.
+
+### Apple M4 results
+
+[Paired benchmark](examples/benchmark_slo.py) on Qwen3-0.6B INT4 with
+packed projections and Metal decode. One warmup per policy, then four
+alternating paired trials with identical arrival traces. Each trial
+creates a fresh loopback HTTP server and KV pool on the same resident
+model. The regular workload offers 36 requests at 12 requests/s, with
+8-token short and 24-token bulk completions. Numbers below are medians
+of trial statistics. TTFT is client time to first visible text in ms.
+
+| Traffic | Policy | Good requests/s | Short p95 TTFT | Bulk p95 TTFT | Output tokens/s |
+|---|---|---:|---:|---:|---:|
+| Poisson | FIFO | 9.07 | 625.5 | 646.7 | 144.11 |
+| Poisson | SLO | 10.63 | 380.3 | 764.8 | 141.68 |
+| Burst | FIFO | 7.73 | 1077.7 | 974.3 | 148.35 |
+| Burst | SLO | 10.35 | 642.6 | 961.5 | 149.49 |
+| Overload | FIFO | 1.78 | 1058.0 | 1012.9 | 132.68 |
+| Overload | SLO | 1.85 | 823.5 | 1397.3 | 124.19 |
+
+[Regular trials](benchmarks/slo_qwen3_int4_m4.json) met both objectives on
+277/288 SLO requests versus 224/288 FIFO. All 288 paired outputs matched.
+Goodput rose 17.2% for Poisson traffic and 33.9% for bursts. Bulk Poisson
+latency increased. Burst short p95 remained above 500 ms.
+
+[Overload trials](benchmarks/slo_pressure_qwen3_int4_m4.json) used 48
+requests at 48 requests/s, eight slots, four queued requests, 512 KV tokens,
+a 40 ms gap target and a 50 ms cancellation timer for every seventh request.
+Across four trials SLO completed 81 requests, rejected 102 with HTTP 429
+and observed nine cancellations. FIFO completed 76, rejected 107 and
+observed nine cancellations. All 65 requests completed by both matched.
+Only 19 SLO requests and 14 FIFO requests met both targets. Total output
+throughput fell under SLO. This server needs lower offered load or more
+capacity to sustain those targets. All trials drained jobs and KV pages.
+
+```sh
+python examples/benchmark_slo.py --offline
+python examples/benchmark_slo.py --offline --patterns burst --requests 48 --rate 48 \
+  --queue 4 --slots 8 --capacity 512 --cancel-every 7 --slo-gap-ms 40
+```
+
+These are short single-machine comparisons, not production capacity
+estimates. Regenerate older milestone 56 execution plans because the
+scheduler source fingerprint changed.
