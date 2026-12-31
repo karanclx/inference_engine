@@ -1,6 +1,7 @@
 """Decode-first token scheduling for paged continuous batches."""
 
 import asyncio
+from time import perf_counter
 
 from inference_engine.batch_decoder import BatchDecoder
 from inference_engine.providers.preemption import Preemption
@@ -97,7 +98,11 @@ async def run_budgeted(provider, jobs):
                     ready = True
                 else:
                     provider.forward_sizes[1] += 1
+                    start = perf_counter() if provider.admission else None
                     cost, steps = await asyncio.to_thread(partial.prompt_step, budget)
+                    if provider.admission:
+                        provider.admission.record([jobs[n]], (perf_counter() - start) * 1000,
+                                                  prefill_tokens=cost)
                     used += cost
                     ready = steps is not None
                     if partial.replay_ids is not None:
