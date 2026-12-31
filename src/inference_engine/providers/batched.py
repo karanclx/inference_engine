@@ -60,6 +60,7 @@ class DynamicBatchProvider(PyTorchProvider):
         self._changed = asyncio.Event()
         self._worker = None
         self.batch_sizes = Counter()
+        self.admission = None
         self._schema_compiler = None
         self._schema_lock = asyncio.Lock()
 
@@ -120,6 +121,8 @@ class DynamicBatchProvider(PyTorchProvider):
             stop=StopBuffer(request.stop) if isinstance(request, TextRequest) and request.stop else None,
         )
         fragments = []
+        if self.admission:
+            self.admission.consider(job, self._pending, self.slo)
         self._pending.append(job)
         self._changed.set()
         if self._worker is None or self._worker.done():
@@ -139,6 +142,8 @@ class DynamicBatchProvider(PyTorchProvider):
                 if isinstance(item, ProviderResult):
                     return
         finally:
+            if self.admission:
+                self.admission.release(job)
             job.active = False
             if job in self._pending:
                 self._pending.remove(job)
