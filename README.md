@@ -273,6 +273,10 @@ would be rejected under pressure. Switch to `enforce` to return HTTP 429 with
 `Retry-After` before allocating KV pages. The default is `off`.
 See [admission forecasts and the overload benchmark](NOTES.md#58-predictive-admission-control-and-overload-protection).
 
+For a variable running batch, try `--schedule-policy slo --batch-size 8 --adaptive-min-rows 2`.
+This lets the scheduler run between two and eight rows when demand and KV space permit.
+The default stays fixed. See [when adaptive concurrency helps](NOTES.md#59-adaptive-concurrency-control).
+
 ### Handle KV memory pressure
 
 Add `--cpu-kv-tokens 4096` to keep a bounded [CPU KV tier](NOTES.md#46-hierarchical-kv-caching-and-cpu-offloading).
