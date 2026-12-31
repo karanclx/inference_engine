@@ -57,6 +57,17 @@ class _Scheduler:
             if slo.budget is not None:
                 yield GaugeMetricFamily("inference_slo_prefill_budget", "Prefill cap during decode.",
                                         value=slo.budget)
+        if control := getattr(p, "concurrency", None):
+            for name in ("floor", "ceiling", "limit", "lowest"):
+                yield GaugeMetricFamily("inference_concurrency_" + name, "Running rows " + name,
+                                        value=getattr(control, name))
+            yield CounterMetricFamily("inference_concurrency_windows", "Completed decode windows.",
+                                      value=control.windows)
+            changes = CounterMetricFamily("inference_concurrency_changes", "Running row limit changes.",
+                                          labels=["reason"])
+            for reason in ("preemption", "kv_pressure", "gap", "recovery"):
+                changes.add_metric([reason], control.changes[reason])
+            yield changes
         if gate := getattr(p, "admission", None):
             decisions = CounterMetricFamily("inference_admission_decisions", "Pre-enqueue decisions.",
                                             labels=["action", "reason"])
