@@ -493,6 +493,32 @@ class SLOTests(PagedContinuousTests):
         )
         self.engine = InferenceEngine(self.registry, {"local": self.provider})
 
+    async def test_adaptive_drain_and_refill(self):
+        from inference_engine.slo import Targets
+
+        for step in (None, 8):
+            provider = ContinuousBatchProvider(
+                self.runner, max_batch_size=3, wait_ms=50, page_size=2, max_batch_tokens=96,
+                max_step_tokens=step, schedule_policy="slo", admission_control="shadow",
+                adaptive_min_rows=1, slo_targets=Targets(gap_ms=.0001))
+            engine = InferenceEngine(self.registry, {"local": provider})
+            jobs = [InferenceRequest("chat", "a", n) for n in (14, 17, 19, 3, 4, 5)]
+            async with asyncio.timeout(10):
+                results = await asyncio.gather(*(engine.infer(req) for req in jobs))
+                await provider._worker
+            self.assertLess(provider.row_limit, 3)
+            self.assertEqual(provider.admission.batch, provider.row_limit)
+            self.assertEqual(provider.pool.available, provider.pool.count)
+            self.assertFalse(provider.admission.live)
+            for request, result in zip(jobs, results, strict=True):
+                expected = self.runner.tokens(request.prompt, request.max_tokens)
+                self.assertEqual(result.output, "".join(t.text for t in expected))
+
+    def test_adaptive_requires_slo_and_valid_step_floor(self):
+        for options in ({}, dict(schedule_policy="slo", max_step_tokens=1)):
+            with self.assertRaises(ValueError):
+                ContinuousBatchProvider(self.runner, page_size=2, adaptive_min_rows=2, **options)
+
     async def test_rejection_and_cancellation_release_virtual_pages(self):
         from inference_engine.errors import AdmissionRejected
 
