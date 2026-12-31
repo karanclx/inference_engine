@@ -18,12 +18,19 @@ class SLOPolicy:
     def deadline(self, job):
         return job.started + self.targets.first(len(job.row.ids), job.row.limit) / 1000
 
+    def priority(self, job, now):
+        return self.deadline(job)
+
+    def first_token(self, job, missed):
+        """Optional per-class accounting on actual execution only."""
+
     def admit(self, pending, slots, available, cost):
         if slots < 1 or len(pending) < 2:
             return
         window = list(islice(pending, LOOKAHEAD))
         selected = []
         now = perf_counter()
+        ranks = {job: self.priority(job, now) for job in window}
         costs = {job: cost(job.row) for job in window}
         while window and len(selected) < slots:
             head = window[0]
@@ -33,7 +40,7 @@ class SLOPolicy:
                 if job.bypasses >= MAX_BYPASSES or self.deadline(job) <= now:
                     break
                 if (costs[job] <= min(available, costs[head])
-                        and self.deadline(job) < self.deadline(window[best])):
+                        and ranks[job] < ranks[window[best]]):
                     best = index
             if costs[window[best]] > available:
                 break
@@ -56,7 +63,9 @@ class SLOPolicy:
                 continue
             if job.last_token is None:
                 self.first += 1
-                self.first_misses += now > self.deadline(job)
+                missed = now > self.deadline(job)
+                self.first_misses += missed
+                self.first_token(job, missed)
             else:
                 gap = (now - job.last_token) * 1000
                 self.gaps += 1
