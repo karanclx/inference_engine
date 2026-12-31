@@ -106,8 +106,9 @@ class GroupedAttention(nn.Module):
         if trace:
             trace.mark("attention")
         if isinstance(past, PagedLayer):
-            if past.metal is not None:
-                return project(self.o_proj, past.metal(q, past.storage, past.scales)), None
+            direct = past.triton or past.metal
+            if direct is not None:
+                return project(self.o_proj, direct(q, past.storage, past.scales)), None
             if past.tiles:
                 context = paged_attention(q, past.storage, past.tiles, past.scales,
                                           use_sdpa=past.use_sdpa)
