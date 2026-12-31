@@ -38,7 +38,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
                 disk_kv_tokens or disk_kv_dir is not None or async_disk or kv_prefetch or persist_kv):
             raise ValueError("disk KV requires paging")
         if attention != "torch" and page_size is None:
-            raise ValueError("Metal attention requires paging")
+            raise ValueError("selected attention backend requires paging")
         if async_kv or offload_policy != "always" or min_spill_tokens:
             if not cpu_kv_tokens:
                 raise ValueError("transfer settings require a CPU KV budget")
