@@ -122,6 +122,28 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.value("prefix_promotions_total"), 4)
         self.assertEqual(self.value("preemptions_total"), 2)
 
+    def test_simulation_config_and_metrics(self):
+        from contextlib import redirect_stderr
+        import io
+        from inference_engine.providers.admission import Admission
+        from inference_engine.scheduling_cost import SchedulingCost
+
+        flags = ["--schedule-policy", "cache-workload", "--prefix-cache", "--calibrate-scheduler",
+                 "--step-tokens", "64", "--simulate-batches", "--admission-control", "shadow"]
+        args = arguments(flags)
+        self.assertTrue(args.simulate_batches)
+        for invalid in (flags[:-2], flags + ["--preempt"], flags[:3] + flags[4:], flags[:4] + flags[6:]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                arguments(invalid)
+        pool = SimpleNamespace(count=8, available=6, reserved_bytes=1024, prefix=None)
+        gate = Admission("shadow", pool, 2, 64, args.slo_targets, costs=SchedulingCost(16, 64), simulate=True)
+        gate.simulator.calls = 7
+        gate.simulator.finish("bulk", 8, 16)
+        self.metrics = ServingMetrics(SimpleNamespace(
+            pool=pool, preemptions=0, recomputed_tokens=0, admission=gate))
+        self.assertEqual(self.value("simulation_calls_total"), 7)
+        self.assertEqual(self.value("simulation_output_fraction", workload="bulk"), .5)
+
     def test_scheduler_calibration_metrics_and_flags(self):
         from contextlib import redirect_stderr
         import io
