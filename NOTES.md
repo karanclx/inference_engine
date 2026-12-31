@@ -5660,3 +5660,89 @@ python examples/benchmark_workload.py --offline --calibrate --simulate --cache-t
 python examples/benchmark_workload.py --offline --calibrate --simulate --cache-trace unprimed --patterns burst --mode shadow
 python examples/benchmark_workload.py --offline --calibrate --simulate --cache-trace shared --patterns burst --mode enforce --adaptive-min-rows 2 --rate 16
 ```
+
+## 64. CUDA execution and GPU portability
+
+The runner could already move weights to CUDA. The paged decoder still
+computed attention scores and softmax explicitly on that device. This
+left the GPU doing separate operations and moving intermediate tensors
+through memory. PyTorch's scaled dot product attention (SDPA) can fuse
+these operations when the hardware, dtype and tensor shapes permit.
+
+[Device selection](src/inference_engine/devices.py) resolves a single
+visible GPU before weight loading. Bare `cuda` pins the current ordinal
+so another worker thread uses the same GPU. `cuda:1` selects the second
+GPU visible to the process. Only `auto` falls back from CUDA to MPS to
+CPU. Explicit requests fail early if unavailable. The server defaults
+to CPU. Direct PyTorch generation also accepts these devices, while
+the attention switch belongs to paged serving.
+
+### How a request executes
+
+1. The [server](src/inference_engine/server.py) picks SDPA on CUDA
+   unless you override it. The [pool](src/inference_engine/paged_cache.py)
+   passes this choice into each layer. KV ownership, prefix reuse,
+   batching and preemption stay with the existing engine.
+2. During [prefill](src/inference_engine/sdpa.py), a plain prompt can use
+   the causal flag directly. CUDA gets grouped query attention with
+   separate query and KV head counts. CPU and MPS explicitly repeat KV
+   heads for compatibility. Beyond 1,024 queries the full square call
+   requires a positive CUDA FlashAttention eligibility check. Other
+   long prompts use blocks of 128 queries to limit temporary scores.
+3. If four tokens are cached and two arrive, the first new query sees
+   keys 0 through 4 and the second sees 0 through 5. A top-left causal
+   mask would expose only one and two keys. The explicit mask aligns the
+   queries to the right, removes padding and applies any sliding window.
+4. [Decode](src/inference_engine/paged_attention.py) gathers one group
+   of pages, dequantizes INT8 KV if needed and clears invalid slots before
+   SDPA. For multiple groups the existing online softmax combines tiles
+   without assembling the full history. With 16-token pages the first
+   group holds 128 tokens. This remains a PyTorch implementation with
+   page gathers. It does not include a custom CUDA page-table kernel,
+   tensor parallelism or CUDA graphs.
+
+The design follows [vLLM's backend selection](https://docs.vllm.ai/en/latest/design/attention_backends/)
+and [SGLang's hardware and model support matrix](https://docs.sglang.io/docs/advanced_features/attention_backend).
+[PyTorch SDPA](https://docs.pytorch.org/docs/main/generated/torch.nn.functional.scaled_dot_product_attention.html)
+chooses the actual kernel. An SDPA run alone does not establish that
+FlashAttention ran.
+
+### Reproduce the comparison
+
+Install the PyTorch extra with a CUDA-enabled PyTorch build on NVIDIA.
+Run from the repository root. The benchmark downloads Qwen3 on first use.
+
+```sh
+python -m unittest discover -s tests -p 'test_sdpa.py' -v
+python examples/benchmark_portability.py --device cuda:0
+python examples/benchmark_portability.py --device mps --offline
+python examples/benchmark_portability.py --device cpu --model HuggingFaceTB/SmolLM2-135M --precision fp32 --steps 4 --repeats 3 --offline
+```
+
+The [benchmark](examples/benchmark_portability.py) holds one model in
+memory with fused projections, batch size two and separate equal page
+pools. It warms each path once, alternates order, synchronizes the device
+and reports medians. First-token time includes page assignment, prefill
+and greedy selection. Decode throughput counts both rows over a fixed
+number of additional steps, continuing through EOS. Tokenization, weight
+loading, queueing and HTTP are excluded. On CUDA, peak extra bytes measure
+PyTorch allocations above the resident model and pools during a trial.
+
+Apple M4 with PyTorch 2.16.0. Qwen3-0.6B used FP16 on MPS with five
+repeats and eight decode steps. SmolLM2-135M used FP32 on CPU with
+three repeats and four steps. Compare within each row.
+
+| Device | Prompt tokens | torch first ms | SDPA first ms | torch decode tok/s | SDPA decode tok/s |
+|---|---:|---:|---:|---:|---:|
+| MPS | 64 | 49.61 | 47.71 | 107.56 | 109.04 |
+| MPS | 256 | 180.93 | 163.50 | 67.01 | 67.04 |
+| CPU | 64 | 46.47 | 45.68 | 80.21 | 83.11 |
+| CPU | 256 | 130.69 | 123.20 | 59.28 | 58.89 |
+
+All 32 paired greedy sequences matched. The largest observed change
+was 9.6% lower median first-token time for 256 tokens on MPS. Both
+backends used the same multi-tile decode there. Small timing changes
+need more runs to distinguish from noise. These measurements compare
+the portable PyTorch paths. Metal-specific attention was disabled.
+This Mac had no CUDA runtime or NVIDIA GPU, so CUDA accuracy, kernel
+selection, memory and throughput remain to be measured on hardware.
