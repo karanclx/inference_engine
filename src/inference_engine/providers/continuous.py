@@ -8,6 +8,7 @@ from inference_engine.batch_decoder import BatchDecoder
 from inference_engine.paged_cache import PagePool
 from inference_engine.providers.admission import Admission
 from inference_engine.providers.batched import DynamicBatchProvider
+from inference_engine.providers.cache_workload import CacheWorkloadPolicy
 from inference_engine.providers.chunked import run_budgeted
 from inference_engine.providers.prefix_policy import prioritize
 from inference_engine.providers.concurrency import AdaptiveConcurrency
@@ -47,11 +48,11 @@ class ContinuousBatchProvider(DynamicBatchProvider):
             raise ValueError("CPU KV offload requires prefix caching or preemption")
         if prefix_cache and page_size is None:
             raise ValueError("prefix caching requires a page size")
-        if schedule_policy not in ("fifo", "lpm", "slo", "workload"):
-            raise ValueError("schedule_policy must be fifo, lpm, slo or workload")
-        if schedule_policy == "lpm" and not prefix_cache:
-            raise ValueError("lpm scheduling requires prefix caching")
-        policy = {"slo": SLOPolicy, "workload": WorkloadPolicy}.get(schedule_policy)
+        if schedule_policy not in ("fifo", "lpm", "slo", "workload", "cache-workload"):
+            raise ValueError("schedule_policy must be fifo, lpm, slo, workload or cache-workload")
+        if schedule_policy in ("lpm", "cache-workload") and not prefix_cache:
+            raise ValueError(f"{schedule_policy} scheduling requires prefix caching")
+        policy = {"slo": SLOPolicy, "workload": WorkloadPolicy, "cache-workload": CacheWorkloadPolicy}.get(schedule_policy)
         if policy and page_size is None:
             raise ValueError("SLO scheduling requires paging")
         self.schedule_policy = schedule_policy
@@ -61,15 +62,15 @@ class ContinuousBatchProvider(DynamicBatchProvider):
                 raise ValueError("max_step_tokens requires paging and a positive integer")
             # Leave room for at least one token per admitted row.
             self.max_batch_size = min(self.max_batch_size, max_step_tokens)
-        self.slo = policy(slo_targets or Targets(), max_step_tokens) if policy else None
+        targets = slo_targets or Targets()
         if type(preempt) is not bool or (preempt and max_step_tokens is None):
             raise ValueError("preempt must be a boolean and requires max_step_tokens when enabled")
         self.concurrency = None
         if adaptive_min_rows is not None:
-            if not self.slo:
+            if not policy:
                 raise ValueError("adaptive concurrency requires SLO scheduling")
             self.concurrency = AdaptiveConcurrency(
-                self.max_batch_size, adaptive_min_rows, self.slo.targets.gap_ms)
+                self.max_batch_size, adaptive_min_rows, targets.gap_ms)
         self.preempt = preempt
         self.preemptions = self.resumptions = self.recomputed_tokens = 0
         self.prefill_restarts = 0
@@ -83,6 +84,10 @@ class ContinuousBatchProvider(DynamicBatchProvider):
             async_disk=async_disk, kv_prefetch=kv_prefetch, persist_kv=persist_kv,
             min_spill_tokens=min_spill_tokens, disk_kv_tokens=disk_kv_tokens, disk_kv_dir=disk_kv_dir,
         )
+        if policy is CacheWorkloadPolicy:
+            self.slo = policy(targets, max_step_tokens, self.pool)
+        else:
+            self.slo = policy(targets, max_step_tokens) if policy else None
         if admission_control != "off":
             if not self.slo:
                 raise ValueError("predictive admission requires SLO scheduling")
@@ -184,6 +189,9 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         steps = await asyncio.to_thread(batch.step, [job.active for job in jobs])
         if self.admission:
             tokens = len(jobs) * max(len(job.row.ids) for job in jobs) if prefill else 0
+            if prefill and self.schedule_policy == "cache-workload" and batch.cache is not None:
+                tokens = len(jobs) * max(len(j.row.ids) - start_at for j, start_at in
+                                         zip(jobs, batch.cache.starts, strict=True))
             self.admission.record(jobs, (perf_counter() - start) * 1000, prefill_tokens=tokens)
         self._publish(jobs, steps)
 
