@@ -58,6 +58,8 @@ def arguments(argv=None):
     parser.add_argument("--admission-min-success", type=float, default=.8,
                         help="historical error quantile for the TTFT safety margin")
     parser.add_argument("--schedule-policy", choices=("fifo", "lpm", "slo", "workload", "cache-workload"), default="fifo")
+    parser.add_argument("--calibrate-scheduler", action="store_true",
+                        help="time local prefill, decode and enabled KV tiers before serving")
     parser.add_argument("--prefix-cache", action="store_true")
     parser.add_argument("--async-kv", action="store_true", help="pipeline CPU KV transfers")
     parser.add_argument("--offload-policy", choices=("always", "reuse", "adaptive"), default="always",
@@ -123,6 +125,8 @@ def arguments(argv=None):
         args.slo_targets = targets(args)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.calibrate_scheduler and args.schedule_policy != "cache-workload":
+        parser.error("--calibrate-scheduler requires --schedule-policy cache-workload")
     deadline_policy = args.schedule_policy in ("slo", "workload", "cache-workload")
     if args.adaptive_min_rows is not None:
         if not deadline_policy or not 1 <= args.adaptive_min_rows <= min(
@@ -193,6 +197,14 @@ def build_engine(args):
             options = plan.options(args.batch_tokens)
         if args.adaptive_min_rows is not None:
             options["max_batch_size"] = min(options["max_batch_size"], args.slots)
+        if args.calibrate_scheduler:
+            from inference_engine.calibration import calibrate
+
+            options["scheduling_cost"] = calibrate(
+                runner, capacity=args.batch_tokens, page=options["page_size"],
+                batch=options["max_batch_size"], step=options["max_step_tokens"],
+                attention=options["attention"], cpu=bool(args.cpu_kv_tokens),
+                disk=bool(args.disk_kv_tokens), directory=args.disk_kv_dir)
         provider = ContinuousBatchProvider(
             runner, **options, preempt=args.preempt,
             prefix_cache=args.prefix_cache, schedule_policy=args.schedule_policy,
