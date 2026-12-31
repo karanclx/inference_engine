@@ -21,6 +21,9 @@ class SLOPolicy:
     def priority(self, job, now):
         return self.deadline(job)
 
+    def fits_promotion(self, job, cost, head_cost, available, rank, now):
+        return cost <= min(available, head_cost)
+
     def first_token(self, job, missed):
         """Optional per-class accounting on actual execution only."""
 
@@ -39,8 +42,8 @@ class SLOPolicy:
                 # Protect expired jobs and bound the number of overtakes per job.
                 if job.bypasses >= MAX_BYPASSES or self.deadline(job) <= now:
                     break
-                if (costs[job] <= min(available, costs[head])
-                        and ranks[job] < ranks[window[best]]):
+                if (ranks[job] < ranks[window[best]]
+                        and self.fits_promotion(job, costs[job], costs[head], available, ranks[job], now)):
                     best = index
             if costs[window[best]] > available:
                 break
