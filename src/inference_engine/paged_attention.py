@@ -3,6 +3,7 @@
 import torch
 
 from inference_engine.kv_quantization import dequantize_kv
+from inference_engine.sdpa import attend
 
 
 def read_tiles(tables, lengths, size, device, window=None):
@@ -29,11 +30,13 @@ def read_tiles(tables, lengths, size, device, window=None):
         yield pages.flatten(), invalid
 
 
-def paged_attention(q, storage, tiles, scales=None):
+def paged_attention(q, storage, tiles, scales=None, *, use_sdpa=False):
     """Read bounded groups of physical pages and merge softmax statistics."""
     batch, heads, _, dim = q.shape
     kv_heads = storage.size(-2)
-    queries = q.float().reshape(batch, kv_heads, heads // kv_heads, dim)
+    single = use_sdpa and len(tiles) == 1
+    if not single:
+        queries = q.float().reshape(batch, kv_heads, heads // kv_heads, dim)
     maximum = None
     for ids, invalid in tiles:
         # index_select returns a private tile. Clear stale values too, since
@@ -43,6 +46,9 @@ def paged_attention(q, storage, tiles, scales=None):
             scale = scales.index_select(0, ids).view(batch, -1, 2, kv_heads, 1)
             tile = dequantize_kv(tile, scale)
         tile.masked_fill_(invalid[:, :, None, None, None], 0)
+        if single:
+            k, v = tile.transpose(1, 3).unbind(2)
+            return attend(q, k, v, visible=~invalid[:, None, None, :])
         k, v = tile.float().transpose(1, 3).unbind(2)
         scores = (queries @ k.transpose(-2, -1)) * (dim ** -0.5)
         scores.masked_fill_(invalid[:, None, None, :], -torch.inf)
