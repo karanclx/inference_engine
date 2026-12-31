@@ -9,6 +9,7 @@ from aiohttp import web
 from inference_engine import InferenceEngine, ModelRegistry, ModelSpec
 from inference_engine.http_api import create_app
 from inference_engine.precision import PRECISIONS
+from inference_engine.slo import add_targets, targets
 
 
 def arguments(argv=None):
@@ -48,7 +49,8 @@ def arguments(argv=None):
     parser.add_argument("--page-size", type=int, default=16)
     parser.add_argument("--step-tokens", type=int)
     parser.add_argument("--preempt", action="store_true")
-    parser.add_argument("--schedule-policy", choices=("fifo", "lpm"), default="fifo")
+    add_targets(parser)
+    parser.add_argument("--schedule-policy", choices=("fifo", "lpm", "slo"), default="fifo")
     parser.add_argument("--prefix-cache", action="store_true")
     parser.add_argument("--async-kv", action="store_true", help="pipeline CPU KV transfers")
     parser.add_argument("--offload-policy", choices=("always", "reuse", "adaptive"), default="always",
@@ -108,6 +110,12 @@ def arguments(argv=None):
         parser.error("--awq-scales requires a model and --precision int4")
     if args.attention != "torch" and args.device != "mps":
         parser.error("Metal attention requires MPS")
+    try:
+        args.slo_targets = targets(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.schedule_policy == "slo" and args.echo:
+        parser.error("SLO scheduling requires a native decoder")
     if args.schedule_policy == "lpm" and (args.echo or not args.prefix_cache):
         parser.error("lpm scheduling requires a model and --prefix-cache")
     if args.preempt and not args.step_tokens:
@@ -167,6 +175,7 @@ def build_engine(args):
         provider = ContinuousBatchProvider(
             runner, **options, preempt=args.preempt,
             prefix_cache=args.prefix_cache, schedule_policy=args.schedule_policy,
+            slo_targets=args.slo_targets,
             async_disk=args.async_disk, kv_prefetch=args.kv_prefetch, persist_kv=args.persist_kv,
             disk_kv_tokens=args.disk_kv_tokens, disk_kv_dir=args.disk_kv_dir,
             cpu_kv_tokens=args.cpu_kv_tokens, async_kv=args.async_kv,
