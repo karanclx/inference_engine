@@ -13,7 +13,7 @@ if find_spec("aiohttp") is None:
 from aiohttp.test_utils import TestClient, TestServer
 
 from inference_engine import InferenceEngine, ModelRegistry, ModelSpec
-from inference_engine.errors import ChoiceError, InvalidSchemaError, PromptLimitError
+from inference_engine.errors import AdmissionRejected, ChoiceError, InvalidSchemaError, PromptLimitError
 from inference_engine.http_api import create_app
 from inference_engine.provider import ProviderResult
 from inference_engine.server import arguments, build_engine
@@ -30,6 +30,8 @@ class Local:
         if request.tool_plan:
             return ProviderResult('{"name":"lookup","arguments":{}}', "stop",
                                   {"prompt_tokens": 6, "completion_tokens": 8})
+        if request.prompt == "shed":
+            raise AdmissionRejected("deadline", 2)
         if request.prompt == "bad-choice":
             raise ChoiceError("private tokenizer details")
         if request.prompt == "limit":
@@ -46,6 +48,8 @@ class Local:
                     yield ProviderResult('up","arguments":{}}', "stop",
                                          {"prompt_tokens": 6, "completion_tokens": 8})
                 return
+            if request.prompt == "shed":
+                raise AdmissionRejected("deadline", 2)
             if request.prompt == "bad-schema":
                 raise InvalidSchemaError("private schema detail")
             if request.prompt == "fail":
@@ -81,6 +85,15 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(buf.push("text E", None), ("text ", None))
         self.assertEqual(buf.push("N", "length"), ("EN", "length"))
         self.assertEqual(buf.push("xENDSTOP", "length"), ("x", "stop"))
+
+    async def test_retry_before_stream_headers(self):
+        client = await self.serve()
+        for stream in (False, True):
+            response = await client.post("/v1/completions", json=dict(
+                model="local", prompt="shed", stream=stream))
+            self.assertEqual(response.status, 429)
+            self.assertEqual(response.headers["Retry-After"], "2")
+            self.assertEqual((await response.json())["error"]["code"], "admission_deadline")
 
     async def test_health_auth_and_models(self):
         client = await self.serve(key="abc")
