@@ -4963,3 +4963,106 @@ python examples/benchmark_slo.py --offline --patterns burst --requests 48 --rate
 These are short single-machine comparisons, not production capacity
 estimates. Regenerate older milestone 56 execution plans because the
 scheduler source fingerprint changed.
+
+## 58. Predictive admission control and overload protection
+
+Milestone 57 chooses who runs next. A queue can have free slots even when
+every slot in the next decode batch is occupied for another second. A new
+request with a 500 ms first-token target may then spend time waiting, miss
+its deadline and consume resources needed by other requests.
+
+The design draws on [vLLM's KV headroom check](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/kv_cache_manager.py)
+and [SGLang JAX's PrefillAdder budgets](https://github.com/sgl-project/sglang-jax/blob/main/docs/architecture/03-scheduler.md).
+The timing forecast and its error correction are specific to this engine.
+
+### Follow one request
+
+1. The engine keeps its existing concurrency and queue limits. After acquiring
+   a slot and tokenizing, [batched.py](src/inference_engine/providers/batched.py)
+   calls [Admission.consider](src/inference_engine/providers/admission.py)
+   before scheduler enqueue or allocation. Time already spent waiting counts.
+2. Estimate page demand with the pool's own sizing rule for prompt length
+   plus maximum output minus one. The final sampled token needs no further
+   forward. These are accounting estimates. The allocator still checks actual
+   capacity. Early stops and shared prefixes can make the estimates conservative.
+3. Preview the SLO ordering on copies when the candidate fits in the scheduler's
+   lookahead. Otherwise use arrival order. Charge the remaining prefill work
+   serially. A min-heap tracks when concurrent rows release their slot and pages
+   in units of batched decode steps. Advance to the next release until the
+   candidate fits. For example, with both slots busy for 8 and 20 more steps
+   at 10 ms per step, a job fitting after the first release waits 80 ms.
+   If both releases are needed it waits 200 ms. Add elapsed time and prefill.
+4. [Continuous](src/inference_engine/providers/continuous.py) and
+   [chunked](src/inference_engine/providers/chunked.py) execution update
+   prefill cost per token and decode cost per step with 20% weight on the
+   latest observation, clipped at four times the previous rate. Starting
+   estimates are 0.5 ms/token and 10 ms/step, plus up to 6 ms per prefill
+   launch. After eight observed first tokens per tier, add the positive
+   part of the 80th percentile of the last 64 actual-minus-predicted errors,
+   capped at a quarter of the target. `--admission-min-success` sets that
+   quantile. It provides no probability guarantee.
+5. Reject an already expired request, or one that would push outstanding
+   demand above `--admission-kv-waves` times device capacity (default 2).
+   Under slot or page pressure also reject if forecast plus margin exceeds
+   the target. Idle workers can learn from unexpired requests. Completion
+   and cancellation remove the job from accounting. Each worker learns
+   independently and loses its timing history on restart.
+
+### Try shadow mode first
+
+```sh
+inference-serve --model Qwen/Qwen3-0.6B --offline --device mps --precision int4 \
+  --fuse-projections --attention metal-decode --schedule-policy slo --step-tokens 64 \
+  --slots 16 --batch-tokens 1024 --admission-control shadow --enable-metrics
+```
+
+Use `python examples/load_test.py --pattern burst --rate 12` from another
+terminal. Check `inference_admission_decisions_total` by action and reason
+on `/metrics`. In shadow mode flagged requests proceed. Among flagged
+requests with a first token, `inference_admission_shadow_hits_total` counts
+those that met the target (potential false rejections) and
+`inference_admission_shadow_misses_total` counts those that missed it.
+The controller measures the first model token. The client measures visible
+text and inter-chunk gaps, which can yield different results.
+
+Change `shadow` to `enforce` for HTTP 429 with `admission_expired`,
+`admission_kv_pressure` or `admission_deadline` before streaming headers.
+The engine records these as `shed`. The outer queue still returns
+`server_busy`. Respect the whole-second `Retry-After` estimate and use
+bounded retries with jitter. The default is `off`. Regenerate cached
+execution plans because the provider source fingerprint changed.
+
+### Paired HTTP replay on Apple M4
+
+Qwen3-0.6B INT4, fused projections, Metal decode, batch size 4, 64-token
+steps. Both arms used SLO scheduling with the same seeded arrivals, a warmup,
+alternating order, fresh providers and no retries. Four trials per arm.
+Good requests meet both the visible first-token target (500 ms for up to 128
+total requested tokens, otherwise 2 s) and every gap target. Counts are
+pooled. Rates and p95 times are medians across trials, off → enforce.
+
+| Traffic | Good / offered | Completed | HTTP 429 | Good/s | Completed p95 TTFT (ms) |
+| --- | --- | --- | --- | --- | --- |
+| [Poisson 12/s](benchmarks/admission_qwen3_int4_m4.json) | 144 → 144 / 144 | 144 → 144 | 0 → 0 | 10.45 → 10.50 | 802 → 749 |
+| [Burst 12/s](benchmarks/admission_qwen3_int4_m4.json) | 126 → 121 / 144 | 144 → 129 | 0 → 15 | 9.62 → 9.19 | 1055 → 916 |
+| [Overload 48/s](benchmarks/admission_pressure_qwen3_int4_m4.json) | 18 → 26 / 192 | 79 → 70 | 104 → 112 | 2.48 → 3.90 | 1221 → 971 |
+
+Overload used a smaller pool and queue, a 40 ms gap target instead of
+100 ms and periodic cancellation (9 → 10 observed). Of 112 refusals,
+19 were predicted deadline misses, 14 exceeded the KV budget and 79 hit
+the outer queue. Shedding changes the completed population and drain time.
+The moderate burst lost five good requests despite a lower p95. Across
+327 requests completed in both arms, all output hashes matched.
+
+In a separate [three-trial shadow replay](benchmarks/admission_shadow_qwen3_int4_m4.json)
+of moderate bursts, 9 of 10 flagged requests missed their first-token target,
+one met it and four additional misses went unflagged. Enforcing changes
+subsequent scheduling. Shadow accuracy alone cannot predict goodput.
+These short single-device runs support a workload-specific decision.
+
+```sh
+python examples/benchmark_admission.py --offline
+python examples/benchmark_admission.py --offline --patterns burst --requests 48 --rate 48 \
+  --queue 4 --slots 8 --capacity 512 --cancel-every 7 --slo-gap-ms 40
+python examples/benchmark_admission.py --offline --mode shadow --patterns burst --repeats 3
+```
