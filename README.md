@@ -263,6 +263,11 @@ For interleaved document requests, try `inference-serve --prefix-cache --schedul
 The scheduler can move cache hits ahead of misses. FIFO remains the default.
 [Fairness and benchmarks](NOTES.md#22-cache-aware-scheduling).
 
+For mixed short and long requests, use `--schedule-policy slo --step-tokens 64`
+with `--enable-metrics`. Run `python examples/load_test.py --pattern poisson --rate 12`
+against the local server to measure the rate of requests meeting latency targets.
+See [SLOs, trace replay and FIFO comparisons](NOTES.md#57-load-testing-and-slo-aware-scheduling).
+
 ### Handle KV memory pressure
 
 Add `--cpu-kv-tokens 4096` to keep a bounded [CPU KV tier](NOTES.md#46-hierarchical-kv-caching-and-cpu-offloading).
