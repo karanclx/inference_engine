@@ -57,7 +57,7 @@ def arguments(argv=None):
                         help="limit outstanding page demand in multiples of the KV pool")
     parser.add_argument("--admission-min-success", type=float, default=.8,
                         help="historical error quantile for the TTFT safety margin")
-    parser.add_argument("--schedule-policy", choices=("fifo", "lpm", "slo", "workload"), default="fifo")
+    parser.add_argument("--schedule-policy", choices=("fifo", "lpm", "slo", "workload", "cache-workload"), default="fifo")
     parser.add_argument("--prefix-cache", action="store_true")
     parser.add_argument("--async-kv", action="store_true", help="pipeline CPU KV transfers")
     parser.add_argument("--offload-policy", choices=("always", "reuse", "adaptive"), default="always",
@@ -75,7 +75,7 @@ def arguments(argv=None):
                         help="host KV capacity in tokens for prefix reuse and preemption")
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--adaptive-min-rows", type=int, metavar="N",
-                        help="enable adaptive concurrency with slo or workload and a running batch floor of N")
+                        help="enable adaptive concurrency with slo, workload or cache-workload and a running batch floor of N")
     parser.add_argument("--slots", type=int, default=8)
     parser.add_argument("--queue", type=int, default=32)
     parser.add_argument("--timeout", type=float, default=120)
@@ -123,20 +123,20 @@ def arguments(argv=None):
         args.slo_targets = targets(args)
     except ValueError as exc:
         parser.error(str(exc))
-    deadline_policy = args.schedule_policy in ("slo", "workload")
+    deadline_policy = args.schedule_policy in ("slo", "workload", "cache-workload")
     if args.adaptive_min_rows is not None:
         if not deadline_policy or not 1 <= args.adaptive_min_rows <= min(
                 args.batch_size, args.step_tokens or args.batch_size, args.slots):
-            parser.error("--adaptive-min-rows requires slo or workload and a floor within batch, step and slot limits")
+            parser.error("--adaptive-min-rows requires slo, workload or cache-workload and a floor within batch, step and slot limits")
     if args.admission_control != "off" and not deadline_policy:
-        parser.error("--admission-control requires --schedule-policy slo or workload")
+        parser.error("--admission-control requires --schedule-policy slo, workload or cache-workload")
     if (not isfinite(args.admission_kv_waves) or args.admission_kv_waves < 1
             or not 0 < args.admission_min_success <= 1):
         parser.error("admission KV waves must be >= 1 and min success in (0, 1]")
     if deadline_policy and args.echo:
         parser.error("SLO scheduling requires a native decoder")
-    if args.schedule_policy == "lpm" and (args.echo or not args.prefix_cache):
-        parser.error("lpm scheduling requires a model and --prefix-cache")
+    if args.schedule_policy in ("lpm", "cache-workload") and (args.echo or not args.prefix_cache):
+        parser.error(f"{args.schedule_policy} scheduling requires a model and --prefix-cache")
     if args.preempt and not args.step_tokens:
         parser.error("--preempt requires --step-tokens")
     if args.page_size < 1 or args.batch_tokens < 1 or args.batch_tokens % args.page_size:
