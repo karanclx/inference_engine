@@ -74,6 +74,8 @@ def arguments(argv=None):
     parser.add_argument("--cpu-kv-tokens", type=int, default=0,
                         help="host KV capacity in tokens for prefix reuse and preemption")
     parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--adaptive-min-rows", type=int, metavar="N",
+                        help="enable adaptive SLO concurrency with a running batch floor of N")
     parser.add_argument("--slots", type=int, default=8)
     parser.add_argument("--queue", type=int, default=32)
     parser.add_argument("--timeout", type=float, default=120)
@@ -121,6 +123,10 @@ def arguments(argv=None):
         args.slo_targets = targets(args)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.adaptive_min_rows is not None:
+        if args.schedule_policy != "slo" or not 1 <= args.adaptive_min_rows <= min(
+                args.batch_size, args.step_tokens or args.batch_size, args.slots):
+            parser.error("--adaptive-min-rows requires SLO scheduling and a floor within batch, step and slot limits")
     if args.admission_control != "off" and args.schedule_policy != "slo":
         parser.error("--admission-control requires --schedule-policy slo")
     if (not isfinite(args.admission_kv_waves) or args.admission_kv_waves < 1
@@ -184,9 +190,12 @@ def build_engine(args):
             plan, choices = load_plan(args.execution_plan, key)
             apply(runner, plan, choices)
             options = plan.options(args.batch_tokens)
+        if args.adaptive_min_rows is not None:
+            options["max_batch_size"] = min(options["max_batch_size"], args.slots)
         provider = ContinuousBatchProvider(
             runner, **options, preempt=args.preempt,
             prefix_cache=args.prefix_cache, schedule_policy=args.schedule_policy,
+            adaptive_min_rows=args.adaptive_min_rows,
             slo_targets=args.slo_targets, admission_control=args.admission_control,
             admission_kv_waves=args.admission_kv_waves, admission_min_success=args.admission_min_success,
             async_disk=args.async_disk, kv_prefetch=args.kv_prefetch, persist_kv=args.persist_kv,
