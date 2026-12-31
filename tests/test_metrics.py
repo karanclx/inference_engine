@@ -161,6 +161,17 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 arguments(flags)
 
+    def test_execution_plan_cli(self):
+        from contextlib import redirect_stderr
+        import io
+
+        base = ["--execution-plan", __file__, "--device", "mps", "--precision", "int4"]
+        self.assertTrue(arguments(base).fuse_projections)
+        for flags in (base + ["--step-tokens", "32"], base + ["--metal-mlp"],
+                      base + ["--echo"], base + ["--attention", "metal"], base[:2]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                arguments(flags)
+
     def test_autotune_cli(self):
         from contextlib import redirect_stderr
         import io
