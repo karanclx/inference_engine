@@ -17,9 +17,9 @@ from inference_engine.torch_runner import TorchRunner
 
 
 async def trial(runner, policy, traffic, args, *, admission="off", adaptive_min_rows=None,
-                prefix_cache=False, prime=None, scheduling_cost=None):
+                prefix_cache=False, prime=None, scheduling_cost=None, simulate=False):
     provider = ContinuousBatchProvider(
-        runner, scheduling_cost=scheduling_cost, max_batch_size=args.batch, max_batch_tokens=args.capacity,
+        runner, scheduling_cost=scheduling_cost, simulate_batches=simulate, max_batch_size=args.batch, max_batch_tokens=args.capacity,
         page_size=16, prefix_cache=prefix_cache, attention="metal-decode", max_step_tokens=args.step,
         schedule_policy=policy, adaptive_min_rows=adaptive_min_rows, slo_targets=targets(args), admission_control=admission)
     model = ModelSpec("local", "local", runner.name, 128)
@@ -37,6 +37,8 @@ async def trial(runner, policy, traffic, args, *, admission="off", adaptive_min_
                 raise RuntimeError("failed to prime prefix")
             await provider._worker
             if gate := provider.admission:
+                if gate.simulator:
+                    gate.simulator = type(gate.simulator)()
                 gate.class_counts.clear()
                 gate.class_errors.clear()
                 gate.absolute_error_ms = 0
@@ -67,6 +69,11 @@ async def trial(runner, policy, traffic, args, *, admission="off", adaptive_min_
     if gate := provider.admission:
         if gate.live:
             raise AssertionError("leaked admission state")
+        if sim := gate.simulator:
+            summary["simulation"] = {k: getattr(sim, k) for k in
+                                     ("calls", "fallbacks", "rounds", "packed", "reused", "elapsed_ms")}
+            if gate.mode == "shadow":
+                summary["simulation"]["baseline_mae_ms"] = sim.baseline_error_ms / max(1, gate.predictions)
         summary["admission"] = dict(
             decisions={f"{k}/{r}": n for (k, r), n in gate.decisions.items()},
             predictions=gate.predictions, misses=gate.misses,
