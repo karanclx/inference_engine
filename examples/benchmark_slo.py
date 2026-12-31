@@ -17,9 +17,9 @@ from inference_engine.torch_runner import TorchRunner
 
 
 async def trial(runner, policy, traffic, args, *, admission="off", adaptive_min_rows=None,
-                prefix_cache=False, prime=None):
+                prefix_cache=False, prime=None, scheduling_cost=None):
     provider = ContinuousBatchProvider(
-        runner, max_batch_size=args.batch, max_batch_tokens=args.capacity,
+        runner, scheduling_cost=scheduling_cost, max_batch_size=args.batch, max_batch_tokens=args.capacity,
         page_size=16, prefix_cache=prefix_cache, attention="metal-decode", max_step_tokens=args.step,
         schedule_policy=policy, adaptive_min_rows=adaptive_min_rows, slo_targets=targets(args), admission_control=admission)
     model = ModelSpec("local", "local", runner.name, 128)
@@ -36,6 +36,12 @@ async def trial(runner, policy, traffic, args, *, admission="off", adaptive_min_
             if warmup["summary"]["statuses"] != {"ok": 1}:
                 raise RuntimeError("failed to prime prefix")
             await provider._worker
+            if gate := provider.admission:
+                gate.class_counts.clear()
+                gate.class_errors.clear()
+                gate.absolute_error_ms = 0
+                gate.predictions = gate.misses = gate.shadow_hits = gate.shadow_misses = 0
+                gate.decisions.clear()
         prefix = provider.pool.prefix
         if prefix:
             hits, reused = prefix.hits, prefix.reused_tokens
@@ -64,6 +70,7 @@ async def trial(runner, policy, traffic, args, *, admission="off", adaptive_min_
         summary["admission"] = dict(
             decisions={f"{k}/{r}": n for (k, r), n in gate.decisions.items()},
             predictions=gate.predictions, misses=gate.misses,
+            class_mae_ms={k: gate.class_errors[k] / n for k, n in gate.class_counts.items()},
             mae_ms=gate.absolute_error_ms / max(1, gate.predictions),
             shadow_hits=gate.shadow_hits, shadow_misses=gate.shadow_misses,
             decode_ms=gate.decode_ms, prefill_ms=gate.prefill_ms,
