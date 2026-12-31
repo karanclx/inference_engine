@@ -11,7 +11,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Mapping
 
 from inference_engine.errors import (
-    ChoiceError, EngineBusyError, InferenceTimeoutError, InvalidSchemaError, PromptLimitError, ProviderError,
+    AdmissionRejected, ChoiceError, EngineBusyError, InferenceTimeoutError, InvalidSchemaError, PromptLimitError, ProviderError,
 )
 from inference_engine.models import InferenceRequest, InferenceResponse, ModelSpec, StreamEvent
 from inference_engine.provider import Provider, ProviderResult, StreamingProvider
@@ -109,6 +109,9 @@ class InferenceEngine:
                     finally:
                         request_started.reset(token)
             outcome = "success"
+        except AdmissionRejected:
+            outcome = "shed"
+            raise
         except (TimeoutError, InferenceTimeoutError) as exc:
             outcome = "timeout"
             raise InferenceTimeoutError("inference request timed out") from exc
