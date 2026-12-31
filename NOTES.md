@@ -5290,3 +5290,103 @@ python examples/benchmark_workload.py --offline --patterns burst --original --re
 python examples/benchmark_workload.py --offline --patterns burst --mode enforce \
   --adaptive-min-rows 2 --rate 16 --slo-gap-ms 40
 ```
+
+## 61. Cache-aware workload scheduling
+
+Milestone 60 uses prompt length as a proxy for prefill work. Consider
+two 100-token prompts with the same requested output. If the first 80
+tokens of one prompt are already on the device, only 20 need a new
+forward. Both requests still need attention over their contexts and
+room for future KV pages. Running the cheaper prefill first can let
+more users see their first token before their deadlines.
+
+[vLLM's KV manager](https://docs.vllm.ai/en/latest/api/vllm/v1/core/kv_cache_manager/)
+bounds reusable computed blocks. [SGLang JAX's scheduler](https://github.com/sgl-project/sglang-jax/blob/main/docs/architecture/03-scheduler.md)
+describes longest-prefix matching and the remaining input length.
+Our [cache-aware policy](src/inference_engine/providers/cache_workload.py)
+uses these ideas inside the existing deadline and workload ordering.
+The weights and fairness rules below are specific to this engine.
+
+### What changes in the queue
+
+1. Inspect up to 16 waiting rows. Probe exact, adapter-specific paths
+   in the device, CPU and disk prefix tries. Only complete pages before
+   the final prompt token qualify. Probing never pins a page, changes
+   eviction order, starts I/O or records a real cache hit.
+2. Count overlapping prefixes once, preferring the closest tier.
+   Respect the adaptive CPU read gate and bound disk reuse by CPU
+   staging space after pinning the matched CPU path. Estimate work in
+   equivalent uncached tokens. Each uncached token costs 1, a device
+   hit 1/16, a CPU hit 1/2 and a disk hit 7/8. Disk restoration also
+   charges 3/8 for each missing CPU token behind an existing device
+   hit that must be staged again. Round up and cap at prompt length.
+   The weights are heuristics for transfer and attention costs. In the
+   example, 20 + 80/16 gives 25 units of estimated work.
+3. Keep the real deadline, original workload class and output penalty.
+   Discount the long-prompt penalty by the estimated fraction saved.
+   Give small remaining jobs an additional preference bounded by half
+   a gap target. An urgent job within one gap of expiry receives its
+   original deadline rank. A miss preserves milestone 60's rank.
+4. The scheduler stops overtakes at expired jobs or after four bypasses.
+   A cached job needing more pages than the head can only pass when
+   the current page budget covers both. There is no page discount.
+   Existing preemption settings still govern reservation and growth.
+5. Predictive admission uses the estimate for the new prompt and keeps
+   the full requested page demand. Its ordering preview uses copies.
+   The estimate can go stale during a wait. The decoder checks the trie
+   again at execution and computes any missing suffix. The adaptive
+   concurrency controller and decode-first chunking remain available.
+
+### Local use
+
+```sh
+inference-serve --model Qwen/Qwen3-0.6B --offline --device mps --precision int4 \
+  --fuse-projections --attention metal-decode --schedule-policy cache-workload \
+  --prefix-cache --slots 16 --batch-size 4 --batch-tokens 1024 --step-tokens 64 \
+  --enable-metrics
+```
+
+Compare `inference_cache_rank_discounts_total` (including repeated scans)
+with actual `inference_prefix_hits_total` and `inference_prefix_reused_tokens_total`.
+A discount does not guarantee a promotion. Use `--schedule-policy workload`
+with the same cache settings to disable the preference. FIFO remains
+the default. Regenerate execution plans because the provider fingerprint changed.
+
+### Paired HTTP benchmarks
+
+Apple M4, Qwen3-0.6B INT4, same settings as above. Each arm used a
+fresh provider with caching enabled and 16-token pages. After warmup,
+four trials alternated order with identical seeded arrivals. Each
+trial offered 24 prompts requesting eight output tokens. Shared traces
+primed both arms outside the timed interval and used the shared prefix
+for half the requests. Unique traces had no reusable pages. Counts are
+pooled, rates and percentiles are medians across trials. Good requests
+met both the first-text target and every visible chunk gap target.
+
+| Workload → cache-workload | Good / offered | Completed | Good/s | p95 first text (ms) |
+| --- | --- | --- | --- | --- |
+| [Shared burst 8/s](benchmarks/cache_workload_shared_qwen3_int4_m4.json) | 49 → 60 / 96 | 96 → 96 | 4.99 → 6.15 | 876 → 818 |
+| [Shared Poisson 8/s](benchmarks/cache_workload_shared_qwen3_int4_m4.json) | 96 → 96 / 96 | 96 → 96 | 7.38 → 7.40 | 209 → 206 |
+| [Unique burst 8/s](benchmarks/cache_workload_unique_qwen3_int4_m4.json) | 40 → 35 / 96 | 96 → 96 | 3.65 → 3.21 | 1158 → 1194 |
+| [Shared burst 16/s with admission and adaptive rows](benchmarks/cache_workload_pressure_qwen3_int4_m4.json) | 43 → 56 / 96 | 44 → 66 | 8.66 → 11.32 | 436 → 618 |
+
+In the shared burst at 8/s both arms reused 3,840 tokens across 48 hits.
+Median first text for shared requests fell from 468 to 149 ms, while
+unique requests rose from 432 to 530 ms. Shared successes rose from 25
+to 41 and unique successes fell from 24 to 19. Output throughput changed
+from 77.16 to 78.66 tokens/s. The all-unique control had zero discounts
+and lower goodput. These short measurements cannot separate probe overhead
+from timing variation.
+
+With enforced admission and adaptive rows, HTTP 429 counts fell from 52
+to 30 but p95 first text rose. The completed populations differ. All
+326 paired completions across the four workloads matched by output hash.
+These benchmarks measure device reuse. CPU and disk estimates have
+correctness tests only. Keep this opt-in and check cold-request latency.
+
+```sh
+python examples/benchmark_workload.py --offline --cache-trace shared --patterns burst poisson
+python examples/benchmark_workload.py --offline --cache-trace unique --patterns burst
+python examples/benchmark_workload.py --offline --cache-trace shared --patterns burst \
+  --mode enforce --adaptive-min-rows 2 --rate 16
+```
