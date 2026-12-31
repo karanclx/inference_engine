@@ -54,6 +54,10 @@ class _Scheduler:
             for name in ("promotions", "first", "first_misses", "gaps", "gap_misses", "reductions"):
                 yield CounterMetricFamily("inference_slo_" + name, "SLO scheduler " + name,
                                           value=getattr(slo, name))
+            if hasattr(slo, "discounts"):
+                yield CounterMetricFamily("inference_cache_rank_discounts",
+                                          "Scheduler rank discounts including repeated queue scans.",
+                                          value=slo.discounts)
             if hasattr(slo, "started_by_class"):
                 for name, counts in (("first", slo.started_by_class), ("first_misses", slo.missed_by_class)):
                     family = CounterMetricFamily("inference_workload_" + name, "Model first-token " + name,
