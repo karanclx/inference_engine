@@ -50,6 +50,34 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         self.runner = make_runner()
         self.registry = ModelRegistry([ModelSpec("chat", "local", "tiny", 8)])
 
+    async def test_isolated_calibration_and_paged_execution(self):
+        from inference_engine.calibration import calibrate
+
+        costs = await asyncio.to_thread(calibrate, self.runner, capacity=64, page=4, batch=2,
+                                        step=8, attention="torch", cpu=True, disk=True)
+        for value in (costs.startup_ms, costs.lookup_ms, costs.host_ms, costs.disk_ms,
+                      costs.decode[2][8], costs.prefill[1][16]):
+            self.assertGreater(value, 0)
+        options = dict(page_size=4, max_step_tokens=8, max_batch_tokens=64, max_batch_size=2,
+                       prefix_cache=True, schedule_policy="cache-workload", admission_control="shadow")
+        provider = ContinuousBatchProvider(self.runner, scheduling_cost=costs, **options)
+        self.assertFalse(provider.pool.prefix.edges)
+        engine = self.engine(provider)
+        req = InferenceRequest("chat", "a b c a b c a b c", 4)
+        expected = "".join(t.text for t in self.runner.tokens(req.prompt, 4))
+        for _ in range(2):
+            result = await engine.infer(req)
+            self.assertEqual(result.output, expected)
+        await provider._worker
+        self.assertEqual(provider.pool.prefix.hits, 1)
+        self.assertEqual(provider.pool.available, provider.pool.count)
+        self.assertFalse(provider.admission.live)
+        self.assertEqual(sum(provider.admission.class_counts.values()), 2)
+        with self.assertRaises(ValueError):
+            ContinuousBatchProvider(self.runner, scheduling_cost=costs, **(options | {"page_size": 2}))
+        with self.assertRaises(ValueError):
+            calibrate(self.runner, capacity=64, page=0, batch=2, step=8, attention="torch")
+
     async def test_plan_replay_observes_token_steps_and_releases_pages(self):
         from inference_engine.execution_plan import Plan
         from inference_engine.execution_tuning import replay
