@@ -21,13 +21,17 @@ class PagePool:
         if (type(page_size) is not int or page_size < 1 or type(capacity) is not int
                 or capacity < page_size or capacity % page_size):
             raise ValueError("KV budget must be a positive multiple of a positive page size")
-        if attention not in ("torch", "sdpa", "metal", "metal-decode"):
+        if attention not in ("torch", "sdpa", "triton", "metal", "metal-decode"):
             raise ValueError("unknown paged attention backend")
         self.attention = attention
         weight = model.embed_tokens.weight
         self.activation_dtype = weight.dtype
         self.kv_cache_dtype = kv_cache_dtype
         dtype = cache_dtype(kv_cache_dtype, weight.dtype)
+        if attention == "triton":
+            from inference_engine.triton_attention import check_backend
+
+            check_backend(weight, model.config.head_dim)
         if attention.startswith("metal"):
             from inference_engine.metal_attention import shaders
 
@@ -129,6 +133,7 @@ class PagedLayer:
     allow_flash_prefill: bool = False
     ring_prefill: bool = False
     use_sdpa: bool = False
+    triton: Callable | None = None
 
     def append_window(self, key, value):
         # Preserve earlier context before writing a chunk that can wrap
@@ -283,13 +288,20 @@ class PagedKVCache:
             self._pending = ends
             return [PagedLayer(x, slots, gather, (), previous, scales=scale,
                                allow_flash_prefill=self.pool.attention.startswith("metal"),
-                               use_sdpa=self.pool.attention == "sdpa", ring_prefill=True)
+                               use_sdpa=self.pool.attention in ("sdpa", "triton"), ring_prefill=True)
                     for x, scale in zip(self.pool.layers, self.pool.scales, strict=True)]
 
         # During one-token decode, paired K/V slots may be read in physical
         # order. RoPE already encodes absolute positions before the write.
         visible = [min(end, ring) for end in ends] if ring else ends
         windows = (None,) * len(self.pool.layers) if ring else self.pool.windows
+        if decode and self.pool.attention == "triton":
+            from inference_engine.triton_attention import TritonPlan
+
+            plans = {w: TritonPlan(self.tables, visible, size, device, w) for w in set(windows)}
+            self._pending = ends
+            return [PagedLayer(x, slots, gather, (), None, scales=scale, triton=plans[w])
+                    for x, scale, w in zip(self.pool.layers, self.pool.scales, windows, strict=True)]
         if self.pool.attention == "metal" or (decode and self.pool.attention == "metal-decode"):
             from inference_engine.metal_attention import MetalPlan
 
@@ -311,7 +323,7 @@ class PagedKVCache:
         self._pending = ends
         return [PagedLayer(x, slots, gather, tiles[w], context, scales=scale,
                            allow_flash_prefill=self.pool.attention == "metal-decode",
-                           use_sdpa=self.pool.attention == "sdpa")
+                           use_sdpa=self.pool.attention in ("sdpa", "triton"))
                 for x, scale, w in zip(self.pool.layers, self.pool.scales, windows, strict=True)]
 
     def commit(self, end):
