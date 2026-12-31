@@ -66,6 +66,31 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(stats["ttft_ms"], 0)
         self.assertGreater(stats["itl_ms"], 0)
 
+    async def test_cache_workload_disk_estimate_and_restore(self):
+        from types import SimpleNamespace
+
+        provider = ContinuousBatchProvider(
+            self.runner, page_size=4, max_batch_tokens=12, max_batch_size=1, wait_ms=0,
+            prefix_cache=True, cpu_kv_tokens=8, disk_kv_tokens=24, schedule_policy="cache-workload")
+        host = provider.pool.host
+        self.addCleanup(host.close)
+        engine = self.engine(provider)
+        prompt = " ".join(["a"] * 9)
+        request = InferenceRequest("chat", prompt, 2)
+        row = SimpleNamespace(ids=self.runner.tokenizer.encode(prompt), adapter=None)
+        first = await engine.infer(request)
+        await provider._worker
+        self.assertEqual(provider.slo.prompt_work(row), 2)
+        await engine.infer(InferenceRequest("chat", " ".join(["b"] * 9), 2))
+        await provider._worker
+        self.assertEqual(provider.slo.prompt_work(row), 8)
+        self.assertEqual(host.disk.hits, 0)
+        restored = await engine.infer(request)
+        await provider._worker
+        self.assertEqual(restored.output, first.output)
+        self.assertEqual(host.disk.hits, 1)
+        self.assertEqual(provider.pool.available, provider.pool.count)
+
     async def test_waiting_job_prefetch_in_both_scheduler_loops(self):
         for step in (None, 3):
             provider = ContinuousBatchProvider(
@@ -623,10 +648,16 @@ class LongestPrefixTests(PrefixBatchTests):
             ContinuousBatchProvider(self.runner, schedule_policy="unknown")
 
     async def test_queued_hit_runs_before_miss(self):
+        for policy in ("lpm", "cache-workload"):
+            with self.subTest(policy=policy):
+                await self.check_queued_hit(policy)
+
+    async def check_queued_hit(self, policy):
         for budget, preempt in [(None, False), (3, False), (3, True)]:
             provider = ContinuousBatchProvider(
                 self.runner, max_batch_size=1, wait_ms=0, page_size=2, max_batch_tokens=16,
-                prefix_cache=True, schedule_policy="lpm", max_step_tokens=budget, preempt=preempt,
+                prefix_cache=True, schedule_policy=policy, max_step_tokens=budget, preempt=preempt,
+                admission_control="shadow" if policy == "cache-workload" else "off",
             )
             engine = InferenceEngine(self.registry, {"local": provider})
             warm = InferenceRequest("chat", "a b c a b", max_tokens=2)
@@ -642,10 +673,17 @@ class LongestPrefixTests(PrefixBatchTests):
                     while len(provider._pending) < len(tasks):
                         provider._changed.clear()
                         await provider._changed.wait()
+                for job in provider._pending:
+                    job.started = provider._pending[-1].started
                 provider._worker = asyncio.create_task(provider._drain())
                 miss, hit = await asyncio.gather(*tasks)
                 await provider._worker
-            self.assertEqual(provider.prefix_promotions, 1)
+            if provider.slo:
+                self.assertEqual(provider.slo.promotions, 1)
+                self.assertGreater(provider.slo.discounts, 0)
+                self.assertFalse(provider.admission.live)
+            else:
+                self.assertEqual(provider.prefix_promotions, 1)
             self.assertEqual(provider.pool.prefix.hits, 1)
             self.assertEqual(hit.output, expected.output)
             self.assertEqual(miss.request_id, cold.request_id)
