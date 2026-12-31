@@ -19,17 +19,27 @@ class Work:
     estimate: float
     target: float
     reason: str | None
+    context: int = 0
+    prompt_ms: float | None = None
+    label: str | None = None
+    raw_ms: float = 0.0
+    spent_ms: float = 0.0
+    cached: bool = False
 
 
 class Admission:
     """Predict queue delay with a virtual decode clock and serialized prefill."""
 
-    def __init__(self, mode, pool, batch, step, targets, *, kv_waves=2.0, min_success=.8):
+    def __init__(self, mode, pool, batch, step, targets, *, kv_waves=2.0, min_success=.8, costs=None):
         if mode not in ("shadow", "enforce"):
             raise ValueError("admission mode must be shadow or enforce")
         if not isfinite(kv_waves) or kv_waves < 1 or not 0 < min_success <= 1:
             raise ValueError("use KV waves >= 1 and a success fraction in (0, 1]")
         self.mode = mode
+        self.costs = costs
+        self.prefill_scale = {False: 1.0, True: 1.0}
+        self.class_errors = Counter()
+        self.class_counts = Counter()
         self.pool = pool
         self.batch = batch
         self.step = step
@@ -77,18 +87,26 @@ class Admission:
         # another request must finish to free a slot or enough physical pages.
         releases = []
         ticks = reserved = 0
-        prompt_ms = 0.0
+        prompt_ms = decode_ms = 0.0
+
+        def advance():
+            end, freed, _ = releases[0]
+            rate = self.decode_ms
+            if self.costs and end > ticks:
+                context = max(start + end for _, _, start in releases)
+                rate = self.costs.forward(self.costs.decode, len(releases), context)
+            heappop(releases)
+            return end, reserved - freed, decode_ms + (end - ticks) * rate
+
         for work in self.live.values() if ahead is None else ahead:
             while releases and (len(releases) >= self.batch or reserved + work.pages > self.pool.count):
-                ticks, freed = heappop(releases)
-                reserved -= freed
-            prompt_ms += self._prefill(work.prompt)
-            heappush(releases, (ticks + work.decode, work.pages))
+                ticks, reserved, decode_ms = advance()
+            prompt_ms += work.prompt_ms if work.prompt_ms is not None else self._prefill(work.prompt)
+            heappush(releases, (ticks + work.decode, work.pages, work.context - ticks))
             reserved += work.pages
         while releases and (len(releases) >= self.batch or reserved + pages > self.pool.count):
-            ticks, freed = heappop(releases)
-            reserved -= freed
-        return prompt_ms + ticks * self.decode_ms
+            ticks, reserved, decode_ms = advance()
+        return prompt_ms + decode_ms
 
     def consider(self, job, pending=(), policy=None):
         row = job.row
@@ -98,8 +116,14 @@ class Admission:
         elapsed = max(0.0, (perf_counter() - job.started) * 1000)
         wait = self.forecast(pages, self.ahead(job, pending, policy))
         estimate = getattr(policy, "prompt_work", None)
-        prompt_work = estimate(row) if estimate else length
-        prediction = elapsed + wait + self._prefill(prompt_work)
+        raw_ms, cached = 0.0, False
+        if self.costs:
+            prompt_work, raw_ms = policy.estimate(row)
+            cached = prompt_work < length
+            measured = raw_ms * self.prefill_scale[cached]
+        else:
+            prompt_work, measured = estimate(row) if estimate else length, None
+        prediction = elapsed + wait + (measured if measured is not None else self._prefill(prompt_work))
         tier = "short" if length + row.limit <= self.targets.short_tokens else "bulk"
         errors = self.residuals[tier]
         margin = 0.0
@@ -122,7 +146,9 @@ class Admission:
                 raise AdmissionRejected(reason, max(1, ceil(wait / 1000)))
         else:
             self.decisions["accept", "ok"] += 1
-        self.live[job] = Work(pages, prompt_work, row.limit - 1, prediction, target, reason)
+        label = policy.classify(row) if hasattr(policy, "classify") else None
+        self.live[job] = Work(pages, prompt_work, row.limit - 1, prediction, target, reason,
+                              length, measured, label, raw_ms=raw_ms, cached=cached)
 
     def release(self, job):
         self.live.pop(job, None)
@@ -135,6 +161,9 @@ class Admission:
             self.prefill_ms = .8 * self.prefill_ms + .2 * min(sample, 4 * self.prefill_ms)
             if len(jobs) == 1 and jobs[0] in self.live:
                 work = self.live[jobs[0]]
+                work.spent_ms += elapsed_ms
+                if work.prompt_ms is not None and work.prompt:
+                    work.prompt_ms *= max(0, 1 - prefill_tokens / work.prompt)
                 work.prompt = max(0, work.prompt - prefill_tokens)
         else:
             self.decode_ms = .8 * self.decode_ms + .2 * min(max(.01, elapsed_ms), 4 * self.decode_ms)
@@ -146,15 +175,25 @@ class Admission:
             if not work or not job.active or result is None or isinstance(result, Exception):
                 continue
             if job.last_token is None:
+                # Account for dispatch and actual chunking. Never train on
+                # queue delay, a cancelled row or an entire shared batch.
+                if work.raw_ms and work.spent_ms:
+                    ratio = min(2.0, max(.5, work.spent_ms / work.raw_ms))
+                    self.prefill_scale[work.cached] = .75 * self.prefill_scale[work.cached] + .25 * ratio
                 actual = (now - job.started) * 1000
                 error = actual - work.estimate
                 tier = "short" if len(job.row.ids) + job.row.limit <= self.targets.short_tokens else "bulk"
                 self.residuals[tier].append(error)
                 self.predictions += 1
                 self.absolute_error_ms += abs(error)
+                if work.label:
+                    self.class_counts[work.label] += 1
+                    self.class_errors[work.label] += abs(error)
                 self.misses += actual > work.target
                 if work.reason:
                     self.shadow_hits += actual <= work.target
                     self.shadow_misses += actual > work.target
+            work.context = len(job.row.ids) + result.completion_tokens - 1
+            work.prompt_ms = None
             work.prompt = 0
             work.decode = max(0, job.row.limit - result.completion_tokens)
