@@ -22,7 +22,8 @@ python examples/pytorch.py --scratch --preallocate "The first five prime numbers
 
 The first run downloads [SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M).
 Add `--offline` to reuse cached weights. CPU is the default. Use `--device mps`
-on Apple Silicon or `--device cuda` with a CUDA-enabled PyTorch build.
+on Apple Silicon or `--device cuda:0` with a CUDA-enabled PyTorch build.
+`--device auto` tries CUDA, MPS, then CPU. Each process uses one device.
 
 With `--scratch`, Transformers supplies the tokenizer and this project runs
 the decoder. Omit the flag to run the Hugging Face model instead. The custom
@@ -45,6 +46,19 @@ with generated weights and no model download.
 python -m pip install -e '.[pytorch,server,client]'
 inference-serve --offline --device mps --precision fp16 --attention metal-decode
 ```
+
+On NVIDIA, verify that PyTorch sees the GPU, then run the paged server or
+[compare attention backends](NOTES.md#64-cuda-execution-and-gpu-portability).
+
+```sh
+python -c "import torch; print(torch.cuda.get_device_name(0))"
+inference-serve --model Qwen/Qwen3-0.6B --device cuda:0 --precision fp16 --fuse-projections
+# Run separately with the server stopped
+python examples/benchmark_portability.py --device cuda:0
+```
+
+The server selects PyTorch SDPA on CUDA. Use `--attention torch` to
+reproduce the previous path. CPU and MPS keep their original defaults.
 
 For [dense Qwen3](NOTES.md#34-native-qwen3), use the same server with
 128-wide Metal attention. The first run downloads the model and tokenizer.
