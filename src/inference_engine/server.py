@@ -45,7 +45,7 @@ def arguments(argv=None):
     parser.add_argument("--fuse-projections", action="store_true",
                         help="pack QKV and gate/up once in the native decoder")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
-    parser.add_argument("--attention", choices=("auto", "torch", "sdpa", "metal", "metal-decode"),
+    parser.add_argument("--attention", choices=("auto", "torch", "sdpa", "triton", "metal", "metal-decode"),
                         default="auto", help="auto selects SDPA on CUDA and torch elsewhere")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--batch-tokens", type=int, default=4096)
@@ -127,6 +127,8 @@ def arguments(argv=None):
         parser.error("INT8 KV cache requires a model")
     if args.awq_scales and (args.echo or args.precision != "int4"):
         parser.error("--awq-scales requires a model and --precision int4")
+    if args.attention == "triton" and (args.echo or not args.device.startswith("cuda")):
+        parser.error("Triton requires a native decoder on NVIDIA CUDA")
     if args.attention.startswith("metal") and args.device != "mps":
         parser.error("Metal attention requires MPS")
     try:
