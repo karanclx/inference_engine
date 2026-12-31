@@ -10,6 +10,7 @@ from inference_engine.providers.admission import Admission
 from inference_engine.providers.batched import DynamicBatchProvider
 from inference_engine.providers.chunked import run_budgeted
 from inference_engine.providers.prefix_policy import prioritize
+from inference_engine.providers.concurrency import AdaptiveConcurrency
 from inference_engine.providers.slo_policy import SLOPolicy
 from inference_engine.slo import Targets
 
@@ -28,7 +29,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         async_kv=False, offload_policy="always", min_spill_tokens=0,
         disk_kv_tokens=0, disk_kv_dir=None, async_disk=False, kv_prefetch=False,
         persist_kv=False, slo_targets=None, admission_control="off", admission_kv_waves=2.0,
-        admission_min_success=.8, **options
+        admission_min_success=.8, adaptive_min_rows=None, **options
     ):
         super().__init__(runner, **options)
         if page_size is None and (
@@ -61,6 +62,12 @@ class ContinuousBatchProvider(DynamicBatchProvider):
             self.max_batch_size = min(self.max_batch_size, max_step_tokens)
         if type(preempt) is not bool or (preempt and max_step_tokens is None):
             raise ValueError("preempt must be a boolean and requires max_step_tokens when enabled")
+        self.concurrency = None
+        if adaptive_min_rows is not None:
+            if not self.slo:
+                raise ValueError("adaptive concurrency requires SLO scheduling")
+            self.concurrency = AdaptiveConcurrency(
+                self.max_batch_size, adaptive_min_rows, self.slo.targets.gap_ms)
         self.preempt = preempt
         self.preemptions = self.resumptions = self.recomputed_tokens = 0
         self.prefill_restarts = 0
@@ -89,22 +96,29 @@ class ContinuousBatchProvider(DynamicBatchProvider):
             return super()._fits_kv(tokens)
         return self.pool.pages(tokens) <= self.pool.count
 
+    @property
+    def row_limit(self):
+        return self.concurrency.limit if self.concurrency else self.max_batch_size
+
     def _page_count(self, rows):
+        slots = self.row_limit - len(rows)
+        if slots <= 0:
+            return 0
         # Optimistic scheduling checks actual decode growth before each write.
         def cost(row):
             return self.pool.pages(len(row.ids) + (0 if self.preempt else row.limit - 1))
 
         available = self.pool.count - sum(cost(row) for row in rows)
         if self.slo:
-            self.slo.admit(self._pending, self.max_batch_size - len(rows), available, cost)
+            self.slo.admit(self._pending, slots, available, cost)
         if self.schedule_policy == "lpm":
             self.prefix_promotions += prioritize(
-                self._pending, self.max_batch_size - len(rows), available, cost, self.pool.prefix
+                self._pending, slots, available, cost, self.pool.prefix
             )
         count = 0
         for job in self._pending:
             available -= cost(job.row)
-            if available < 0 or len(rows) + count == self.max_batch_size:
+            if available < 0 or count >= slots:
                 break
             count += 1
         return count
@@ -113,8 +127,8 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         return super()._size() if self.pool is None else self._page_count([])
 
     def _refill_count(self, batch, live):
-        slots = self.max_batch_size - len(live)
-        if not slots or not self._pending:
+        slots = self.row_limit - len(live)
+        if slots <= 0 or not self._pending:
             return 0
         if self.pool is not None:
             return self._page_count([batch.rows[i] for i in live])
@@ -148,7 +162,13 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         if self.admission:
             self.admission.observe(jobs, steps)
         if self.slo:
-            self.slo.observe(jobs, steps)
+            gap = self.slo.observe(jobs, steps)
+            if self.concurrency and gap:
+                self.concurrency.observe(
+                    gap=gap, width=len(jobs), queued=bool(self._pending),
+                    available=self.pool.available, pages=self.pool.count, preemptions=self.preemptions)
+                if self.admission:
+                    self.admission.batch = self.row_limit
         super()._publish(jobs, steps)
         if self.admission:
             for job in jobs:
