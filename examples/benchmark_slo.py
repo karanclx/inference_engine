@@ -16,11 +16,11 @@ from inference_engine.slo import add_targets, targets
 from inference_engine.torch_runner import TorchRunner
 
 
-async def trial(runner, policy, traffic, args, *, admission="off"):
+async def trial(runner, policy, traffic, args, *, admission="off", adaptive_min_rows=None):
     provider = ContinuousBatchProvider(
         runner, max_batch_size=args.batch, max_batch_tokens=args.capacity,
         page_size=16, attention="metal-decode", max_step_tokens=args.step,
-        schedule_policy=policy, slo_targets=targets(args), admission_control=admission)
+        schedule_policy=policy, adaptive_min_rows=adaptive_min_rows, slo_targets=targets(args), admission_control=admission)
     model = ModelSpec("local", "local", runner.name, 128)
     engine = InferenceEngine(ModelRegistry([model]), {"local": provider},
                              max_concurrency=args.slots, max_queue_size=args.queue)
@@ -43,6 +43,9 @@ async def trial(runner, policy, traffic, args, *, admission="off"):
     summary.update(peak_pages=provider.pool.peak_pages, chunks=provider.partial_prefills,
                    promotions=provider.slo.promotions if provider.slo else 0,
                    reductions=provider.slo.reductions if provider.slo else 0)
+    if control := provider.concurrency:
+        summary["concurrency"] = dict(ceiling=control.ceiling, floor=control.floor, final=control.limit,
+                                      lowest=control.lowest, windows=control.windows, changes=dict(control.changes))
     if gate := provider.admission:
         if gate.live:
             raise AssertionError("leaked admission state")
