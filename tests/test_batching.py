@@ -482,6 +482,44 @@ class PrefixBatchTests(ContinuousTests):
             ContinuousBatchProvider(self.runner, prefix_cache=True)
 
 
+class SLOTests(PagedContinuousTests):
+    """Run the existing paged refill and cancellation checks with deadline admission."""
+
+    def setUp(self):
+        super().setUp()
+        self.provider = ContinuousBatchProvider(
+            self.runner, max_batch_size=2, wait_ms=25, page_size=2,
+            max_batch_tokens=64, schedule_policy="slo",
+        )
+        self.engine = InferenceEngine(self.registry, {"local": self.provider})
+
+    async def test_short_request_overtakes_queued_bulk(self):
+        from inference_engine.slo import Targets
+
+        for step in (None, 3):
+            provider = ContinuousBatchProvider(
+                self.runner, max_batch_size=1, wait_ms=0, page_size=2, max_batch_tokens=16,
+                schedule_policy="slo", max_step_tokens=step, slo_targets=Targets(4, 1000, 5000, 100),
+            )
+            engine = InferenceEngine(self.registry, {"local": provider})
+            provider._worker = asyncio.current_task()
+            tasks = []
+            async with asyncio.timeout(5):
+                for prompt in ("a b c a b", "a"):
+                    tasks.append(asyncio.create_task(engine.infer(InferenceRequest("chat", prompt, 2))))
+                    while len(provider._pending) < len(tasks):
+                        provider._changed.clear()
+                        await provider._changed.wait()
+                provider._worker = asyncio.create_task(provider._drain())
+                bulk, short = await asyncio.gather(*tasks)
+                await provider._worker
+            self.assertEqual(provider.slo.promotions, 1)
+            self.assertEqual(provider.slo.first, 2)
+            self.assertEqual(short.usage["prompt_tokens"], 1)
+            self.assertEqual(bulk.usage["prompt_tokens"], 5)
+            self.assertEqual(provider.pool.available, provider.pool.count)
+
+
 class LongestPrefixTests(PrefixBatchTests):
     """Run refill, cancellation, failure and cache checks with LPM enabled."""
 
