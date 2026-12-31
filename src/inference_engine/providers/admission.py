@@ -97,7 +97,9 @@ class Admission:
         target = self.targets.first(length, row.limit)
         elapsed = max(0.0, (perf_counter() - job.started) * 1000)
         wait = self.forecast(pages, self.ahead(job, pending, policy))
-        prediction = elapsed + wait + self._prefill(length)
+        estimate = getattr(policy, "prompt_work", None)
+        prompt_work = estimate(row) if estimate else length
+        prediction = elapsed + wait + self._prefill(prompt_work)
         tier = "short" if length + row.limit <= self.targets.short_tokens else "bulk"
         errors = self.residuals[tier]
         margin = 0.0
@@ -120,7 +122,7 @@ class Admission:
                 raise AdmissionRejected(reason, max(1, ceil(wait / 1000)))
         else:
             self.decisions["accept", "ok"] += 1
-        self.live[job] = Work(pages, length, row.limit - 1, prediction, target, reason)
+        self.live[job] = Work(pages, prompt_work, row.limit - 1, prediction, target, reason)
 
     def release(self, job):
         self.live.pop(job, None)
