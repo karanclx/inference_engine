@@ -31,7 +31,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         async_kv=False, offload_policy="always", min_spill_tokens=0,
         disk_kv_tokens=0, disk_kv_dir=None, async_disk=False, kv_prefetch=False,
         persist_kv=False, slo_targets=None, admission_control="off", admission_kv_waves=2.0,
-        admission_min_success=.8, adaptive_min_rows=None, **options
+        admission_min_success=.8, adaptive_min_rows=None, scheduling_cost=None, **options
     ):
         super().__init__(runner, **options)
         if page_size is None and (
@@ -55,6 +55,10 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         policy = {"slo": SLOPolicy, "workload": WorkloadPolicy, "cache-workload": CacheWorkloadPolicy}.get(schedule_policy)
         if policy and page_size is None:
             raise ValueError("SLO scheduling requires paging")
+        if scheduling_cost and (policy is not CacheWorkloadPolicy or scheduling_cost.page != page_size
+                                or scheduling_cost.step != max_step_tokens):
+            raise ValueError("calibration requires matching cache-workload page and step settings")
+        self.scheduling_cost = scheduling_cost
         self.schedule_policy = schedule_policy
         self.prefix_promotions = 0
         if max_step_tokens is not None:
@@ -85,7 +89,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
             min_spill_tokens=min_spill_tokens, disk_kv_tokens=disk_kv_tokens, disk_kv_dir=disk_kv_dir,
         )
         if policy is CacheWorkloadPolicy:
-            self.slo = policy(targets, max_step_tokens, self.pool)
+            self.slo = policy(targets, max_step_tokens, self.pool, scheduling_cost)
         else:
             self.slo = policy(targets, max_step_tokens) if policy else None
         if admission_control != "off":
@@ -93,7 +97,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
                 raise ValueError("predictive admission requires SLO scheduling")
             self.admission = Admission(admission_control, self.pool, self.max_batch_size,
                                        max_step_tokens, self.slo.targets, kv_waves=admission_kv_waves,
-                                       min_success=admission_min_success)
+                                       min_success=admission_min_success, costs=scheduling_cost)
         self.repacked_tokens = 0
         self.refilled_rows = 0
         self.forward_sizes = Counter()
