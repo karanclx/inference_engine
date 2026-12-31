@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 from random import Random
 from statistics import median
@@ -65,10 +65,18 @@ def prefix_trace(trace, shared, seed):
 async def main(args):
     runner = TorchRunner.load(args.model, device="mps", precision="int4", scratch=True,
                               fuse_projections=True, preallocate=True, local_files_only=args.offline)
+    costs = None
+    if args.calibrate:
+        from inference_engine.calibration import calibrate
+
+        costs = calibrate(runner, capacity=args.capacity, page=16, batch=args.batch,
+                          step=args.step, attention="metal-decode")
     policy = WorkloadPolicy(targets(args), args.step)
     results = {}
     for pattern in args.patterns:
         samples = {"workload": [], "cache-workload": []} if args.cache_trace else {"slo": [], "workload": []}
+        if costs:
+            samples = {"cache-workload": [], "calibrated": []}
         checks = []
         for i in range(args.repeats + 1):
             trace = workload(args.requests if i else 6, args.rate, pattern, args.seed + i,
@@ -82,9 +90,10 @@ async def main(args):
                 trace = mixed(trace, args.seed + i)
             rows = {}
             for name in (list(samples) if i % 2 else list(reversed(samples))):
-                report = await trial(runner, name, trace, args, admission=args.mode,
+                report = await trial(runner, "cache-workload" if costs else name, trace, args, admission=args.mode,
+                                     scheduling_cost=costs if name == "calibrated" else None,
                                      adaptive_min_rows=args.adaptive_min_rows,
-                                     prefix_cache=bool(args.cache_trace), prime=prime)
+                                     prefix_cache=bool(args.cache_trace or costs), prime=prime)
                 rows[name] = report["rows"]
                 if i:
                     summary = report["summary"]
@@ -108,7 +117,7 @@ async def main(args):
                    for name, trials in samples.items()}
         results[pattern] = dict(medians=medians, trials=samples, output_checks=checks)
     print(json.dumps(dict(config=vars(args), gpu=torch.backends.mps.get_name(),
-                          torch=str(torch.__version__), results=results), indent=2, allow_nan=False))
+                          torch=str(torch.__version__), calibration=asdict(costs) if costs else None, results=results), indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":
@@ -118,6 +127,8 @@ if __name__ == "__main__":
                         default=["poisson", "burst"])
     parser.add_argument("--mode", choices=("off", "shadow", "enforce"), default="off")
     parser.add_argument("--adaptive-min-rows", type=int)
+    parser.add_argument("--calibrate", action="store_true",
+                        help="pair cache-workload with and without startup calibration")
     traces = parser.add_mutually_exclusive_group()
     traces.add_argument("--cache-trace", choices=("shared", "unique"),
                         help="compare workload vs cache-workload with prefix caching on both")
