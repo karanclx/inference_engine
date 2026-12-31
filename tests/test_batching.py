@@ -78,6 +78,29 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             calibrate(self.runner, capacity=64, page=0, batch=2, step=8, attention="torch")
 
+    async def test_simulated_admission_preserves_tokens_and_releases_pages(self):
+        from inference_engine.scheduling_cost import SchedulingCost
+
+        costs = SchedulingCost(4, 8, {1: {8: 5}, 2: {8: 8}}, {1: {8: 2}, 2: {8: 3}})
+        options = dict(page_size=4, max_step_tokens=8, max_batch_tokens=64, max_batch_size=2,
+                       prefix_cache=True, schedule_policy="cache-workload", admission_control="shadow",
+                       scheduling_cost=costs, simulate_batches=True)
+        for invalid in (dict(preempt=True), dict(admission_control="off"), dict(scheduling_cost=None)):
+            with self.assertRaises(ValueError):
+                ContinuousBatchProvider(self.runner, **(options | invalid))
+        provider = ContinuousBatchProvider(self.runner, **options)
+        engine = self.engine(provider)
+        prompts = ["a b", "c", "a b c a b c a b c a", "a b c a b c a b c b"] * 3
+        async with asyncio.timeout(10):
+            results = await asyncio.gather(*(engine.infer(InferenceRequest("chat", x, 5)) for x in prompts))
+            await provider._worker
+        for prompt, result in zip(prompts, results, strict=True):
+            self.assertEqual(result.output, "".join(t.text for t in self.runner.tokens(prompt, 5)))
+        self.assertEqual(provider.admission.simulator.calls, len(prompts))
+        self.assertEqual(provider.admission.simulator.fallbacks, 0)
+        self.assertEqual(provider.pool.available, provider.pool.count)
+        self.assertFalse(provider.admission.live)
+
     async def test_plan_replay_observes_token_steps_and_releases_pages(self):
         from inference_engine.execution_plan import Plan
         from inference_engine.execution_tuning import replay
