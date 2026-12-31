@@ -6,13 +6,13 @@ from .workload import WorkloadPolicy
 
 
 class CacheWorkloadPolicy(WorkloadPolicy):
-    def __init__(self, targets, step, pool):
+    def __init__(self, targets, step, pool, costs=None):
         super().__init__(targets, step)
         self.pool = pool
+        self.costs = costs
         self.discounts = 0
 
-    def prompt_work(self, row):
-        """Estimate prefill in cold-token equivalents from read-only trie probes."""
+    def _tiers(self, row):
         ids, adapter = row.ids, row.adapter
         prefix = self.pool.prefix
         device = prefix.local_tokens(ids, adapter)
@@ -27,12 +27,29 @@ class CacheWorkloadPolicy(WorkloadPolicy):
                 capacity = resident + max(0, host.available - pinned_idle) * prefix.size
                 staged = min(capacity, host.disk.prefix.local_tokens(ids, adapter))
                 disk = max(0, staged - max(device, resident))
+        return device, cpu, disk, max(0, device - resident) if disk else 0
+
+    def estimate(self, row):
+        device, cpu, disk, backfill = self._tiers(row)
+        cached = device + cpu + disk
+        suffix = len(row.ids) - cached
+        return suffix, self.costs.prompt(suffix, cached, cpu, disk, backfill)
+
+    def prompt_work(self, row):
+        """Estimate prefill in cold-token equivalents from read-only trie probes."""
+        if self.costs:
+            length = len(row.ids)
+            suffix, ms = self.estimate(row)
+            if suffix == length:
+                return length
+            return min(length, ceil(length * ms / self.costs.prompt(length)))
+        device, cpu, disk, backfill = self._tiers(row)
         # Retain a context-length charge even for device hits. For a disk
         # restore, the CPU path must also be backfilled up to the device hit.
-        work = len(ids) - device - cpu - disk + device / 16 + cpu / 2 + disk * 7 / 8
+        work = len(row.ids) - device - cpu - disk + device / 16 + cpu / 2 + disk * 7 / 8
         if disk:
-            work += max(0, device - resident) * 3 / 8
-        return min(len(ids), ceil(work))
+            work += backfill * 3 / 8
+        return min(len(row.ids), ceil(work))
 
     def priority(self, job, now):
         rank = super().priority(job, now)
