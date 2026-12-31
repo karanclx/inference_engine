@@ -12,6 +12,7 @@ from inference_engine.providers.chunked import run_budgeted
 from inference_engine.providers.prefix_policy import prioritize
 from inference_engine.providers.concurrency import AdaptiveConcurrency
 from inference_engine.providers.slo_policy import SLOPolicy
+from inference_engine.providers.workload import WorkloadPolicy
 from inference_engine.slo import Targets
 
 
@@ -46,20 +47,21 @@ class ContinuousBatchProvider(DynamicBatchProvider):
             raise ValueError("CPU KV offload requires prefix caching or preemption")
         if prefix_cache and page_size is None:
             raise ValueError("prefix caching requires a page size")
-        if schedule_policy not in ("fifo", "lpm", "slo"):
-            raise ValueError("schedule_policy must be fifo, lpm or slo")
+        if schedule_policy not in ("fifo", "lpm", "slo", "workload"):
+            raise ValueError("schedule_policy must be fifo, lpm, slo or workload")
         if schedule_policy == "lpm" and not prefix_cache:
             raise ValueError("lpm scheduling requires prefix caching")
-        if schedule_policy == "slo" and page_size is None:
+        policy = {"slo": SLOPolicy, "workload": WorkloadPolicy}.get(schedule_policy)
+        if policy and page_size is None:
             raise ValueError("SLO scheduling requires paging")
         self.schedule_policy = schedule_policy
-        self.slo = SLOPolicy(slo_targets or Targets(), max_step_tokens) if schedule_policy == "slo" else None
         self.prefix_promotions = 0
         if max_step_tokens is not None:
             if page_size is None or type(max_step_tokens) is not int or max_step_tokens < 1:
                 raise ValueError("max_step_tokens requires paging and a positive integer")
             # Leave room for at least one token per admitted row.
             self.max_batch_size = min(self.max_batch_size, max_step_tokens)
+        self.slo = policy(slo_targets or Targets(), max_step_tokens) if policy else None
         if type(preempt) is not bool or (preempt and max_step_tokens is None):
             raise ValueError("preempt must be a boolean and requires max_step_tokens when enabled")
         self.concurrency = None
