@@ -73,6 +73,10 @@ async def run_budgeted(provider, jobs):
                 budget = provider.max_step_tokens - used
                 if provider.slo and decode:
                     budget = min(budget, provider.slo.budget)
+                    if provider.scheduling_cost:
+                        budget = provider.scheduling_cost.budget(
+                            budget, n, max(decode.prefix_length(i) for i in range(n)),
+                            provider.slo.targets.gap_ms, len(jobs) - n)
                 size = 0
                 if partial is None:
                     candidates = recovery.candidates(jobs, n) if recovery else jobs[n:]
