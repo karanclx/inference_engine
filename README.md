@@ -277,6 +277,10 @@ It considers reusable KV pages when ordering requests. Check the
 [shared and unique prompt results](NOTES.md#61-cache-aware-workload-scheduling)
 before enabling it for mixed traffic.
 
+With `cache-workload`, add `--calibrate-scheduler` to measure local prefill,
+decode, prefix and enabled KV restore costs before serving. Start with
+`--admission-control shadow` and compare [prediction errors and goodput](NOTES.md#62-hardware-calibrated-scheduling-cost-models).
+
 With any deadline policy, add `--admission-control shadow` to measure which requests
 would be rejected under pressure. Switch to `enforce` to return HTTP 429 with
 `Retry-After` before allocating KV pages. The default is `off`.
