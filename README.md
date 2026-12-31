@@ -60,6 +60,13 @@ python examples/benchmark_portability.py --device cuda:0
 The server selects PyTorch SDPA on CUDA. Use `--attention torch` to
 reproduce the previous path. CPU and MPS keep their original defaults.
 
+On NVIDIA SM80 or newer with Triton installed, try
+[`--attention triton`](NOTES.md#65-triton-pagedattention-for-nvidia-gpus)
+for experimental direct paged decode with SDPA prefill. Compare it with
+the CUDA default using
+`python examples/benchmark_portability.py --device cuda:0 --backends sdpa triton`.
+GPU performance remains unverified.
+
 For [dense Qwen3](NOTES.md#34-native-qwen3), use the same server with
 128-wide Metal attention. The first run downloads the model and tokenizer.
 
