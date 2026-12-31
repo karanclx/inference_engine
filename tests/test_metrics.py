@@ -122,6 +122,27 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.value("prefix_promotions_total"), 4)
         self.assertEqual(self.value("preemptions_total"), 2)
 
+    def test_adaptive_limits_and_change_reasons(self):
+        from contextlib import redirect_stderr
+        import io
+        from inference_engine.providers.concurrency import AdaptiveConcurrency
+
+        self.assertIsNone(arguments([]).adaptive_min_rows)
+        valid = ["--schedule-policy", "slo", "--adaptive-min-rows", "2"]
+        self.assertEqual(arguments(valid).adaptive_min_rows, 2)
+        for flags in (valid[2:], valid + ["--slots", "1"], valid + ["--step-tokens", "1"],
+                      valid + ["--batch-size", "1"], valid[:-1] + ["0"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                arguments(flags)
+        control = AdaptiveConcurrency(4, 2, 100)
+        pool = SimpleNamespace(count=8, available=6, reserved_bytes=1024, prefix=None)
+        self.metrics = ServingMetrics(SimpleNamespace(
+            pool=pool, preemptions=0, recomputed_tokens=0, concurrency=control))
+        for _ in range(8):
+            control.observe(gap=120, width=4, queued=True, available=6, pages=8, preemptions=0)
+        self.assertEqual(self.value("concurrency_limit"), 3)
+        self.assertEqual(self.value("concurrency_changes_total", reason="gap"), 1)
+
     def test_admission_metrics_and_arguments(self):
         from inference_engine.providers.admission import Admission
         from inference_engine.slo import Targets
