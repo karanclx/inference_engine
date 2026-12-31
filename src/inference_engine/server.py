@@ -58,6 +58,8 @@ def arguments(argv=None):
     parser.add_argument("--admission-min-success", type=float, default=.8,
                         help="historical error quantile for the TTFT safety margin")
     parser.add_argument("--schedule-policy", choices=("fifo", "lpm", "slo", "workload", "cache-workload"), default="fifo")
+    parser.add_argument("--simulate-batches", action="store_true",
+                        help="preview calibrated decode and prefill iterations for admission")
     parser.add_argument("--calibrate-scheduler", action="store_true",
                         help="time local prefill, decode and enabled KV tiers before serving")
     parser.add_argument("--prefix-cache", action="store_true")
@@ -125,6 +127,9 @@ def arguments(argv=None):
         args.slo_targets = targets(args)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.simulate_batches and (not args.calibrate_scheduler or args.admission_control == "off"
+                                  or args.preempt or (not args.step_tokens and not args.execution_plan)):
+        parser.error("--simulate-batches requires calibration, admission and chunking without preemption")
     if args.calibrate_scheduler and args.schedule_policy != "cache-workload":
         parser.error("--calibrate-scheduler requires --schedule-policy cache-workload")
     deadline_policy = args.schedule_policy in ("slo", "workload", "cache-workload")
@@ -197,6 +202,8 @@ def build_engine(args):
             options = plan.options(args.batch_tokens)
         if args.adaptive_min_rows is not None:
             options["max_batch_size"] = min(options["max_batch_size"], args.slots)
+        if args.simulate_batches and not options["max_step_tokens"]:
+            raise ValueError("batch simulation requires a chunked execution plan")
         if args.calibrate_scheduler:
             from inference_engine.calibration import calibrate
 
@@ -206,7 +213,7 @@ def build_engine(args):
                 attention=options["attention"], cpu=bool(args.cpu_kv_tokens),
                 disk=bool(args.disk_kv_tokens), directory=args.disk_kv_dir)
         provider = ContinuousBatchProvider(
-            runner, **options, preempt=args.preempt,
+            runner, **options, preempt=args.preempt, simulate_batches=args.simulate_batches,
             prefix_cache=args.prefix_cache, schedule_policy=args.schedule_policy,
             adaptive_min_rows=args.adaptive_min_rows,
             slo_targets=args.slo_targets, admission_control=args.admission_control,
