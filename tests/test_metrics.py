@@ -122,6 +122,24 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.value("prefix_promotions_total"), 4)
         self.assertEqual(self.value("preemptions_total"), 2)
 
+    def test_cache_workload_requires_prefix_and_reports_discounts(self):
+        from contextlib import redirect_stderr
+        import io
+        from inference_engine.providers.cache_workload import CacheWorkloadPolicy
+
+        flags = ["--schedule-policy", "cache-workload", "--admission-control", "shadow",
+                 "--adaptive-min-rows", "1"]
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            arguments(flags)
+        args = arguments(flags + ["--prefix-cache"])
+        self.assertEqual(args.schedule_policy, "cache-workload")
+        pool = SimpleNamespace(count=8, available=6, reserved_bytes=1024, prefix=None)
+        policy = CacheWorkloadPolicy(args.slo_targets, 64, pool)
+        policy.discounts = 3
+        self.metrics = ServingMetrics(SimpleNamespace(
+            pool=pool, preemptions=0, recomputed_tokens=0, slo=policy))
+        self.assertEqual(self.value("cache_rank_discounts_total"), 3)
+
     def test_workload_flags_and_metrics(self):
         from contextlib import redirect_stderr
         import io
