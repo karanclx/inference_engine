@@ -122,6 +122,23 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.value("prefix_promotions_total"), 4)
         self.assertEqual(self.value("preemptions_total"), 2)
 
+    def test_scheduler_calibration_metrics_and_flags(self):
+        from contextlib import redirect_stderr
+        import io
+        from inference_engine.scheduling_cost import SchedulingCost
+
+        self.assertFalse(arguments([]).calibrate_scheduler)
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            arguments(["--calibrate-scheduler"])
+        flags = ["--schedule-policy", "cache-workload", "--prefix-cache", "--calibrate-scheduler"]
+        self.assertTrue(arguments(flags).calibrate_scheduler)
+        costs = SchedulingCost(8, 32, {1: {16: 23}}, {1: {16: 9}}, startup_ms=250)
+        pool = SimpleNamespace(count=8, available=6, reserved_bytes=1024, prefix=None)
+        self.metrics = ServingMetrics(SimpleNamespace(
+            pool=pool, preemptions=0, recomputed_tokens=0, scheduling_cost=costs))
+        self.assertEqual(self.value("calibration_startup_ms"), 250)
+        self.assertEqual(self.value("calibration_forward_ms", phase="decode", batch="1", tokens="16"), 9)
+
     def test_cache_workload_requires_prefix_and_reports_discounts(self):
         from contextlib import redirect_stderr
         import io
