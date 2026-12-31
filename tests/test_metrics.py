@@ -122,6 +122,22 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.value("prefix_promotions_total"), 4)
         self.assertEqual(self.value("preemptions_total"), 2)
 
+    def test_admission_metrics_and_arguments(self):
+        from inference_engine.providers.admission import Admission
+        from inference_engine.slo import Targets
+
+        for flags in (["--admission-control", "enforce"], ["--admission-kv-waves", "nan"],
+                      ["--admission-min-success", "0"]):
+            with self.assertRaises(SystemExit):
+                arguments(flags)
+        pool = SimpleNamespace(count=8, available=6, reserved_bytes=1024, prefix=None)
+        gate = Admission("enforce", pool, 2, 64, Targets())
+        gate.decisions["reject", "expired"] = 1
+        self.metrics = ServingMetrics(SimpleNamespace(
+            pool=pool, preemptions=0, recomputed_tokens=0, admission=gate))
+        self.assertEqual(self.value("admission_decisions_total", action="reject", reason="expired"), 1)
+        self.assertEqual(self.value("admission_pages"), 0)
+
     def test_slo_metrics_and_arguments(self):
         from contextlib import redirect_stderr
         import io
