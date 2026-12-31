@@ -16,11 +16,11 @@ from inference_engine.slo import add_targets, targets
 from inference_engine.torch_runner import TorchRunner
 
 
-async def trial(runner, policy, traffic, args):
+async def trial(runner, policy, traffic, args, *, admission="off"):
     provider = ContinuousBatchProvider(
         runner, max_batch_size=args.batch, max_batch_tokens=args.capacity,
         page_size=16, attention="metal-decode", max_step_tokens=args.step,
-        schedule_policy=policy, slo_targets=targets(args))
+        schedule_policy=policy, slo_targets=targets(args), admission_control=admission)
     model = ModelSpec("local", "local", runner.name, 128)
     engine = InferenceEngine(ModelRegistry([model]), {"local": provider},
                              max_concurrency=args.slots, max_queue_size=args.queue)
@@ -43,6 +43,16 @@ async def trial(runner, policy, traffic, args):
     summary.update(peak_pages=provider.pool.peak_pages, chunks=provider.partial_prefills,
                    promotions=provider.slo.promotions if provider.slo else 0,
                    reductions=provider.slo.reductions if provider.slo else 0)
+    if gate := provider.admission:
+        if gate.live:
+            raise AssertionError("leaked admission state")
+        summary["admission"] = dict(
+            decisions={f"{k}/{r}": n for (k, r), n in gate.decisions.items()},
+            predictions=gate.predictions, misses=gate.misses,
+            mae_ms=gate.absolute_error_ms / max(1, gate.predictions),
+            shadow_hits=gate.shadow_hits, shadow_misses=gate.shadow_misses,
+            decode_ms=gate.decode_ms, prefill_ms=gate.prefill_ms,
+        )
     return report
 
 
