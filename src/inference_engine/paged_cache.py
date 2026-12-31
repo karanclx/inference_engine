@@ -21,14 +21,14 @@ class PagePool:
         if (type(page_size) is not int or page_size < 1 or type(capacity) is not int
                 or capacity < page_size or capacity % page_size):
             raise ValueError("KV budget must be a positive multiple of a positive page size")
-        if attention not in ("torch", "metal", "metal-decode"):
+        if attention not in ("torch", "sdpa", "metal", "metal-decode"):
             raise ValueError("unknown paged attention backend")
         self.attention = attention
         weight = model.embed_tokens.weight
         self.activation_dtype = weight.dtype
         self.kv_cache_dtype = kv_cache_dtype
         dtype = cache_dtype(kv_cache_dtype, weight.dtype)
-        if attention != "torch":
+        if attention.startswith("metal"):
             from inference_engine.metal_attention import shaders
 
             if (weight.device.type != "mps" or weight.dtype not in (torch.float16, torch.float32)
@@ -128,6 +128,7 @@ class PagedLayer:
     scales: torch.Tensor | None = None
     allow_flash_prefill: bool = False
     ring_prefill: bool = False
+    use_sdpa: bool = False
 
     def append_window(self, key, value):
         # Preserve earlier context before writing a chunk that can wrap
@@ -281,7 +282,8 @@ class PagedKVCache:
                 previous = torch.tensor([indices], device=device)
             self._pending = ends
             return [PagedLayer(x, slots, gather, (), previous, scales=scale,
-                               allow_flash_prefill=self.pool.attention != "torch", ring_prefill=True)
+                               allow_flash_prefill=self.pool.attention.startswith("metal"),
+                               use_sdpa=self.pool.attention == "sdpa", ring_prefill=True)
                     for x, scale in zip(self.pool.layers, self.pool.scales, strict=True)]
 
         # During one-token decode, paired K/V slots may be read in physical
@@ -308,7 +310,8 @@ class PagedKVCache:
             context = torch.tensor(indices, device=device)
         self._pending = ends
         return [PagedLayer(x, slots, gather, tiles[w], context, scales=scale,
-                           allow_flash_prefill=self.pool.attention == "metal-decode")
+                           allow_flash_prefill=self.pool.attention == "metal-decode",
+                           use_sdpa=self.pool.attention == "sdpa")
                 for x, scale, w in zip(self.pool.layers, self.pool.scales, windows, strict=True)]
 
     def commit(self, end):
