@@ -5,6 +5,7 @@ import math
 from collections import Counter, deque
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
+from time import perf_counter
 
 from inference_engine.batch_decoder import BatchDecoder, BatchInput
 from inference_engine.choices import ChoiceCursor
@@ -14,6 +15,7 @@ from inference_engine.models import InferenceRequest, ModelSpec
 from inference_engine.provider import ProviderResult
 from inference_engine.providers.pytorch import PyTorchProvider
 from inference_engine.sampling import RowSampler
+from inference_engine.slo import request_started
 from inference_engine.text_generation import StopBuffer, TextRequest
 from inference_engine.torch_runner import TorchRunner
 
@@ -26,6 +28,8 @@ class _Job:
     active: bool = True
     stop: StopBuffer | None = None
     bypasses: int = 0
+    started: float = 0
+    last_token: float | None = None
 
 
 class DynamicBatchProvider(PyTorchProvider):
@@ -81,6 +85,7 @@ class DynamicBatchProvider(PyTorchProvider):
         factors = model.factors if isinstance(model, ResidentAdapter) else None
         if model.adapter is not None and factors is None and model.adapter not in self.runner.adapters:
             raise ValueError("unknown LoRA adapter")
+        started = request_started.get() or perf_counter()
         ids = await asyncio.to_thread(
             self.runner.tokenizer.encode, request.prompt,
             add_special_tokens=not isinstance(request, TextRequest) or request.add_special_tokens,
@@ -111,7 +116,7 @@ class DynamicBatchProvider(PyTorchProvider):
         job = _Job(
             BatchInput(ids, limit, request.temperature, sampler, constraint, model.adapter, factors),
             asyncio.get_running_loop().time() + self._wait,
-            asyncio.Queue(maxsize=limit),
+            asyncio.Queue(maxsize=limit), started=started,
             stop=StopBuffer(request.stop) if isinstance(request, TextRequest) and request.stop else None,
         )
         fragments = []
