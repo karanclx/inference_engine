@@ -11,7 +11,7 @@ class ServingMetrics:
         self.waiting = Gauge("requests_waiting", "Waiting for an engine slot.", **options)
         self.active = Gauge("requests_active", "Holding an engine slot.", **options)
         self.requests = Counter("requests", "Engine attempts by outcome.", ["outcome"], **options)
-        for outcome in ("success", "busy", "timeout", "cancelled", "invalid", "error"):
+        for outcome in ("success", "busy", "shed", "timeout", "cancelled", "invalid", "error"):
             self.requests.labels(outcome)
         self.prompt = Counter("prompt_tokens", "Prompt tokens in completed requests.", **options)
         self.output = Counter("generated_tokens", "Sampled tokens in completed requests.", **options)
@@ -57,6 +57,19 @@ class _Scheduler:
             if slo.budget is not None:
                 yield GaugeMetricFamily("inference_slo_prefill_budget", "Prefill cap during decode.",
                                         value=slo.budget)
+        if gate := getattr(p, "admission", None):
+            decisions = CounterMetricFamily("inference_admission_decisions", "Pre-enqueue decisions.",
+                                            labels=["action", "reason"])
+            for (action, reason), count in gate.decisions.items():
+                decisions.add_metric([action, reason], count)
+            yield decisions
+            for name in ("pages", "prefill_ms", "decode_ms", "last_ttft_ms", "last_wait_ms",
+                         "last_margin_ms"):
+                yield GaugeMetricFamily("inference_admission_" + name, "Admission " + name,
+                                        value=getattr(gate, name))
+            for name in ("predictions", "misses", "shadow_hits", "shadow_misses", "absolute_error_ms"):
+                yield CounterMetricFamily("inference_admission_" + name, "Admission " + name,
+                                          value=getattr(gate, name))
         host = getattr(pool, "host", None)
         if host is not None:
             queue = getattr(host, "transfers", None)
