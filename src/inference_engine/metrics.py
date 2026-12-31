@@ -50,6 +50,13 @@ class _Scheduler:
         yield CounterMetricFamily("inference_preemptions", "Decode preemptions.", value=p.preemptions)
         yield CounterMetricFamily("inference_recomputed_tokens", "Replayed tokens.",
                                   value=p.recomputed_tokens)
+        if slo := getattr(p, "slo", None):
+            for name in ("promotions", "first", "first_misses", "gaps", "gap_misses", "reductions"):
+                yield CounterMetricFamily("inference_slo_" + name, "SLO scheduler " + name,
+                                          value=getattr(slo, name))
+            if slo.budget is not None:
+                yield GaugeMetricFamily("inference_slo_prefill_budget", "Prefill cap during decode.",
+                                        value=slo.budget)
         host = getattr(pool, "host", None)
         if host is not None:
             queue = getattr(host, "transfers", None)
