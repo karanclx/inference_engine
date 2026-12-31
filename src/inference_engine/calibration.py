@@ -6,6 +6,7 @@ from time import perf_counter
 import torch
 
 from .batch_decoder import BatchDecoder, BatchInput
+from .devices import synchronize
 from .paged_cache import PagePool
 from .scheduling_cost import SchedulingCost
 
@@ -86,11 +87,7 @@ def calibrate(runner, *, capacity, page, batch, step, attention, cpu=False, disk
 
             def restore():
                 host._transfer([0], [0], restore=True)
-                device = pool.layers[0].device
-                if device.type == "mps":
-                    torch.mps.synchronize()
-                elif device.type == "cuda":
-                    torch.cuda.synchronize(device)
+                synchronize(pool.layers[0].device)
 
             costs.host_ms = sample(restore)
             if host.disk:
