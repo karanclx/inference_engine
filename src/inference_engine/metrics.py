@@ -79,7 +79,30 @@ class _Scheduler:
             for reason in ("preemption", "kv_pressure", "gap", "recovery"):
                 changes.add_metric([reason], control.changes[reason])
             yield changes
+        if costs := getattr(p, "scheduling_cost", None):
+            for name in ("startup_ms", "context_ms", "lookup_ms", "host_ms", "disk_ms"):
+                yield GaugeMetricFamily("inference_calibration_" + name, "Scheduler " + name,
+                                        value=getattr(costs, name))
+            timing = GaugeMetricFamily("inference_calibration_forward_ms", "Measured median forward time.",
+                                       labels=["phase", "batch", "tokens"])
+            for phase in ("prefill", "decode"):
+                for width, curve in getattr(costs, phase).items():
+                    for length, ms in curve.items():
+                        timing.add_metric([phase, str(width), str(length)], ms)
+            yield timing
         if gate := getattr(p, "admission", None):
+            for name, values in (("predictions", gate.class_counts), ("absolute_error_ms", gate.class_errors)):
+                counts = CounterMetricFamily("inference_workload_" + name, "First-token " + name,
+                                             labels=["workload"])
+                for label, value in values.items():
+                    counts.add_metric([label], value)
+                yield counts
+            if gate.costs:
+                scales = GaugeMetricFamily("inference_calibration_prefill_scale",
+                                           "Live single-row prefill adjustment.", labels=["prefix"])
+                for cached, scale in gate.prefill_scale.items():
+                    scales.add_metric(["hit" if cached else "miss"], scale)
+                yield scales
             decisions = CounterMetricFamily("inference_admission_decisions", "Pre-enqueue decisions.",
                                             labels=["action", "reason"])
             for (action, reason), count in gate.decisions.items():
