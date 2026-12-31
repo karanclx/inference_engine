@@ -268,6 +268,11 @@ with `--enable-metrics`. Run `python examples/load_test.py --pattern poisson --r
 against the local server to measure the rate of requests meeting latency targets.
 See [SLOs, trace replay and FIFO comparisons](NOTES.md#57-load-testing-and-slo-aware-scheduling).
 
+With SLO scheduling, add `--admission-control shadow` to measure which requests
+would be rejected under pressure. Switch to `enforce` to return HTTP 429 with
+`Retry-After` before allocating KV pages. The default is `off`.
+See [admission forecasts and the overload benchmark](NOTES.md#58-predictive-admission-control-and-overload-protection).
+
 ### Handle KV memory pressure
 
 Add `--cpu-kv-tokens 4096` to keep a bounded [CPU KV tier](NOTES.md#46-hierarchical-kv-caching-and-cpu-offloading).
