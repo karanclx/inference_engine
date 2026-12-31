@@ -5180,3 +5180,113 @@ python examples/benchmark_admission.py --offline --adaptive-min-rows 2 --pattern
 python examples/benchmark_admission.py --offline --adaptive-min-rows 2 --patterns burst \
   --batch 8 --mode shadow --requests 36 --rate 18 --slo-gap-ms 25
 ```
+
+## 60. Workload-aware scheduling
+
+A 16-token prompt requesting eight tokens and the same prompt requesting
+48 tokens both have a 500 ms first-token target. When they arrive together,
+earliest-deadline ordering generally starts the older one. Running the
+shorter generation first can free a decode row sooner. A long prompt has
+a different cost because its prefill can stall other streams.
+
+[vLLM's scheduler](https://docs.vllm.ai/en/latest/api/vllm/config/scheduler/)
+distinguishes long prefills using a token threshold.
+[SGLang JAX's scheduler](https://github.com/sgl-project/sglang-jax/blob/main/docs/architecture/03-scheduler.md)
+describes output-length ordering and separate prefill and decode load
+estimates. Our policy uses both lengths to adjust deadline order locally.
+The priority weights below are heuristics chosen for this engine.
+
+### How selection works
+
+[WorkloadPolicy](src/inference_engine/providers/workload.py) classifies
+tokenized input and requested generation limits. A long prompt exceeds
+half the short-token SLO threshold or one prefill step, whichever is
+smaller. A long output exceeds a quarter of the short-token threshold.
+Each cutoff is at least one. With the default 128-token threshold and
+64-token step, the classes are as follows.
+
+| Class | Prompt tokens | Requested output | Ranking penalty |
+| --- | --- | --- | --- |
+| Interactive | ≤64 | ≤32 | zero |
+| Decode | ≤64 | >32 | one third of allowance |
+| Prefill | >64 | ≤32 | two thirds of allowance |
+| Bulk | >64 | >32 | full allowance |
+
+The allowance is the smaller of 25% of the first-token target and two
+gap targets. Add the penalty to the deadline for sorting only. In the
+example above, the 48-token generation gets a 41.7 ms penalty. The
+eight-token job can pass it if it arrives 5 ms later and both are still
+waiting. A 100 ms head start would preserve the older request's lead.
+Within one gap target of expiry the penalty disappears. The real SLO
+tier still depends on total requested length. A workload class called
+bulk and the SLO tier called bulk can contain different requests.
+
+The [shared selection loop](src/inference_engine/providers/slo_policy.py)
+looks at up to 16 waiting rows, respects expiry and blocks further
+overtakes after four bypasses. A promotion must fit the available KV
+budget and cost no more pages than the queue head. Scheduling affects
+initial batches and refills. It never interrupts active decode solely
+to promote a shorter job. Admission previews run the same ranking on
+copies. The existing adaptive row limit and prefill budget still apply.
+
+Output limits can overstate actual generation and repeated prefixes can
+make long prompts cheap. The heuristic uses neither future EOS nor
+cache-hit predictions. Inspect per-class first tokens and misses via
+`inference_workload_first_total` and `inference_workload_first_misses_total`
+with the `workload` label on `/metrics`. These counters measure the first
+model token. The HTTP benchmark measures the first visible text.
+
+```sh
+inference-serve --model Qwen/Qwen3-0.6B --offline --device mps --precision int4 \
+  --fuse-projections --attention metal-decode --schedule-policy workload \
+  --slots 16 --batch-size 4 --batch-tokens 1024 --step-tokens 64 --enable-metrics
+```
+
+The server still defaults to FIFO. Regenerate saved execution plans
+because the continuous provider source fingerprint changed.
+
+### Paired HTTP results on Apple M4
+
+The [benchmark](examples/benchmark_workload.py) runs the same Qwen3-0.6B
+INT4 model and settings above in both arms. Each group of 12 mixed
+requests has six interactive and two each of decode, prefill and bulk,
+shuffled with a fixed seed. The output budgets are 8 and 48 tokens.
+A warmup precedes four paired trials with alternating order, fresh
+providers, identical arrival traces and no retries. Counts are pooled.
+Rates and percentiles are medians across trials. Good requests meet
+both first-text and every visible chunk gap target. Numbers run from
+`slo` to `workload`.
+
+| Traffic | Good requests / offered | Completed | Good/s | p95 first text (ms) |
+| --- | --- | --- | --- | --- |
+| [Mixed Poisson 8/s](benchmarks/workload_qwen3_int4_m4.json) | 96 → 96 / 96 | 96 → 96 | 6.47 → 6.46 | 207 → 191 |
+| [Mixed burst 8/s](benchmarks/workload_qwen3_int4_m4.json) | 83 → 91 / 96 | 96 → 96 | 7.61 → 8.41 | 751 → 692 |
+| [Original burst 12/s](benchmarks/workload_original_qwen3_int4_m4.json) | 129 → 130 / 144 | 144 → 144 | 10.16 → 10.16 | 970 → 939 |
+| [Mixed burst 16/s under pressure](benchmarks/workload_pressure_qwen3_int4_m4.json) | 21 → 31 / 96 | 63 → 61 | 3.12 → 4.22 | 1021 → 806 |
+
+The first three comparisons use fixed concurrency and no predictive
+shedding. In mixed bursts at 8/s, throughput moved from 189.40 to
+190.73 output tokens/s. The main effect was redistributing wait time.
+
+| Mixed burst 8/s | Median first text (ms) | p95 first text (ms) | Good requests |
+| --- | --- | --- | --- |
+| Interactive | 121 → 76 | 583 → 378 | 43 → 47 of 48 |
+| Decode | 195 → 243 | 456 → 378 | 12 → 14 of 16 |
+| Prefill | 292 → 309 | 540 → 568 | 12 → 14 of 16 |
+| Bulk | 633 → 605 | 787 → 736 | 16 → 16 of 16 |
+
+The pressure run enabled adaptive rows and enforced predictive admission
+in both arms with a 40 ms gap target instead of 100 ms. HTTP 429 counts
+rose from 33 to 35. Interactive successes rose from 13 to 25, while
+prefill and bulk each lost one and neither arm served any decode-class
+request within both targets. This run measures interacting policies.
+Compare per-class outcomes before adopting them. These are short local
+measurements. All 392 requests completed by both arms had matching
+output hashes across the four workloads.
+
+```sh
+python examples/benchmark_workload.py --offline
+python examples/benchmark_workload.py --offline --patterns burst --original --requests 36 --rate 12 --seed 57
+python examples/benchmark_workload.py --offline --patterns burst --mode enforce \
+  --adaptive-min-rows 2 --rate 16 --slo-gap-ms 40
+```
