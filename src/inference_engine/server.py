@@ -33,6 +33,8 @@ def arguments(argv=None):
     parser.add_argument("--sliding-window", type=int,
                         help="override all attention layers with a local window including self")
     mlp = parser.add_mutually_exclusive_group()
+    mlp.add_argument("--execution-plan", metavar="FILE",
+                     help="load a measured paged MPS configuration from examples/tune_execution.py")
     mlp.add_argument("--autotune-mlp", metavar="DIR",
                      help="calibrate packed and fused MPS kernels at startup and cache results in DIR")
     mlp.add_argument("--metal-mlp", action="store_true",
@@ -90,6 +92,14 @@ def arguments(argv=None):
     if (args.metal_mlp or args.autotune_mlp is not None) and (
             args.echo or args.device != "mps" or args.precision not in ("fp16", "int4")):
         parser.error("--metal-mlp or --autotune-mlp requires a native FP16 or INT4 model on MPS")
+    if args.execution_plan is not None:
+        if (args.echo or args.device != "mps" or args.precision not in ("fp16", "int4")
+                or not os.path.isfile(args.execution_plan)):
+            parser.error("--execution-plan requires a plan file and a native FP16 or INT4 model on MPS")
+        if (args.step_tokens is not None or args.page_size != 16 or args.attention != "torch"
+                or args.preempt):
+            parser.error("the execution plan controls attention, page size and prefill chunking")
+        args.fuse_projections = True
     if args.fuse_projections and args.echo:
         parser.error("--fuse-projections requires a native decoder model")
     if args.echo and args.kv_cache_dtype != "auto":
@@ -145,10 +155,18 @@ def build_engine(args):
             lora_adapters=args.adapters,
         )
         tokenizer = runner.tokenizer
+        options = dict(max_batch_size=args.batch_size, max_batch_tokens=args.batch_tokens,
+                       page_size=args.page_size, max_step_tokens=args.step_tokens, attention=args.attention)
+        if args.execution_plan is not None:
+            from inference_engine.execution_plan import apply, identity, load_plan
+
+            key = identity(runner, args.precision, args.batch_tokens, args.batch_size, args.awq_scales)
+            plan, choices = load_plan(args.execution_plan, key)
+            apply(runner, plan, choices)
+            options = plan.options(args.batch_tokens)
         provider = ContinuousBatchProvider(
-            runner, max_batch_size=args.batch_size, max_batch_tokens=args.batch_tokens,
-            page_size=args.page_size, max_step_tokens=args.step_tokens, preempt=args.preempt,
-            prefix_cache=args.prefix_cache, attention=args.attention, schedule_policy=args.schedule_policy,
+            runner, **options, preempt=args.preempt,
+            prefix_cache=args.prefix_cache, schedule_policy=args.schedule_policy,
             async_disk=args.async_disk, kv_prefetch=args.kv_prefetch, persist_kv=args.persist_kv,
             disk_kv_tokens=args.disk_kv_tokens, disk_kv_dir=args.disk_kv_dir,
             cpu_kv_tokens=args.cpu_kv_tokens, async_kv=args.async_kv,
