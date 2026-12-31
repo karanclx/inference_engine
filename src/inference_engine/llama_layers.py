@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from inference_engine import flash_prefill, metal_decoder, metal_mlp
+from inference_engine import flash_prefill, metal_decoder, metal_mlp, sdpa
 from inference_engine.kv_cache import LayerBuffer
 from inference_engine.moe import SparseMoE
 from inference_engine.paged_attention import paged_attention
@@ -109,7 +109,8 @@ class GroupedAttention(nn.Module):
             if past.metal is not None:
                 return project(self.o_proj, past.metal(q, past.storage, past.scales)), None
             if past.tiles:
-                context = paged_attention(q, past.storage, past.tiles, past.scales)
+                context = paged_attention(q, past.storage, past.tiles, past.scales,
+                                          use_sdpa=past.use_sdpa)
                 return project(self.o_proj, context.reshape(batch, 1, -1)), None
             if past.context_slots is not None and not past.ring_prefill:
                 k, v = past.context()
@@ -121,6 +122,11 @@ class GroupedAttention(nn.Module):
             k, v = k[:, :, -span:], v[:, :, -span:]
             if padding_mask is not None:
                 padding_mask = padding_mask[..., -span:]
+
+        if isinstance(past, PagedLayer) and past.use_sdpa:
+            context = sdpa.prefill(q, k, v, padding_mask, self.window)
+            merged = context.transpose(1, 2).reshape(batch, length, -1)
+            return project(self.o_proj, merged), present
 
         if (self.use_flash_prefill and length >= 16 and q.is_mps
                 and (not isinstance(past, PagedLayer) or past.allow_flash_prefill)):
