@@ -5,6 +5,7 @@ import asyncio
 import sys
 
 from inference_engine import InferenceEngine, InferenceRequest, ModelRegistry, ModelSpec
+from inference_engine.devices import device_name, resolve_device
 from inference_engine.precision import PRECISIONS
 from inference_engine.providers.pytorch import PyTorchProvider
 from inference_engine.torch_runner import TorchRunner
@@ -19,6 +20,7 @@ async def main(args):
         autotune_mlp=args.autotune_mlp,
         sliding_window=args.sliding_window, local_files_only=args.offline, scratch=args.scratch,
     )
+    device = runner.device
     if args.autotune_mlp is not None:
         report = runner.mlp_tuning
         source = "cache hit" if report["cache_hit"] else "calibrated"
@@ -43,7 +45,7 @@ async def main(args):
             if event.done:
                 print(flush=True)
                 print(
-                    f"{args.device} | cache={not args.no_cache} | {event.finish_reason} | "
+                    f"{device} | cache={not args.no_cache} | {event.finish_reason} | "
                     f"{dict(event.usage)} | total {event.elapsed_ms:.1f} ms",
                     file=sys.stderr,
                 )
@@ -66,7 +68,7 @@ if __name__ == "__main__":
     parser.add_argument("--fuse-projections", action="store_true",
                         help="pack QKV and gate/up once in the native decoder")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
-    parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
+    parser.add_argument("--device", type=device_name, metavar="auto|cpu|mps|cuda[:N]", default="cpu")
     parser.add_argument("--max-tokens", type=int, default=32)
     parser.add_argument("--temperature", type=float, default=0)
     parser.add_argument("--offline", action="store_true", help="only use local files")
@@ -74,6 +76,8 @@ if __name__ == "__main__":
     parser.add_argument("--preallocate", action="store_true", help="reserve scratch KV storage once")
     parser.add_argument("--no-cache", action="store_true", help="recompute each prefix")
     args = parser.parse_args()
+    if args.device == "auto":
+        args.device = str(resolve_device(args.device))
     if args.sliding_window is not None and (not args.scratch or args.sliding_window < 1):
         parser.error("--sliding-window requires a positive size and a native decoder")
     if (args.metal_mlp or args.autotune_mlp is not None) and (
