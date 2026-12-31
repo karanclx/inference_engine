@@ -54,6 +54,13 @@ class _Scheduler:
             for name in ("promotions", "first", "first_misses", "gaps", "gap_misses", "reductions"):
                 yield CounterMetricFamily("inference_slo_" + name, "SLO scheduler " + name,
                                           value=getattr(slo, name))
+            if hasattr(slo, "started_by_class"):
+                for name, counts in (("first", slo.started_by_class), ("first_misses", slo.missed_by_class)):
+                    family = CounterMetricFamily("inference_workload_" + name, "Model first-token " + name,
+                                                 labels=["workload"])
+                    for label in ("interactive", "prefill", "decode", "bulk"):
+                        family.add_metric([label], counts[label])
+                    yield family
             if slo.budget is not None:
                 yield GaugeMetricFamily("inference_slo_prefill_budget", "Prefill cap during decode.",
                                         value=slo.budget)
