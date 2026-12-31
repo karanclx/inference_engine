@@ -97,6 +97,16 @@ class _Scheduler:
                 for label, value in values.items():
                     counts.add_metric([label], value)
                 yield counts
+            if sim := gate.simulator:
+                for name in ("calls", "fallbacks", "rounds", "packed", "reused", "elapsed_ms", "baseline_error_ms"):
+                    yield CounterMetricFamily("inference_simulation_" + name, "Batch preview " + name,
+                                              value=getattr(sim, name))
+                fractions = GaugeMetricFamily("inference_simulation_output_fraction",
+                                              "Learned fraction of the requested output budget.",
+                                              labels=["workload"])
+                for label, value in sim.fractions.items():
+                    fractions.add_metric([label], value)
+                yield fractions
             if gate.costs:
                 scales = GaugeMetricFamily("inference_calibration_prefill_scale",
                                            "Live single-row prefill adjustment.", labels=["prefix"])
