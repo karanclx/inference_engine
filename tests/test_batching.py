@@ -548,6 +548,36 @@ class SLOTests(PagedContinuousTests):
             self.assertEqual(provider.admission.predictions, 1)
             self.assertFalse(provider.admission.live)
 
+    async def test_workload_same_tier_with_admission_and_adaptive_rows(self):
+        from inference_engine.slo import Targets
+
+        for step in (None, 4):
+            provider = ContinuousBatchProvider(
+                self.runner, max_batch_size=2, wait_ms=0, page_size=2, max_batch_tokens=64,
+                schedule_policy="workload", max_step_tokens=step, slo_targets=Targets(16, 2000, 5000, 500),
+                admission_control="shadow", adaptive_min_rows=1)
+            engine = InferenceEngine(self.registry, {"local": provider})
+            provider._worker = asyncio.current_task()
+            tasks = []
+            async with asyncio.timeout(5):
+                for limit in (10, 2, 3):
+                    tasks.append(asyncio.create_task(engine.infer(InferenceRequest("chat", "a", limit))))
+                    while len(provider._pending) < len(tasks):
+                        provider._changed.clear()
+                        await provider._changed.wait()
+                # Model close arrivals even on slow CI machines.
+                for job in provider._pending:
+                    job.started = provider._pending[-1].started
+                provider._worker = asyncio.create_task(provider._drain())
+                responses = await asyncio.gather(*tasks)
+                await provider._worker
+            self.assertEqual(provider.slo.promotions, 2)
+            self.assertEqual(provider.slo.started_by_class, {"decode": 1, "interactive": 2})
+            self.assertFalse(provider.admission.live)
+            self.assertEqual(provider.pool.available, provider.pool.count)
+            for result, limit in zip(responses, (10, 2, 3), strict=True):
+                self.assertEqual(result.output, "".join(t.text for t in self.runner.tokens("a", limit)))
+
     async def test_short_request_overtakes_queued_bulk(self):
         from inference_engine.slo import Targets
 
