@@ -149,6 +149,10 @@ class DynamicBatchProvider(PyTorchProvider):
                 self._pending.remove(job)
                 self._changed.set()
 
+    @property
+    def row_limit(self):
+        return self.max_batch_size
+
     def _size(self):
         width = limit = size = 0
         for job in self._pending:
@@ -167,7 +171,7 @@ class DynamicBatchProvider(PyTorchProvider):
         while self._pending:
             size = self._size()
             deadline = self._pending[0].deadline
-            if size == len(self._pending) and size < self.max_batch_size and loop.time() < deadline:
+            if size == len(self._pending) and size < self.row_limit and loop.time() < deadline:
                 self._changed.clear()
                 try:
                     async with asyncio.timeout_at(deadline):
