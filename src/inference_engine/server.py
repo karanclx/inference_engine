@@ -1,6 +1,7 @@
 """Serve one resident checkpoint on localhost with an OpenAI-compatible text API."""
 
 import argparse
+from math import isfinite
 import os
 import re
 
@@ -50,6 +51,12 @@ def arguments(argv=None):
     parser.add_argument("--step-tokens", type=int)
     parser.add_argument("--preempt", action="store_true")
     add_targets(parser)
+    parser.add_argument("--admission-control", choices=("off", "shadow", "enforce"), default="off",
+                        help="estimate first-token deadline and KV pressure before SLO enqueue")
+    parser.add_argument("--admission-kv-waves", type=float, default=2.0,
+                        help="limit outstanding page demand in multiples of the KV pool")
+    parser.add_argument("--admission-min-success", type=float, default=.8,
+                        help="historical error quantile for the TTFT safety margin")
     parser.add_argument("--schedule-policy", choices=("fifo", "lpm", "slo"), default="fifo")
     parser.add_argument("--prefix-cache", action="store_true")
     parser.add_argument("--async-kv", action="store_true", help="pipeline CPU KV transfers")
@@ -114,6 +121,11 @@ def arguments(argv=None):
         args.slo_targets = targets(args)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.admission_control != "off" and args.schedule_policy != "slo":
+        parser.error("--admission-control requires --schedule-policy slo")
+    if (not isfinite(args.admission_kv_waves) or args.admission_kv_waves < 1
+            or not 0 < args.admission_min_success <= 1):
+        parser.error("admission KV waves must be >= 1 and min success in (0, 1]")
     if args.schedule_policy == "slo" and args.echo:
         parser.error("SLO scheduling requires a native decoder")
     if args.schedule_policy == "lpm" and (args.echo or not args.prefix_cache):
@@ -175,7 +187,8 @@ def build_engine(args):
         provider = ContinuousBatchProvider(
             runner, **options, preempt=args.preempt,
             prefix_cache=args.prefix_cache, schedule_policy=args.schedule_policy,
-            slo_targets=args.slo_targets,
+            slo_targets=args.slo_targets, admission_control=args.admission_control,
+            admission_kv_waves=args.admission_kv_waves, admission_min_success=args.admission_min_success,
             async_disk=args.async_disk, kv_prefetch=args.kv_prefetch, persist_kv=args.persist_kv,
             disk_kv_tokens=args.disk_kv_tokens, disk_kv_dir=args.disk_kv_dir,
             cpu_kv_tokens=args.cpu_kv_tokens, async_kv=args.async_kv,
