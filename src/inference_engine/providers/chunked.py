@@ -4,18 +4,8 @@ import asyncio
 from time import perf_counter
 
 from inference_engine.batch_decoder import BatchDecoder
+from inference_engine.providers.packing import group_size
 from inference_engine.providers.preemption import Preemption
-
-
-def group_size(waiting, budget):
-    """Charge left padding too. A zero result requests one partial row."""
-    width = count = 0
-    for job in waiting:
-        width = max(width, len(job.row.ids))
-        if width * (count + 1) > budget:
-            break
-        count += 1
-    return count
 
 
 async def run_budgeted(provider, jobs):
@@ -64,6 +54,10 @@ async def run_budgeted(provider, jobs):
                 provider.batch_sizes[count] += 1
                 provider.refilled_rows += count
 
+            if provider.admission and provider.admission.simulator:
+                for position, job in enumerate(jobs):
+                    if job in provider.admission.live:
+                        provider.admission.live[job].position = position
             if decode and (not recovery or not recovery.paused):
                 provider._prefetch(jobs[n + int(partial is not None):])
             used = n
@@ -107,6 +101,8 @@ async def run_budgeted(provider, jobs):
                     if provider.admission:
                         provider.admission.record([jobs[n]], (perf_counter() - start) * 1000,
                                                   prefill_tokens=cost)
+                        if provider.admission.simulator and steps is None and jobs[n] in provider.admission.live:
+                            provider.admission.live[jobs[n]].prompt = len(jobs[n].row.ids) - partial.cache.length
                     used += cost
                     ready = steps is not None
                     if partial.replay_ids is not None:
