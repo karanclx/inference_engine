@@ -5746,3 +5746,109 @@ need more runs to distinguish from noise. These measurements compare
 the portable PyTorch paths. Metal-specific attention was disabled.
 This Mac had no CUDA runtime or NVIDIA GPU, so CUDA accuracy, kernel
 selection, memory and throughput remain to be measured on hardware.
+
+## 65. Triton PagedAttention for NVIDIA GPUs
+
+### Why change decode?
+
+Suppose a request's logical pages live at physical IDs `[8, 3, 9]`.
+With 16 tokens per page, token 18 lives on page 3 at offset 2.
+Our existing [PyTorch path](src/inference_engine/paged_attention.py)
+uses `index_select` to gather pages into a temporary tensor, clears
+invalid slots and computes attention. Long contexts repeat this for
+each tile in every layer. The [Triton kernel](src/inference_engine/triton_kernels.py)
+resolves that address inside the attention computation. It avoids
+the explicit gathered tensor and the separate dequantization pass.
+
+This follows the block table and segmented reduction design in
+[vLLM unified attention](https://github.com/vllm-project/vllm/blob/main/vllm/v1/attention/ops/triton_unified_attention.py)
+and the split-KV scheduling idea in
+[SGLang decode attention](https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/attention/decode_attention.py).
+Our implementation uses the engine's existing interleaved layout
+`[page, slot, K_or_V, kv_head, head_dim]`.
+
+### Follow one token
+
+1. [PagedKVCache](src/inference_engine/paged_cache.py) reserves the next
+   slot. It builds a [TritonPlan](src/inference_engine/triton_attention.py)
+   per distinct window, shared across matching layers. Each row records
+   the visible length, offset into the first page and physical page IDs.
+   Expired whole pages are omitted. A wrapped private ring can be read
+   in physical order because keys already encode positions.
+2. The layer writes the new K and V using the existing cache writer.
+   One `decode_pages` program handles a row, query head and KV partition.
+   It maps the query head to its shared KV head and reads 32 positions
+   at a time. Masked loads skip stale slots. INT8 uses separate per-token,
+   per-head scales for keys and values.
+3. Each program tracks FP32 maximum score m, sum of exponential weights z
+   and weighted value sum a. When a larger score arrives, it rescales
+   both sums by exp(old m − new m). This avoids materializing all scores.
+4. Up to 512 visible tokens, the kernel writes a / z directly. Longer
+   batches use 2, 4 or 8 partitions based on the longest visible row.
+   `merge_pages` rescales each partition by exp(m − global maximum),
+   then divides the combined numerator by the combined mass. Averaging
+   partition outputs would give a low-probability partition too much weight.
+   Empty partitions contribute zero. Scratch space is
+   `4 × batch × query_heads × splits × (head_dim + 2)` bytes for split decode.
+
+The split thresholds are starting heuristics. One program per query
+head can reread shared KV heads. Actual speed depends on memory traffic,
+occupancy and launch overhead. Prefill still uses SDPA. CUDA defaults
+to SDPA until NVIDIA measurements justify a change.
+
+### Running and measuring
+
+Use Linux with an NVIDIA SM80 or newer GPU, CUDA PyTorch and a matching
+Triton installation. Supported head dimensions are 32, 64, 128 and 256.
+Run the server separately from the benchmarks. The first launch can
+include JIT compilation for a new shape.
+
+```sh
+python -m unittest discover -s tests -p 'test_triton_attention.py' -v
+python examples/benchmark_triton.py --device cuda:0
+python examples/benchmark_triton.py --device cuda:0 --int8
+python examples/benchmark_portability.py --device cuda:0 --backends sdpa triton --lengths 64 512 2048 --steps 16
+inference-serve --model Qwen/Qwen3-0.6B --device cuda:0 --attention triton --precision fp16 --fuse-projections
+```
+
+The [layer benchmark](examples/benchmark_triton.py) uses identical
+randomly permuted physical pages, 8 query heads, 2 KV heads, head
+dimension 64 and page size 16. It checks numerical agreement before
+timing, warms both paths, alternates order and synchronizes each call.
+Metadata construction and KV writes are excluded. The
+[model benchmark](examples/benchmark_portability.py) includes both
+and reports greedy token agreement, latency, throughput and peak extra
+CUDA allocations. The SDPA baseline uses tiled PyTorch attention beyond
+one 128-token group.
+
+### Local verification without NVIDIA hardware
+
+On the M4, a Linux ARM64 container ran CPU PyTorch 2.9.1, Triton 3.5.1
+and NumPy 1.26.4. Triton's interpreter required the older NumPy scalar
+conversion behavior here. [Offline compilation](examples/compile_triton.py)
+produced 12 CUDA binaries across SM80 and SM90. The interpreter ran
+both kernels including shared pages, mixed lengths, poisoned tails,
+noncontiguous queries, ring wrap and INT8. To repeat in Linux with
+the source package installed and the versions above, run
+
+```sh
+python examples/compile_triton.py
+export TRITON_INTERPRET=1 OMP_NUM_THREADS=1
+python -m unittest discover -s tests -p 'test_triton_attention.py' -v
+python examples/benchmark_triton.py --device cpu --batch 1 --lengths 64 512 1024 --repeats 5
+python examples/benchmark_triton.py --device cpu --batch 1 --lengths 64 512 1024 --repeats 5 --int8
+unset TRITON_INTERPRET OMP_NUM_THREADS
+```
+
+These medians measure native CPU PyTorch against Python interpretation
+of Triton operations. They show the cost of the diagnostic run only.
+No NVIDIA hardware was available to measure compiled execution.
+
+| KV | Tokens | PyTorch CPU ms | Interpreter ms | Max absolute error |
+|---|---:|---:|---:|---:|
+| FP16 | 64 | 0.050 | 33.67 | 0.0002442 |
+| FP16 | 512 | 0.348 | 211.06 | 0 |
+| FP16 | 1024 | 0.674 | 436.47 | 0 |
+| INT8 | 64 | 0.062 | 37.98 | 0.0002442 |
+| INT8 | 512 | 0.481 | 237.53 | 0.0000611 |
+| INT8 | 1024 | 0.771 | 489.27 | 0 |
