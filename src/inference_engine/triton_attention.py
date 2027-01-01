@@ -19,6 +19,11 @@ def check_backend(weight, dim):
         raise ValueError("install Triton matching your CUDA PyTorch build") from exc
 
 
+def split_count(length):
+    """Use the same bounded launch geometry for eager and captured decode."""
+    return min(8, 1 << ((length - 1) // 512).bit_length())
+
+
 class TritonPlan:
     """Pack [visible tokens, first offset, physical pages...] once per window."""
 
@@ -43,7 +48,7 @@ class TritonPlan:
                                  device=device, dtype=torch.int32)
         self.size = size
         # Bound workspace and keep the reduction vector a power of two.
-        self.splits = min(8, 1 << ((longest - 1) // 512).bit_length())
+        self.splits = split_count(longest)
 
     def __call__(self, q, storage, scales):
         batch, heads, length, dim = q.shape
