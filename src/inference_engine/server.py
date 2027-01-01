@@ -47,6 +47,8 @@ def arguments(argv=None):
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
     parser.add_argument("--attention", choices=("auto", "torch", "sdpa", "triton", "metal", "metal-decode"),
                         default="auto", help="auto selects SDPA on CUDA and torch elsewhere")
+    parser.add_argument("--cuda-graphs", type=int, nargs="+", default=(), metavar="BATCH",
+                        help="capture exact decode batch sizes at startup, e.g. 1 2 4")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--batch-tokens", type=int, default=4096)
     parser.add_argument("--page-size", type=int, default=16)
@@ -127,6 +129,13 @@ def arguments(argv=None):
         parser.error("INT8 KV cache requires a model")
     if args.awq_scales and (args.echo or args.precision != "int4"):
         parser.error("--awq-scales requires a model and --precision int4")
+    if args.cuda_graphs:
+        if (args.echo or not args.device.startswith("cuda") or args.attention not in ("sdpa", "triton")
+                or args.profile_dir):
+            parser.error("--cuda-graphs requires CUDA SDPA or Triton without layer profiling")
+        if (len(set(args.cuda_graphs)) != len(args.cuda_graphs) or min(args.cuda_graphs) < 1
+                or max(args.cuda_graphs) > min(args.batch_size, args.step_tokens or args.batch_size)):
+            parser.error("graph batches must be unique positive sizes within the batch and step limits")
     if args.attention == "triton" and (args.echo or not args.device.startswith("cuda")):
         parser.error("Triton requires a native decoder on NVIDIA CUDA")
     if args.attention.startswith("metal") and args.device != "mps":
@@ -219,9 +228,10 @@ def build_engine(args):
                 runner, capacity=args.batch_tokens, page=options["page_size"],
                 batch=options["max_batch_size"], step=options["max_step_tokens"],
                 attention=options["attention"], cpu=bool(args.cpu_kv_tokens),
-                disk=bool(args.disk_kv_tokens), directory=args.disk_kv_dir)
+                disk=bool(args.disk_kv_tokens), directory=args.disk_kv_dir, cuda_graphs=args.cuda_graphs)
         provider = ContinuousBatchProvider(
             runner, **options, preempt=args.preempt, simulate_batches=args.simulate_batches,
+            cuda_graphs=args.cuda_graphs,
             prefix_cache=args.prefix_cache, schedule_policy=args.schedule_policy,
             adaptive_min_rows=args.adaptive_min_rows,
             slo_targets=args.slo_targets, admission_control=args.admission_control,
