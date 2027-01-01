@@ -17,7 +17,7 @@ class PagePool:
     def __init__(self, model, capacity, page_size, *, prefix_cache=False, attention="torch",
                  kv_cache_dtype="auto", cpu_kv_tokens=0, async_kv=False,
                  offload_policy="always", min_spill_tokens=0, disk_kv_tokens=0, disk_kv_dir=None,
-                 async_disk=False, kv_prefetch=False, persist_kv=False):
+                 async_disk=False, kv_prefetch=False, persist_kv=False, cuda_graphs=()):
         if (type(page_size) is not int or page_size < 1 or type(capacity) is not int
                 or capacity < page_size or capacity % page_size):
             raise ValueError("KV budget must be a positive multiple of a positive page size")
@@ -71,6 +71,12 @@ class PagePool:
                        if dtype == torch.int8 else None for _ in model.layers]
         self.reserved_bytes = (sum(x.nbytes for x in self.layers)
                                + sum(x.nbytes for x in self.scales if x is not None))
+
+        self.graphs = None
+        if cuda_graphs:
+            from inference_engine.cuda_graphs import DecodeGraphs
+
+            self.graphs = DecodeGraphs(self, cuda_graphs)
 
         namespace = None
         if persist_kv:
