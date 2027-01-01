@@ -23,7 +23,8 @@ def sample(call):
 
 
 @torch.inference_mode()
-def calibrate(runner, *, capacity, page, batch, step, attention, cpu=False, disk=False, directory=None):
+def calibrate(runner, *, capacity, page, batch, step, attention, cpu=False, disk=False,
+              directory=None, cuda_graphs=()):
     if any(type(n) is not int or n < 1 for n in (page, capacity, batch)) or capacity % page:
         raise ValueError("expected positive batch and page-aligned KV capacity")
     if step is not None and (type(step) is not int or step < 1):
@@ -33,7 +34,9 @@ def calibrate(runner, *, capacity, page, batch, step, attention, cpu=False, disk
     size = min(capacity, max(page, 512 // page * page))
     if size < 2 or runner.context < 2:
         raise ValueError("scheduler calibration requires at least two tokens")
+    probes = {1, min(2, batch), min(4, batch)}
     pool = PagePool(runner.model, size, page, prefix_cache=True, attention=attention,
+                    cuda_graphs=[b for b in cuda_graphs if b in probes and b * page <= size],
                     kv_cache_dtype=runner.kv_cache_dtype, cpu_kv_tokens=page if cpu else 0,
                     disk_kv_tokens=page if disk else 0, disk_kv_dir=directory if disk else None)
     # The private host is used only for the restore probe.
@@ -62,7 +65,7 @@ def calibrate(runner, *, capacity, page, batch, step, attention, cpu=False, disk
                     decoder.close()
             return median(first[1:]), median(next_step[1:])
 
-        for b in sorted({1, min(2, batch), min(4, batch)}):
+        for b in sorted(probes):
             limit = min(size // (page * b) * page - 1, runner.context - 1, 256)
             if limit < 1:
                 continue
