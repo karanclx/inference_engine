@@ -46,15 +46,40 @@ def compare(runner, args, length):
     rows = [BatchInput((tokens * (1 + (length + i) // len(tokens)))[i:i + length],
                        args.steps + 1, 0) for i in range(args.batch)]
     capacity = args.batch * ((length + args.steps + 15) // 16) * 16
-    pools = {name: PagePool(runner.model, capacity, 16, attention=name)
-             for name in args.backends}
+    report = {}
+    if args.graph_compare:
+        from inference_engine.cuda_graphs import DecodeGraphs
+
+        pools = {name: PagePool(runner.model, capacity, 16, attention=args.graph_compare)
+                 for name in ("eager", "staged" if args.stage_only else "graph")}
+        candidate = list(pools.values())[1]
+        synchronize(runner.device)
+        if runner.device.type == "cuda":
+            before = torch.cuda.memory_allocated(runner.device)
+        start = perf_counter()
+        graphs = DecodeGraphs(candidate, [args.batch], capture=not args.stage_only)
+        candidate.graphs = graphs
+        synchronize(runner.device)
+        report["setup_ms"] = round((perf_counter() - start) * 1000, 3)
+        report["shapes"] = len(graphs.shapes)
+        if runner.device.type == "cuda":
+            report["setup_allocated_bytes"] = torch.cuda.memory_allocated(runner.device) - before
+    else:
+        pools = {name: PagePool(runner.model, capacity, 16, attention=name)
+                 for name in args.backends}
     samples = {name: [] for name in pools}
     for iteration in range(args.repeats + 1):
         for name in (list(pools) if iteration % 2 else list(reversed(pools))):
             result = trial(runner, pools[name], rows, args.steps)
             if iteration:
                 samples[name].append(result)
-    report = {}
+        if not iteration and args.graph_compare:
+            warm = (graphs.replays, graphs.staged, graphs.fallbacks)
+    if args.graph_compare:
+        report.update(replays=graphs.replays - warm[0], staged_steps=graphs.staged - warm[1],
+                      fallbacks=graphs.fallbacks - warm[2])
+        if not report["replays"] and not report["staged_steps"]:
+            raise RuntimeError("all steps ran eagerly, shorten the context or use Triton")
     for name, runs in samples.items():
         decode = median(r[1] for r in runs)
         report[name] = dict(first_ms=round(median(r[0] for r in runs), 3),
@@ -70,7 +95,12 @@ def compare(runner, args, length):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=device_name, default="auto")
-    parser.add_argument("--backends", nargs=2, choices=("torch", "sdpa", "triton"),
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--graph-compare", choices=("sdpa", "triton"),
+                       help="compare eager and graph decode on the same backend")
+    parser.add_argument("--stage-only", action="store_true",
+                        help="diagnose static input handling without recording CUDA graphs")
+    group.add_argument("--backends", nargs=2, choices=("torch", "sdpa", "triton"),
                         default=["torch", "sdpa"], help="baseline followed by candidate")
     parser.add_argument("--model", default="Qwen/Qwen3-0.6B")
     parser.add_argument("--offline", action="store_true")
@@ -85,7 +115,13 @@ def main():
     device = resolve_device(args.device)
     if args.backends[0] == args.backends[1]:
         parser.error("choose two different backends")
-    if "triton" in args.backends and device.type != "cuda":
+    if args.graph_compare:
+        args.backends = ()
+    if args.stage_only and not args.graph_compare:
+        parser.error("--stage-only requires --graph-compare")
+    if args.graph_compare and not args.stage_only and device.type != "cuda":
+        parser.error("graph replay requires CUDA, use --stage-only for a diagnostic")
+    if ("triton" in args.backends or args.graph_compare == "triton") and device.type != "cuda":
         parser.error("Triton benchmarking requires NVIDIA CUDA")
     runner = TorchRunner.load(args.model, device=device, precision=args.precision,
                               scratch=True, preallocate=True, fuse_projections=True,
