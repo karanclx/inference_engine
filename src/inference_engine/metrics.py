@@ -47,6 +47,12 @@ class _Scheduler:
                                 value=pool.available)
         yield GaugeMetricFamily("inference_kv_reserved_bytes", "Preallocated KV bytes.",
                                 value=pool.reserved_bytes)
+        if (graphs := getattr(pool, "graphs", None)) and graphs.stream is not None:
+            yield GaugeMetricFamily("inference_cuda_graphs", "Captured decode graphs.", value=len(graphs.shapes))
+            yield CounterMetricFamily("inference_cuda_graph_replays", "Replayed decode batches.",
+                                      value=graphs.replays)
+            yield CounterMetricFamily("inference_cuda_graph_fallbacks", "Eager decode batches.",
+                                      value=graphs.fallbacks)
         yield CounterMetricFamily("inference_preemptions", "Decode preemptions.", value=p.preemptions)
         yield CounterMetricFamily("inference_recomputed_tokens", "Replayed tokens.",
                                   value=p.recomputed_tokens)
