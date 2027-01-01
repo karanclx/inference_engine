@@ -5852,3 +5852,110 @@ No NVIDIA hardware was available to measure compiled execution.
 | INT8 | 64 | 0.062 | 37.98 | 0.0002442 |
 | INT8 | 512 | 0.481 | 237.53 | 0.0000611 |
 | INT8 | 1024 | 0.771 | 489.27 | 0 |
+
+## 66. CUDA Graphs for decode
+
+### What gets faster?
+
+Generating one token runs embeddings, RoPE, hundreds of layer operations
+and an output projection. In eager execution the CPU submits the GPU
+operations individually for each step. At small batch sizes the GPU can
+finish a kernel before the CPU submits the next one. A CUDA Graph records
+a fixed sequence of operations and lets the CPU submit it again with one
+replay call. The model still reads KV and performs the same attention and
+MLP computation. Workloads dominated by memory bandwidth may gain little.
+
+The design uses [vLLM's decode-only capture and eager fallback](https://docs.vllm.ai/en/latest/design/cuda_graphs/)
+and [SGLang's selection of capture batch sizes](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/model_executor/runner/base_cuda_graph_runner.py)
+as references. The [PyTorch CUDA Graph rules](https://docs.pytorch.org/docs/main/notes/cuda.html#cuda-graphs)
+explain why we warm up on a side stream and retain the same tensor addresses.
+
+### Follow a batch of two
+
+1. Start the server with `--cuda-graphs 1 2 4`. Before serving any
+   requests, each [page pool](src/inference_engine/paged_cache.py)
+   creates its own [recordings](src/inference_engine/cuda_graphs.py).
+   Warmup uses unused pages, runs three iterations per shape on a side
+   stream and completes before recording. Startup costs time and GPU
+   memory. Keep the list short and choose frequently observed batch sizes.
+2. The scheduler picks two sequences with 15 and 7 cached tokens.
+   The host allocates slots, computes their physical indices, and copies
+   token IDs, positions `[15, 7]`, slot IDs and attention metadata into
+   buffers owned by the two-row recording. The weights and KV pool stay
+   resident. When the first sequence crosses a page boundary, the page
+   IDs change while the graph's buffer addresses remain fixed.
+3. Replay runs the same [decoder layers](src/inference_engine/llama.py)
+   as eager execution, from embedding through logits, including in-place
+   KV writes. The result is cloned so the next replay cannot overwrite a
+   previous caller's logits. The cache commits lengths once. Scheduling,
+   page allocation, metadata preparation, sampling and HTTP stay outside.
+4. If one sequence finishes, the next step selects the one-row recording.
+   If three rows are active, the ordinary eager path handles all three.
+   Exact sizes avoid dummy writes into another request's pages.
+
+### Coverage and safeguards
+
+- The feature is opt-in for dense CUDA decoders. The server's normal
+  attention selection still applies. Profiling and MoE are unsupported
+  for capture. Construct a new pool when replacing model weights.
+- SDPA records one through four groups of pages, bounded by pool size.
+  Each group holds 128 tokens with the default 16-token pages. Unused
+  slots are masked. More than four groups use eager execution.
+- Triton keys recordings by the same 1, 2, 4 or 8 KV partitions used in
+  eager mode. The active length masks unused page table columns. This
+  covers long histories without unrolling a graph per page count.
+- Prefill and its final one-token chunk remain eager. Decode with LoRA,
+  pending restoration, a different stream, autocast or an uncaptured
+  shape also runs eagerly. Capture failures surface at setup. We never
+  retry a failed replay against a potentially modified KV cache.
+- The pool has a single worker. With `--enable-metrics`, watch
+  `inference_cuda_graphs`, `inference_cuda_graph_replays_total` and
+  `inference_cuda_graph_fallbacks_total`. Calibration uses the requested
+  capture sizes that fit its isolated probe pool.
+
+### Measure on NVIDIA
+
+Run the tests and benchmarks separately from the server. The Triton
+case requires the hardware described in section 65.
+
+```sh
+python -m unittest discover -s tests -p 'test_cuda_graphs.py' -v
+python examples/benchmark_portability.py --device cuda:0 --graph-compare sdpa --lengths 64 256 --steps 32 --repeats 10
+python examples/benchmark_portability.py --device cuda:0 --graph-compare triton --lengths 64 512 2048 --steps 32 --repeats 10
+inference-serve --model Qwen/Qwen3-0.6B --device cuda:0 --precision fp16 --fuse-projections --cuda-graphs 1 2 4 --enable-metrics
+```
+
+The [paired benchmark](examples/benchmark_portability.py) keeps the
+model, attention backend and token counts fixed. Compare median step
+time and aggregate decode tokens per second. Check matching sequences,
+replays and fallbacks before interpreting the result. The benchmark
+rejects a comparison with no graph steps. It reports setup time and
+the change in allocated CUDA bytes separately from per-trial peaks.
+First-token latency mostly measures prefill. The graph targets later
+tokens.
+
+### Local staging diagnostic
+
+This M4 has no CUDA runtime. The following commands exercise the same
+static input buffers and padded attention layouts with eager tensor
+operations. They cannot measure CUDA launch savings or validate replay.
+
+```sh
+python examples/benchmark_portability.py --device mps --offline --graph-compare sdpa --stage-only --lengths 64 256 --repeats 5
+python examples/benchmark_portability.py --device cpu --model HuggingFaceTB/SmolLM2-135M --precision fp32 --offline --graph-compare sdpa --stage-only --lengths 64 256 --repeats 3 --steps 4
+```
+
+PyTorch 2.16.0, batch two. Qwen3-0.6B used FP16 and eight decode steps.
+SmolLM2 used FP32 and four. All 32 paired greedy sequences matched.
+There were 104 measured staged steps, zero fallbacks and zero CUDA replays.
+
+| Device | Prompt tokens | Eager ms/step | Staged ms/step |
+|---|---:|---:|---:|
+| MPS | 64 | 18.993 | 21.564 |
+| MPS | 256 | 30.565 | 35.933 |
+| CPU | 64 | 26.315 | 29.097 |
+| CPU | 256 | 35.939 | 39.757 |
+
+Staging was slower in all four cases. It adds copies and padding while
+the CPU still dispatches each operation. Only a run on NVIDIA can show
+whether replay saves more time than those costs.
