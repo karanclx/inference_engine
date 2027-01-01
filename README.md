@@ -67,6 +67,12 @@ the CUDA default using
 `python examples/benchmark_portability.py --device cuda:0 --backends sdpa triton`.
 GPU performance remains unverified.
 
+For dense CUDA models, add [`--cuda-graphs 1 2 4`](NOTES.md#66-cuda-graphs-for-decode)
+to record decode for those exact batch sizes at startup. Other batches
+run eagerly. Compare replay with eager execution on NVIDIA using
+`python examples/benchmark_portability.py --device cuda:0 --graph-compare sdpa`.
+CUDA replay and speedup still need hardware verification.
+
 For [dense Qwen3](NOTES.md#34-native-qwen3), use the same server with
 128-wide Metal attention. The first run downloads the model and tokenizer.
 
