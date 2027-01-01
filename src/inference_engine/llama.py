@@ -100,11 +100,35 @@ class TransformerDecoder(nn.Module):
             positions = (positions - left_padding[:, None, None]).clamp_min(0)
             padding_mask = torch.arange(end, device=input_ids.device) < left_padding[:, None]
             padding_mask = padding_mask[:, None, None, :]
+        transfer = storage.transfer if isinstance(storage, PagedKVCache) else None
+        logits = None
+        if isinstance(storage, PagedKVCache) and storage.pool.graphs is not None and length == 1:
+            logits = storage.pool.graphs.run(input_ids, positions, past, eligible=(
+                lora is None and self._profiler is None and transfer is None
+                and torch.is_inference_mode_enabled() and not torch.is_autocast_enabled()
+            ))
+        if logits is None:
+            logits, present = self._run_layers(
+                input_ids, positions, past, offset, padding_mask, project, trace, transfer,
+                collect=use_cache and storage is None, logits_to_keep=logits_to_keep,
+            )
+        if storage is not None:
+            if trace:
+                trace.mark("cache_commit")
+            storage.commit(end)
+        if trace:
+            trace.finish()
+        if storage is not None:
+            return DecoderOutput(logits, storage)
+        return DecoderOutput(logits, tuple(present) if use_cache else None)
+
+    def _run_layers(self, input_ids, positions, past, offset=0, padding_mask=None, project=call,
+                    trace=None, transfer=None, *, collect=False, logits_to_keep=1):
+        """Tensor work shared by eager forwards and fixed-address decode capture."""
         tables = rotary_tables(positions, self.inv_freq)
         x = self.embed_tokens(input_ids)
         tables = tuple(t.to(x.dtype) for t in tables)
         present = []
-        transfer = storage.transfer if isinstance(storage, PagedKVCache) else None
         for index, layer in enumerate(self.layers):
             if transfer:
                 if trace:
@@ -115,7 +139,7 @@ class TransformerDecoder(nn.Module):
                 trace.layer = index
                 trace.mark("input_norm")
             x, kv = layer(x, tables, None if past is None else past[index], offset, padding_mask, project, trace)
-            if use_cache and storage is None:
+            if collect:
                 if past is None and layer.self_attn.qkv_proj is not None:
                     # A V view would pin the entire QKV activation in the tuple cache.
                     kv = (kv[0], kv[1].clone(memory_format=torch.contiguous_format))
@@ -126,15 +150,7 @@ class TransformerDecoder(nn.Module):
         hidden = self.norm(x[:, -logits_to_keep:])
         weight = self.embed_tokens.weight if self.lm_head is None else self.lm_head.weight
         logits = nn.functional.linear(hidden, weight).float()
-        if storage is not None:
-            if trace:
-                trace.mark("cache_commit")
-            storage.commit(end)
-        if trace:
-            trace.finish()
-        if storage is not None:
-            return DecoderOutput(logits, storage)
-        return DecoderOutput(logits, tuple(present) if use_cache else None)
+        return logits, present
 
 
 # Preserve the original import for callers constructing small Llama models.
