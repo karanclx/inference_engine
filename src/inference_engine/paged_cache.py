@@ -17,13 +17,24 @@ class PagePool:
     def __init__(self, model, capacity, page_size, *, prefix_cache=False, attention="torch",
                  kv_cache_dtype="auto", cpu_kv_tokens=0, async_kv=False,
                  offload_policy="always", min_spill_tokens=0, disk_kv_tokens=0, disk_kv_dir=None,
-                 async_disk=False, kv_prefetch=False, persist_kv=False, cuda_graphs=()):
+                 async_disk=False, kv_prefetch=False, persist_kv=False, cuda_graphs=(),
+                 triton_tuning=None):
         if (type(page_size) is not int or page_size < 1 or type(capacity) is not int
                 or capacity < page_size or capacity % page_size):
             raise ValueError("KV budget must be a positive multiple of a positive page size")
         if attention not in ("torch", "sdpa", "triton", "metal", "metal-decode"):
             raise ValueError("unknown paged attention backend")
         self.attention = attention
+        self.triton_tuning = dict(triton_tuning or {})
+        if self.triton_tuning:
+            from inference_engine.triton_attention import Launch, candidates
+
+            for (batch, bucket), launch in self.triton_tuning.items():
+                if (attention != "triton" or type(batch) is not int or batch < 1
+                        or type(bucket) is not int or bucket not in (1, 2, 4, 8)
+                        or not isinstance(launch, Launch) or any(type(x) is not int for x in launch)
+                        or launch not in candidates(bucket, model.config.head_dim)):
+                    raise ValueError("invalid Triton tuning table")
         weight = model.embed_tokens.weight
         self.activation_dtype = weight.dtype
         self.kv_cache_dtype = kv_cache_dtype
@@ -304,7 +315,8 @@ class PagedKVCache:
         if decode and self.pool.attention == "triton":
             from inference_engine.triton_attention import TritonPlan
 
-            plans = {w: TritonPlan(self.tables, visible, size, device, w) for w in set(windows)}
+            plans = {w: TritonPlan(self.tables, visible, size, device, w, tuning=self.pool.triton_tuning)
+                     for w in set(windows)}
             self._pending = ends
             return [PagedLayer(x, slots, gather, (), None, scales=scale, triton=plans[w])
                     for x, scale, w in zip(self.pool.layers, self.pool.scales, windows, strict=True)]
