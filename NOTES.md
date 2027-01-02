@@ -5959,3 +5959,101 @@ There were 104 measured staged steps, zero fallbacks and zero CUDA replays.
 Staging was slower in all four cases. It adds copies and padding while
 the CPU still dispatches each operation. Only a run on NVIDIA can show
 whether replay saves more time than those costs.
+
+## 67. Triton kernel autotuning
+
+The original paged decoder uses 32 tokens per tile and four warps per
+program. It picks 1, 2, 4 or 8 KV partitions from the longest visible
+history. A wider tile can reduce loop iterations but use more registers.
+Splitting a long history can keep more GPU units busy at small batch sizes,
+but requires extra workspace and a second kernel to merge results. More
+warps can help process a tile or leave fewer resources for other programs.
+
+The [tuner](src/inference_engine/triton_tuning.py) borrows the bounded
+configuration search and saved measurements approach from
+[vLLM's Triton kernel benchmark](https://github.com/vllm-project/vllm/blob/main/benchmarks/kernels/benchmark_moe.py).
+[SGLang's decode implementation](https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/attention/decode_attention.py)
+informed the choice to vary KV partitioning and launch geometry by batch.
+This implementation targets our interleaved paged KV layout.
+
+### What runs at startup
+
+1. Enable `--attention triton --autotune-triton DIR` on NVIDIA SM80 or
+   newer. Without tuning, every launch retains its original settings.
+   Probe batches include 1, 2, 4, the configured maximum and requested
+   graph sizes within budget. Context targets are 256, 1024, 2048 and
+   4096 tokens, clipped to the model, window and page budget. One sample
+   represents each reachable length range for equal-sized rows. Actual
+   batches outside the measured table use the fixed launch.
+2. Generate synthetic queries, scattered KV pages and varying row lengths
+   in scratch storage. The [candidate list](src/inference_engine/triton_attention.py)
+   includes the baseline, 16 tokens with two warps, 32 with eight, and 64
+   with four for head dimensions up to 128. Also try neighboring partition
+   counts with the original tile and warps. The merge kernel uses four
+   warps throughout.
+3. Compare each output with tiled PyTorch attention at absolute and
+   relative tolerance 0.002. Reject alternatives that fail comparison,
+   compilation or Triton resource checks. A failing baseline stops setup.
+4. Warm valid launches three times. Rotate execution order for seven rounds
+   and time eight calls per sample with CUDA events, including any merge.
+   An alternative needs a median latency more than 3% lower and must beat
+   the baseline in at least five rounds. Pick the fastest qualifying median.
+   This margin is a noise guard, not a guarantee on real traffic.
+5. Save raw times via atomic JSON replacement. The key includes GPU model,
+   SM version, multiprocessor count, memory size, software versions, kernel
+   and tuner source hashes, head layout, page size, activation and KV modes,
+   and probe shapes. Malformed records are remeasured. A cache hit skips
+   the sweep. Delete the cache file to retune after changes in GPU load
+   or power policy.
+6. Reuse the selection in scheduler calibration, live page plans and CUDA
+   Graph recording. Graph dispatch still uses the original context range.
+   For example, the 512-token and 513-token ranges could both choose one
+   partition but require different tile widths. Keeping separate recordings
+   prevents accidentally replaying the wrong launch. There is no timing,
+   disk access or search in the per-token path.
+
+### Reproduce on NVIDIA
+
+Run the [layer benchmark](examples/benchmark_triton.py) and the
+[resident-model benchmark](examples/benchmark_portability.py) with
+the server stopped. Repeat the same command to check cache reuse.
+
+```sh
+python -m unittest discover -s tests -p 'test_triton_tuning.py' -v
+python examples/benchmark_triton.py --device cuda:0 --autotune-triton build/triton --batch 4 --lengths 64 512 2048
+python examples/benchmark_triton.py --device cuda:0 --autotune-triton build/triton --int8
+python examples/benchmark_portability.py --device cuda:0 --autotune-triton build/triton --lengths 64 512 2048 --steps 32 --repeats 10
+inference-serve --model Qwen/Qwen3-0.6B --device cuda:0 --precision fp16 --attention triton --autotune-triton build/triton --cuda-graphs 1 2 4
+```
+
+The layer report compares `triton` (fixed) and `tuned` on the same tensors.
+The model comparison uses separate pools and one set of weights. Check
+matching greedy sequences, batch step latency and throughput. Setup time
+and launch choices appear separately. The tuner measures eager launches.
+Graph replay and real request distributions can change which choice wins.
+
+### Local results and limits
+
+The M4 had no CUDA runtime. Linux ARM64, PyTorch 2.9.1 CPU, Triton 3.5.1
+and NumPy 1.26.4 were used for diagnostics. Offline compilation emitted
+54 binaries across SM80 and SM90. The interpreter checked 22 launch cases
+against PyTorch. Maximum absolute error was 0.00024415. Selected medians
+below compare the old launch with one wider tile at the same split count.
+
+| KV | Tokens | Fixed 32-token tile, ms | 64-token tile, ms |
+|---|---:|---:|---:|
+| FP16 | 64 | 35.64 | 22.64 |
+| FP16 | 545 | 261.32 | 147.69 |
+| INT8 | 64 | 37.35 | 23.49 |
+| INT8 | 545 | 288.87 | 159.29 |
+
+These are **CPU interpreter timings**. A larger tile saves Python loop
+iterations. The interpreter cannot measure warp scheduling or GPU memory
+pressure. No timings from this run were saved as tuning decisions.
+CUDA timing, hardware selection and end-to-end speedup remain unverified.
+
+```sh
+python examples/compile_triton.py
+TRITON_INTERPRET=1 OMP_NUM_THREADS=1 python examples/benchmark_triton.py --device cpu --batch 1 --lengths 64 545 --repeats 3 --sweep
+TRITON_INTERPRET=1 OMP_NUM_THREADS=1 python examples/benchmark_triton.py --device cpu --batch 1 --lengths 64 545 --repeats 3 --sweep --int8
+```
