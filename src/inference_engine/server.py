@@ -47,6 +47,8 @@ def arguments(argv=None):
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32")
     parser.add_argument("--attention", choices=("auto", "torch", "sdpa", "triton", "metal", "metal-decode"),
                         default="auto", help="auto selects SDPA on CUDA and torch elsewhere")
+    parser.add_argument("--autotune-triton", metavar="DIR",
+                        help="benchmark Triton paged decode at startup and cache launch choices")
     parser.add_argument("--cuda-graphs", type=int, nargs="+", default=(), metavar="BATCH",
                         help="capture exact decode batch sizes at startup, e.g. 1 2 4")
     parser.add_argument("--batch-size", type=int, default=4)
@@ -129,6 +131,9 @@ def arguments(argv=None):
         parser.error("INT8 KV cache requires a model")
     if args.awq_scales and (args.echo or args.precision != "int4"):
         parser.error("--awq-scales requires a model and --precision int4")
+    if args.autotune_triton is not None and (
+            args.attention != "triton" or not args.autotune_triton.strip()):
+        parser.error("--autotune-triton requires --attention triton and a cache directory")
     if args.cuda_graphs:
         if (args.echo or not args.device.startswith("cuda") or args.attention not in ("sdpa", "triton")
                 or args.profile_dir):
@@ -221,6 +226,17 @@ def build_engine(args):
             options["max_batch_size"] = min(options["max_batch_size"], args.slots)
         if args.simulate_batches and not options["max_step_tokens"]:
             raise ValueError("batch simulation requires a chunked execution plan")
+        if args.autotune_triton:
+            from inference_engine.triton_tuning import tune_model
+
+            limit = min(options["max_batch_size"], args.step_tokens or args.batch_size)
+            choices, hit = tune_model(runner, args.autotune_triton, args.page_size,
+                                      args.batch_tokens, limit, args.cuda_graphs)
+            options["triton_tuning"] = choices
+            selected = sum((c.tile, c.warps, c.splits) != (32, 4, bucket)
+                           for (_, bucket), c in choices.items())
+            source = "cache hit" if hit else "measured"
+            print(f"Triton tuning ({source}) selected alternatives for {selected}/{len(choices)} shapes")
         if args.calibrate_scheduler:
             from inference_engine.calibration import calibrate
 
@@ -228,7 +244,8 @@ def build_engine(args):
                 runner, capacity=args.batch_tokens, page=options["page_size"],
                 batch=options["max_batch_size"], step=options["max_step_tokens"],
                 attention=options["attention"], cpu=bool(args.cpu_kv_tokens),
-                disk=bool(args.disk_kv_tokens), directory=args.disk_kv_dir, cuda_graphs=args.cuda_graphs)
+                disk=bool(args.disk_kv_tokens), directory=args.disk_kv_dir, cuda_graphs=args.cuda_graphs,
+                triton_tuning=options.get("triton_tuning"))
         provider = ContinuousBatchProvider(
             runner, **options, preempt=args.preempt, simulate_batches=args.simulate_batches,
             cuda_graphs=args.cuda_graphs,
