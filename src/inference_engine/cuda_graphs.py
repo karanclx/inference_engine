@@ -29,7 +29,8 @@ class DecodeShape:
                     rows = plan.rows.new_zeros((batch, width + 2))
                     rows[:, :3].copy_(plan.rows)
                     plan.rows = rows
-                    plan.splits = min(splits, split_count(window)) if window else splits
+                    bucket = min(splits, split_count(window)) if window else splits
+                    plan.configure(bucket, pool.triton_tuning)
                     tiles = ()
                 else:
                     plan = None
@@ -142,7 +143,7 @@ class DecodeGraphs:
         # Prefill (including a last chunk of width one) has no decode plan.
         if not layers[0].tiles and layers[0].triton is None:
             return None
-        splits = max(layer.triton.splits if layer.triton else len(layer.tiles) for layer in layers)
+        splits = max(layer.triton.bucket if layer.triton else len(layer.tiles) for layer in layers)
         shape = self.shapes.get((ids.size(0), splits))
         if (not eligible or shape is None or ids.dtype not in (torch.int32, torch.int64)
                 or ids.device != shape.ids.device
