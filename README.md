@@ -67,6 +67,11 @@ the CUDA default using
 `python examples/benchmark_portability.py --device cuda:0 --backends sdpa triton`.
 GPU performance remains unverified.
 
+With Triton enabled, [`--autotune-triton build/triton`](NOTES.md#67-triton-kernel-autotuning)
+benchmarks tile sizes, warp counts and KV splits at startup and caches
+the measurements. Compare against fixed settings with
+`python examples/benchmark_portability.py --device cuda:0 --autotune-triton build/triton`.
+
 For dense CUDA models, add [`--cuda-graphs 1 2 4`](NOTES.md#66-cuda-graphs-for-decode)
 to record decode for those exact batch sizes at startup. Other batches
 run eagerly. Compare replay with eager execution on NVIDIA using
