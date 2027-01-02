@@ -40,14 +40,17 @@ def trial(runner, pool, rows, steps):
             raise RuntimeError("leaked pages")
 
 
-def compare(runner, args, length):
+def compare(runner, args, length, tuning=None):
     tokens = runner.tokenizer.encode("The ocean absorbs heat from the atmosphere. ",
                                      add_special_tokens=False)
     rows = [BatchInput((tokens * (1 + (length + i) // len(tokens)))[i:i + length],
                        args.steps + 1, 0) for i in range(args.batch)]
     capacity = args.batch * ((length + args.steps + 15) // 16) * 16
     report = {}
-    if args.graph_compare:
+    if tuning is not None:
+        pools = {"fixed": PagePool(runner.model, capacity, 16, attention="triton"),
+                 "tuned": PagePool(runner.model, capacity, 16, attention="triton", triton_tuning=tuning)}
+    elif args.graph_compare:
         from inference_engine.cuda_graphs import DecodeGraphs
 
         pools = {name: PagePool(runner.model, capacity, 16, attention=args.graph_compare)
@@ -96,6 +99,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=device_name, default="auto")
     group = parser.add_mutually_exclusive_group()
+    group.add_argument("--autotune-triton", metavar="DIR",
+                       help="compare fixed and tuned Triton decode on the same model")
     group.add_argument("--graph-compare", choices=("sdpa", "triton"),
                        help="compare eager and graph decode on the same backend")
     parser.add_argument("--stage-only", action="store_true",
@@ -115,23 +120,34 @@ def main():
     device = resolve_device(args.device)
     if args.backends[0] == args.backends[1]:
         parser.error("choose two different backends")
-    if args.graph_compare:
+    if args.graph_compare or args.autotune_triton:
         args.backends = ()
     if args.stage_only and not args.graph_compare:
         parser.error("--stage-only requires --graph-compare")
     if args.graph_compare and not args.stage_only and device.type != "cuda":
         parser.error("graph replay requires CUDA, use --stage-only for a diagnostic")
-    if ("triton" in args.backends or args.graph_compare == "triton") and device.type != "cuda":
+    if ("triton" in args.backends or args.graph_compare == "triton" or args.autotune_triton) and device.type != "cuda":
         parser.error("Triton benchmarking requires NVIDIA CUDA")
     runner = TorchRunner.load(args.model, device=device, precision=args.precision,
                               scratch=True, preallocate=True, fuse_projections=True,
                               local_files_only=args.offline)
     if max(args.lengths) + args.steps > runner.context:
         parser.error("workload exceeds model context")
-    print(json.dumps(dict(config=vars(args), device=str(device), torch=torch.__version__,
+    tuning = setup = None
+    if args.autotune_triton:
+        from inference_engine.triton_tuning import tune_model
+
+        capacity = args.batch * ((max(args.lengths) + args.steps + 15) // 16) * 16
+        synchronize(device)
+        start = perf_counter()
+        tuning, hit = tune_model(runner, args.autotune_triton, 16, capacity, args.batch, ())
+        synchronize(device)
+        setup = dict(cache_hit=hit, ms=round((perf_counter() - start) * 1000, 3),
+                     choices=[dict(batch=b, bucket=k, **c._asdict()) for (b, k), c in tuning.items()])
+    print(json.dumps(dict(config=vars(args), tuning=setup, device=str(device), torch=torch.__version__,
                           cuda=torch.version.cuda,
                           gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
-                          results={n: compare(runner, args, n) for n in args.lengths}), indent=2))
+                          results={n: compare(runner, args, n, tuning) for n in args.lengths}), indent=2))
 
 
 if __name__ == "__main__":
