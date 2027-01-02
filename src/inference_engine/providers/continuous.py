@@ -27,7 +27,8 @@ class ContinuousBatchProvider(DynamicBatchProvider):
 
     def __init__(
         self, runner, *, page_size=None, prefix_cache=False, max_step_tokens=None,
-        preempt=False, attention="torch", cuda_graphs=(), schedule_policy="fifo", cpu_kv_tokens=0,
+        preempt=False, attention="torch", cuda_graphs=(), triton_tuning=None,
+        schedule_policy="fifo", cpu_kv_tokens=0,
         async_kv=False, offload_policy="always", min_spill_tokens=0,
         disk_kv_tokens=0, disk_kv_dir=None, async_disk=False, kv_prefetch=False,
         persist_kv=False, slo_targets=None, admission_control="off", admission_kv_waves=2.0,
@@ -88,7 +89,7 @@ class ContinuousBatchProvider(DynamicBatchProvider):
         self.pool = None if page_size is None else PagePool(
             runner.model, self.max_batch_tokens, page_size,
             prefix_cache=prefix_cache, attention=attention, kv_cache_dtype=runner.kv_cache_dtype,
-            cuda_graphs=cuda_graphs,
+            cuda_graphs=cuda_graphs, triton_tuning=triton_tuning,
             cpu_kv_tokens=cpu_kv_tokens, async_kv=async_kv, offload_policy=offload_policy,
             async_disk=async_disk, kv_prefetch=kv_prefetch, persist_kv=persist_kv,
             min_spill_tokens=min_spill_tokens, disk_kv_tokens=disk_kv_tokens, disk_kv_dir=disk_kv_dir,
