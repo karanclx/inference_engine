@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 import os
+from typing import NamedTuple
 
 import torch
 
@@ -24,10 +25,29 @@ def split_count(length):
     return min(8, 1 << ((length - 1) // 512).bit_length())
 
 
+class Launch(NamedTuple):
+    tile: int
+    warps: int
+    splits: int
+
+
+def candidates(bucket, dim):
+    """Baseline first. Limit live K/V elements for wide heads."""
+    yield Launch(32, 4, bucket)
+    yield Launch(16, 2, bucket)
+    yield Launch(32, 8, bucket)
+    if dim <= 128:
+        yield Launch(64, 4, bucket)
+    if bucket > 1:
+        yield Launch(32, 4, bucket // 2)
+    if bucket < 8:
+        yield Launch(32, 4, bucket * 2)
+
+
 class TritonPlan:
     """Pack [visible tokens, first offset, physical pages...] once per window."""
 
-    def __init__(self, tables, lengths, size, device, window=None):
+    def __init__(self, tables, lengths, size, device, window=None, *, tuning=None):
         rows = []
         longest = 0
         self.last_page = -1
@@ -48,7 +68,18 @@ class TritonPlan:
                                  device=device, dtype=torch.int32)
         self.size = size
         # Bound workspace and keep the reduction vector a power of two.
-        self.splits = split_count(longest)
+        self.configure(split_count(longest), tuning)
+
+    def configure(self, bucket, tuning):
+        # Graph dispatch uses the original length bucket. The winning number
+        # of partitions may coincide across buckets with different tile sizes.
+        self.bucket = bucket
+        default = Launch(32, 4, bucket)
+        self.launch = tuning.get((self.rows.size(0), bucket), default) if tuning else default
+
+    @property
+    def splits(self):
+        return self.launch.splits
 
     def __call__(self, q, storage, scales):
         batch, heads, length, dim = q.shape
@@ -73,8 +104,8 @@ class TritonPlan:
             decode_pages[(batch * heads, splits)](
                 q, storage, scales, self.rows, out, partial, self.rows.stride(0),
                 q.stride(0), q.stride(1), q.stride(3),
-                HEADS=heads, KV=kv, DIM=dim, PAGE=self.size, SPLITS=splits, TILE=32,
-                QUANT=scales is not None, SCALE=dim ** -0.5, num_warps=4,
+                HEADS=heads, KV=kv, DIM=dim, PAGE=self.size, SPLITS=splits, TILE=self.launch.tile,
+                QUANT=scales is not None, SCALE=dim ** -0.5, num_warps=self.launch.warps,
             )
             if splits > 1:
                 merge_pages[(batch * heads,)](partial, out, DIM=dim, SPLITS=splits, num_warps=4)
